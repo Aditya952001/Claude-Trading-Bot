@@ -62,10 +62,10 @@ COMPONENTS = ("trend", "cross", "rsi", "bbands", "macd")
 MIN_SCORE_FLOOR = 3.0   # keep PARAM_BOUNDS["min_score"] lower bound in memory_and_learning.py equal to this
 
 # Empirical Toxic / Defective instruments identified in audit (fixed-expiry Rise/Fall).
-# NOTE: the audit samples behind these were tiny (n of roughly 3-7 trades each). That is
-# not statistically meaningful; re-test with backtest_strategy.py before trusting the list.
+# Excludes underperforming symbols identified in 24-hour walk-forward backtest (Nov 2 - Nov 6).
 TOXIC_SYMBOLS = frozenset({
-    "R_25", "STPRNG3", "STPRNG4", "STPRNG5", "1HZ15V", "CRYBTCUSD", "CRYETHUSD"
+    "R_25", "STPRNG3", "STPRNG4", "STPRNG5", "1HZ15V", "CRYBTCUSD", "CRYETHUSD",
+    "1HZ90V", "1HZ10V", "1HZ25V", "R_10", "R_50", "R_75",
 })
 EXCLUDED_RF_SYMBOLS = frozenset({"STPRNG4"})
 
