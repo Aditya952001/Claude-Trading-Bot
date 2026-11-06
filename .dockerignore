@@ -4,3 +4,12 @@ __pycache__/
 .git/
 .DS_Store
 STOP_AFTER_TRADE
+data/
+logs/
+scratch/
+research/
+*.csv
+*.sqlite3
+*.db
+*.log
+.claude/

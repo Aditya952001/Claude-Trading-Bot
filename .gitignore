@@ -20,12 +20,19 @@ logs/
 data/
 *.pkl
 KILL_SWITCH
+*.csv
+
+# Experiments & Scratch
+scratch/
+research/
 
 # OS & IDE
 .DS_Store
 Thumbs.db
 .vscode/
 .idea/
+.claude/
 
 *.db
 *.sqlite
+*.sqlite3
