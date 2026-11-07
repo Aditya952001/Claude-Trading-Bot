@@ -24,42 +24,60 @@ except ImportError:
 # Global state
 bot_process = None
 active_mode = os.getenv("TRADE_MODE", "hybrid").strip().lower()
+_bot_lock = threading.Lock()
 
 def start_bot_process(mode=None):
     global bot_process, active_mode
-    if mode:
-        active_mode = mode.strip().lower()
-        os.environ["TRADE_MODE"] = active_mode
+    with _bot_lock:
+        if mode:
+            active_mode = mode.strip().lower()
+            os.environ["TRADE_MODE"] = active_mode
 
-    # Cleanly terminate existing process if running
-    if bot_process is not None and bot_process.poll() is None:
+        # Cleanly terminate existing tracked process if running
+        if bot_process is not None and bot_process.poll() is None:
+            try:
+                bot_process.terminate()
+                bot_process.wait(timeout=5)
+            except Exception:
+                try:
+                    bot_process.kill()
+                except Exception:
+                    pass
+
+        # Terminate any duplicate or orphaned main.py processes
         try:
-            bot_process.terminate()
-            bot_process.wait(timeout=5)
+            import signal
+            res = subprocess.run(["pgrep", "-f", "main.py"], capture_output=True, text=True)
+            for pid_str in res.stdout.strip().split():
+                if pid_str:
+                    p = int(pid_str)
+                    if p != os.getpid():
+                        try:
+                            os.kill(p, signal.SIGKILL)
+                        except Exception:
+                            pass
         except Exception:
-            try:
-                bot_process.kill()
-            except Exception:
-                pass
+            pass
 
-    # Clear stale instance locks unconditionally
-    for lock_path in ("data/bot.lock", "data/bot_memory.sqlite3-wal", "STOP_AFTER_TRADE"):
-        if os.path.exists(lock_path):
-            try:
-                os.unlink(lock_path)
-            except Exception:
-                pass
+        # Clear stale instance locks unconditionally
+        for lock_path in ("data/bot.lock", "data/bot_memory.sqlite3-wal", "STOP_AFTER_TRADE"):
+            if os.path.exists(lock_path):
+                try:
+                    os.unlink(lock_path)
+                except Exception:
+                    pass
 
-    cmd = [sys.executable, "main.py", "--mode", active_mode, "--force-lock"]
-    os.makedirs("logs", exist_ok=True)
-    log_file = open("logs/bot.log", "a")
-    bot_process = subprocess.Popen(cmd, stdout=log_file, stderr=subprocess.STDOUT)
-    print(f"Trading bot started in [{active_mode.upper()}] mode with PID {bot_process.pid}")
-    return f"Bot started in [{active_mode.upper()}] mode (PID: {bot_process.pid})"
+        cmd = [sys.executable, "main.py", "--mode", active_mode, "--force-lock"]
+        os.makedirs("logs", exist_ok=True)
+        log_file = open("logs/bot.log", "a")
+        bot_process = subprocess.Popen(cmd, stdout=log_file, stderr=subprocess.STDOUT)
+        print(f"Trading bot started in [{active_mode.upper()}] mode with PID {bot_process.pid}")
+        return f"Bot started in [{active_mode.upper()}] mode (PID: {bot_process.pid})"
 
 def bot_supervisor():
     """Background watchdog thread that ensures main.py stays alive 24/7."""
     global bot_process, active_mode
+    time.sleep(5)  # Allow initial launch to settle cleanly before monitoring
     while True:
         try:
             if bot_process is None or bot_process.poll() is not None:
@@ -225,9 +243,9 @@ def get_dashboard_data():
 
     return data
 
-# Start bot initially in background thread with supervisor watchdog
+# Start bot initially with supervisor watchdog (single launcher)
 if __name__ == "__main__":
-    threading.Thread(target=start_bot_process, daemon=True).start()
+    start_bot_process(active_mode)
     threading.Thread(target=bot_supervisor, daemon=True).start()
 
 # Web Server (Listens on Render $PORT or standard 7860/10000)

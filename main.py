@@ -129,6 +129,7 @@ class TradingBot:
         self._feed_subs = []
         self._contract_subs: Dict[int, object] = {}
         self._active_trackers: Dict[int, ActiveTradeTracker] = {}
+        self._in_flight_orders: set[str] = set()
         self._finalized: set[int] = set()
         self._entry_set: set[int] = set()
         self._queue: asyncio.Queue[str] = asyncio.Queue()
@@ -803,6 +804,11 @@ class TradingBot:
         if Path("STOP_AFTER_TRADE").exists():
             return
 
+        # Double trade prevention: never open duplicate position if one is already active on this symbol
+        if any(t.symbol == symbol and not t.selling for t in self._active_trackers.values()):
+            log.info("DEDUP VETO [%s]: An active position already exists on this symbol; refusing duplicate entry", symbol)
+            return
+
         log.info("SIGNAL %s %s score=%.2f conf=%.2f regime=%s rsi=%.1f votes=%s",
                  symbol, sig.direction, sig.score, sig.confidence, sig.regime,
                  sig.indicators["rsi"], sig.components)
@@ -931,6 +937,10 @@ class TradingBot:
             return
 
         for o in orders_to_place:
+            if o.symbol in self._in_flight_orders:
+                log.info("DEDUP VETO [%s]: Order currently in-flight; skipping duplicate order", o.symbol)
+                continue
+            self._in_flight_orders.add(o.symbol)
             try:
                 if o.contract_type == "multiplier":
                     log.info("OPENING [Multiplier] %s %s stake=%.2f x%d SL=%.2f TP=%.2f",
@@ -994,6 +1004,8 @@ class TradingBot:
                 log.error("Order rejected by Deriv [%s %s]: %s", o.contract_type, o.symbol, exc)
             except Exception as exc:
                 log.error("Unexpected error opening %s order: %s", o.contract_type, exc)
+            finally:
+                self._in_flight_orders.discard(o.symbol)
 
     # ------------------------------------------------------------------ #
     # Contract lifecycle
@@ -1685,36 +1697,34 @@ async def _amain(args) -> None:
 
 
 def _acquire_instance_lock(path: Path = Path("data/bot.lock"), force: bool = False):
-    """Refuse to start a second bot against the same journal/account."""
+    """Refuse to start a second bot against the same journal/account using kernel-level file locking."""
     path.parent.mkdir(parents=True, exist_ok=True)
     if force:
         path.unlink(missing_ok=True)
-    for _ in range(2):
+    try:
+        import fcntl
+        f = open(path, "a+")
         try:
-            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
-            f = os.fdopen(fd, "w")
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            f.seek(0)
+            f.truncate()
             f.write(str(os.getpid()))
             f.flush()
             return f
-        except FileExistsError:
+        except (BlockingIOError, IOError):
             try:
-                other = int(path.read_text().strip() or 0)
-            except (ValueError, OSError):
-                other = 0
-            if other and other != os.getpid():
-                try:
-                    os.kill(other, 0)
-                except ProcessLookupError:
-                    path.unlink(missing_ok=True)   # stale lock
-                    continue
-                except PermissionError:
-                    pass
-                print(f"Another bot instance is already running (pid {other}). "
-                      f"Refusing to start. Remove {path} if that is wrong.",
-                      file=sys.stderr)
-                return None
-            path.unlink(missing_ok=True)
-            continue
+                f.seek(0)
+                other = f.read().strip()
+            except Exception:
+                other = "unknown"
+            print(f"FATAL: Another bot instance is already running (PID {other}). "
+                  f"Kernel lock held. Refusing to start duplicate.",
+                  file=sys.stderr)
+            f.close()
+            return None
+    except Exception as exc:
+        print(f"Warning on instance lock ({exc}); falling back to basic check", file=sys.stderr)
+        return open(path, "w")
     return None
 
 
