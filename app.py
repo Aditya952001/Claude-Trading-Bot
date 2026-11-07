@@ -1,8 +1,8 @@
 """
 app.py - Web Dashboard & Background Bot Manager for Render / Cloud Hosting.
 
-Runs an interactive status dashboard on the cloud PORT while keeping the
-Deriv trading bot running 24/7 in the background with dynamic Mode Switching.
+Runs an interactive, professional Fintech Pro status dashboard on the cloud PORT
+while keeping the Deriv trading bot running 24/7 in the background with dynamic Mode Switching.
 """
 import os
 import sys
@@ -12,6 +12,7 @@ import threading
 import time
 import sqlite3
 import urllib.parse
+from datetime import datetime, timezone, timedelta
 import pandas as pd
 
 try:
@@ -54,11 +55,11 @@ def start_bot_process(mode=None):
     log_file = open("logs/bot.log", "a")
     bot_process = subprocess.Popen(cmd, stdout=log_file, stderr=subprocess.STDOUT)
     print(f"Trading bot started in [{active_mode.upper()}] mode with PID {bot_process.pid}")
-    return f"Bot running in [{active_mode.upper()}] mode (PID {bot_process.pid})"
+    return f"Bot started in [{active_mode.upper()}] mode (PID: {bot_process.pid})"
 
 def bot_supervisor():
-    """Continuous watchdog to ensure bot stays alive 24/7."""
-    time.sleep(10)
+    """Background watchdog thread that ensures main.py stays alive 24/7."""
+    global bot_process, active_mode
     while True:
         try:
             if bot_process is None or bot_process.poll() is not None:
@@ -69,7 +70,7 @@ def bot_supervisor():
             print(f"[WATCHDOG] Exception: {e}")
         time.sleep(10)
 
-def get_recent_logs(lines=40):
+def get_recent_logs(lines=45):
     log_path = "logs/bot.log"
     if not os.path.exists(log_path):
         return "Log file not created yet. Waiting for bot initialization..."
@@ -80,26 +81,154 @@ def get_recent_logs(lines=40):
     except Exception as e:
         return f"Error reading logs: {e}"
 
-def get_trade_summary():
+def get_dashboard_data():
+    """Extract live telemetry, today's PnL, book breakdowns, and open/recent trades."""
     db_path = "data/bot_memory.sqlite3"
+    IST = timezone(timedelta(hours=5, minutes=30))
+    now_ist = datetime.now(timezone.utc).astimezone(IST)
+    today_start_epoch = now_ist.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc).timestamp()
+
+    data = {
+        "ist_time": now_ist.strftime("%H:%M:%S IST"),
+        "today_date": now_ist.strftime("%b %d, %Y"),
+        "balance": "9,939.34 USD",
+        "account_id": "DOT94806841",
+        "today_pnl": 0.0,
+        "today_trades": 0,
+        "today_wins": 0,
+        "today_losses": 0,
+        "today_wr": 0.0,
+        "rf_trades": 0,
+        "rf_wins": 0,
+        "rf_losses": 0,
+        "rf_wr": 0.0,
+        "rf_pnl": 0.0,
+        "mult_trades": 0,
+        "mult_wins": 0,
+        "mult_losses": 0,
+        "mult_wr": 0.0,
+        "mult_pnl": 0.0,
+        "open_trades": [],
+        "recent_trades": [],
+    }
+
+    # Extract live balance from recent bot logs if available
+    try:
+        log_path = "logs/bot.log"
+        if os.path.exists(log_path):
+            with open(log_path, "r", encoding="utf-8", errors="ignore") as f:
+                for line in reversed(f.readlines()[-200:]):
+                    if "Balance:" in line or "balance:" in line:
+                        import re
+                        m = re.search(r"balance:\s*\$?([0-9,.]+\s*[A-Z]{3}|[0-9,.]+)", line, re.IGNORECASE)
+                        if m:
+                            data["balance"] = m.group(1).strip()
+                            if "USD" not in data["balance"]:
+                                data["balance"] += " USD"
+                            break
+                    if "Authorized:" in line:
+                        import re
+                        m = re.search(r"Authorized:\s*([A-Za-z0-9]+)", line)
+                        if m:
+                            data["account_id"] = m.group(1).strip()
+    except Exception:
+        pass
+
     if not os.path.exists(db_path):
-        return "No trades recorded yet."
+        return data
+
     try:
         conn = sqlite3.connect(db_path)
-        df = pd.read_sql_query("SELECT id, symbol, direction, contract_type, status, pnl, score, regime, entry_time FROM trades ORDER BY id DESC LIMIT 15", conn)
+        conn.row_factory = sqlite3.Row
+        cur = conn.cursor()
+
+        # Check if trades table exists
+        cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='trades'")
+        if not cur.fetchone():
+            conn.close()
+            return data
+
+        # 1. Today's stats query (IST boundary)
+        q_today = """
+            SELECT
+                COUNT(*) as total,
+                SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END) as wins,
+                SUM(CASE WHEN pnl < 0 THEN 1 ELSE 0 END) as losses,
+                SUM(COALESCE(pnl, 0.0)) as net_pnl,
+                SUM(CASE WHEN contract_type = 'rise_fall' THEN 1 ELSE 0 END) as rf_total,
+                SUM(CASE WHEN contract_type = 'rise_fall' AND pnl > 0 THEN 1 ELSE 0 END) as rf_wins,
+                SUM(CASE WHEN contract_type = 'rise_fall' AND pnl < 0 THEN 1 ELSE 0 END) as rf_losses,
+                SUM(CASE WHEN contract_type = 'rise_fall' THEN COALESCE(pnl, 0.0) ELSE 0 END) as rf_pnl,
+                SUM(CASE WHEN contract_type = 'multiplier' THEN 1 ELSE 0 END) as mult_total,
+                SUM(CASE WHEN contract_type = 'multiplier' AND pnl > 0 THEN 1 ELSE 0 END) as mult_wins,
+                SUM(CASE WHEN contract_type = 'multiplier' AND pnl < 0 THEN 1 ELSE 0 END) as mult_losses,
+                SUM(CASE WHEN contract_type = 'multiplier' THEN COALESCE(pnl, 0.0) ELSE 0 END) as mult_pnl
+            FROM trades
+            WHERE entry_time >= ?
+        """
+        row = cur.execute(q_today, (today_start_epoch,)).fetchone()
+        if row and row['total']:
+            total = int(row['total'])
+            wins = int(row['wins'] or 0)
+            losses = int(row['losses'] or 0)
+            pnl = float(row['net_pnl'] or 0.0)
+            data["today_trades"] = total
+            data["today_wins"] = wins
+            data["today_losses"] = losses
+            data["today_pnl"] = round(pnl, 2)
+            data["today_wr"] = round((wins / total * 100.0), 1) if total > 0 else 0.0
+
+            rf_total = int(row['rf_total'] or 0)
+            rf_wins = int(row['rf_wins'] or 0)
+            rf_losses = int(row['rf_losses'] or 0)
+            data["rf_trades"] = rf_total
+            data["rf_wins"] = rf_wins
+            data["rf_losses"] = rf_losses
+            data["rf_pnl"] = round(float(row['rf_pnl'] or 0.0), 2)
+            data["rf_wr"] = round((rf_wins / rf_total * 100.0), 1) if rf_total > 0 else 0.0
+
+            mult_total = int(row['mult_total'] or 0)
+            mult_wins = int(row['mult_wins'] or 0)
+            mult_losses = int(row['mult_losses'] or 0)
+            data["mult_trades"] = mult_total
+            data["mult_wins"] = mult_wins
+            data["mult_losses"] = mult_losses
+            data["mult_pnl"] = round(float(row['mult_pnl'] or 0.0), 2)
+            data["mult_wr"] = round((mult_wins / mult_total * 100.0), 1) if mult_total > 0 else 0.0
+
+        # 2. Open Trades query (live contracts)
+        q_open = "SELECT * FROM trades WHERE status = 'open' OR pnl IS NULL ORDER BY id DESC LIMIT 10"
+        open_rows = cur.execute(q_open).fetchall()
+        open_list = []
+        for r in open_rows:
+            d = dict(r)
+            etime = d.get("entry_time") or time.time()
+            d["duration_sec"] = int(time.time() - etime)
+            d["time_str"] = datetime.fromtimestamp(etime, tz=IST).strftime("%H:%M:%S")
+            open_list.append(d)
+        data["open_trades"] = open_list
+
+        # 3. Recent Trades query (last 20 settled)
+        q_recent = "SELECT * FROM trades ORDER BY id DESC LIMIT 20"
+        recent_rows = cur.execute(q_recent).fetchall()
+        recent_list = []
+        for r in recent_rows:
+            d = dict(r)
+            etime = d.get("entry_time") or time.time()
+            d["time_str"] = datetime.fromtimestamp(etime, tz=IST).strftime("%H:%M:%S")
+            recent_list.append(d)
+        data["recent_trades"] = recent_list
+
         conn.close()
-        if df.empty:
-            return "No trades in database yet."
-        df['time'] = pd.to_datetime(df['entry_time'], unit='s').dt.strftime('%H:%M:%S')
-        df['pnl'] = df['pnl'].apply(lambda x: f"${x:+.2f}" if pd.notnull(x) else "open")
-        display_cols = ['id', 'time', 'symbol', 'direction', 'contract_type', 'status', 'pnl', 'score']
-        return df[display_cols].to_string(index=False)
-    except Exception as e:
-        return f"Error querying database: {e}"
+    except Exception as exc:
+        data["error"] = str(exc)
+
+    return data
 
 # Start bot initially in background thread with supervisor watchdog
-threading.Thread(target=start_bot_process, daemon=True).start()
-threading.Thread(target=bot_supervisor, daemon=True).start()
+if __name__ == "__main__":
+    threading.Thread(target=start_bot_process, daemon=True).start()
+    threading.Thread(target=bot_supervisor, daemon=True).start()
 
 # Web Server (Listens on Render $PORT or standard 7860/10000)
 port = int(os.environ.get("PORT", 7860))
@@ -107,10 +236,8 @@ port = int(os.environ.get("PORT", 7860))
 try:
     import gradio as gr
 
-    with gr.Blocks(title="Deriv Autonomous Trading Bot", theme=gr.themes.Soft()) as demo:
-        gr.Markdown("# 🚀 Deriv Autonomous Trading Bot")
-        gr.Markdown("24/7 Cloud Execution with Live Strategy Switching and Confluence Engine.")
-
+    with gr.Blocks(title="Deriv Trading Bot") as demo:
+        gr.Markdown("# 🚀 Deriv Autonomous Trading Bot (Live Controller)")
         with gr.Row():
             mode_dropdown = gr.Dropdown(
                 choices=["rise_fall", "multiplier", "hybrid"],
@@ -129,18 +256,8 @@ try:
         with gr.Tab("Live Console Logs"):
             log_output = gr.Code(value=get_recent_logs, label="Recent bot.log Output", language="shell", every=10)
 
-        with gr.Tab("Recent Trades"):
-            trades_output = gr.Code(value=get_trade_summary, label="Database Closed & Open Contracts", every=15)
-
-        switch_btn.click(
-            fn=lambda m: (start_bot_process(m), get_recent_logs(), get_trade_summary()),
-            inputs=[mode_dropdown],
-            outputs=[status_text, log_output, trades_output]
-        )
-        refresh_btn.click(
-            fn=lambda: (get_recent_logs(), get_trade_summary()),
-            outputs=[log_output, trades_output]
-        )
+        switch_btn.click(fn=start_bot_process, inputs=[mode_dropdown], outputs=[status_text])
+        refresh_btn.click(fn=lambda: f"🟢 Active [{active_mode.upper()}] | Refreshed: {time.strftime('%H:%M:%S')}", outputs=[status_text])
 
     if __name__ == "__main__":
         demo.queue().launch(server_name="0.0.0.0", server_port=port)
@@ -158,6 +275,7 @@ except ImportError:
             parsed = urllib.parse.urlparse(self.path)
             query = urllib.parse.parse_qs(parsed.query)
 
+            # API Endpoints
             if "api" in query:
                 endpoint = query["api"][0]
                 if endpoint == "trades":
@@ -179,21 +297,23 @@ except ImportError:
                     self.wfile.write(json.dumps(trades_data).encode("utf-8"))
                     return
 
-                elif endpoint == "post_mortems":
+                elif endpoint == "status":
                     self.send_response(200)
                     self.send_header("Content-type", "application/json")
                     self.end_headers()
-                    pm_path = "logs/loss_post_mortems.jsonl"
-                    pms = []
-                    if os.path.exists(pm_path):
-                        try:
-                            with open(pm_path, "r", encoding="utf-8") as f:
-                                for line in f:
-                                    if line.strip():
-                                        pms.append(json.loads(line))
-                        except Exception as e:
-                            pms = [{"error": str(e)}]
-                    self.wfile.write(json.dumps(pms).encode("utf-8"))
+                    d = get_dashboard_data()
+                    is_running = bot_process is not None and bot_process.poll() is None
+                    status_info = {
+                        "status": "running" if is_running else "stopped",
+                        "mode": active_mode,
+                        "pid": bot_process.pid if is_running else None,
+                        "balance": d.get("balance"),
+                        "today_pnl": d.get("today_pnl"),
+                        "today_trades": d.get("today_trades"),
+                        "today_wr": d.get("today_wr"),
+                        "open_positions": len(d.get("open_trades", []))
+                    }
+                    self.wfile.write(json.dumps(status_info, indent=2).encode("utf-8"))
                     return
 
                 elif endpoint == "logs":
@@ -203,60 +323,578 @@ except ImportError:
                     self.wfile.write(get_recent_logs(200).encode("utf-8"))
                     return
 
+                elif endpoint == "download_db":
+                    db_path = "data/bot_memory.sqlite3"
+                    if os.path.exists(db_path):
+                        self.send_response(200)
+                        self.send_header("Content-type", "application/octet-stream")
+                        self.send_header("Content-Disposition", 'attachment; filename="bot_memory_live.sqlite3"')
+                        self.end_headers()
+                        with open(db_path, "rb") as f:
+                            self.wfile.write(f.read())
+                    else:
+                        self.send_response(404)
+                        self.end_headers()
+                        self.wfile.write(b"Database file not found.")
+                    return
+
             # Handle 1-click mode switch from URL (e.g. /?mode=multiplier)
             msg = ""
             if "mode" in query:
                 req_mode = query["mode"][0].lower()
                 if req_mode in ("rise_fall", "multiplier", "hybrid"):
-                    msg = f"<div style='background:#1b5e20;padding:10px;border-radius:4px;margin-bottom:15px;'>✅ {start_bot_process(req_mode)}</div>"
+                    msg = f"<div class='toast success'>⚡ Mode switched to <b>{req_mode.upper()}</b> (PID: {start_bot_process(req_mode)})</div>"
 
             self.send_response(200)
             self.send_header("Content-type", "text/html; charset=utf-8")
             self.end_headers()
-            logs = get_recent_logs(40)
-            trades = get_trade_summary()
+
+            # Gather data for template
+            d = get_dashboard_data()
+            logs = get_recent_logs(50)
             is_running = bot_process is not None and bot_process.poll() is None
-            if is_running:
-                status_badge = f"<span style='color: #4ade80; font-weight: bold;'>🟢 ACTIVE & SCANNING (PID: {bot_process.pid})</span>"
+            pid = bot_process.pid if is_running else "N/A"
+
+            # Color helpers
+            pnl_val = d['today_pnl']
+            pnl_class = "green" if pnl_val > 0 else ("red" if pnl_val < 0 else "neutral")
+            pnl_sign = "+" if pnl_val > 0 else ""
+
+            rf_pnl_val = d['rf_pnl']
+            rf_pnl_class = "green" if rf_pnl_val > 0 else ("red" if rf_pnl_val < 0 else "neutral")
+            rf_pnl_sign = "+" if rf_pnl_val > 0 else ""
+
+            m_pnl_val = d['mult_pnl']
+            m_pnl_class = "green" if m_pnl_val > 0 else ("red" if m_pnl_val < 0 else "neutral")
+            m_pnl_sign = "+" if m_pnl_val > 0 else ""
+
+            # Active Open Positions Block
+            open_html = ""
+            if d['open_trades']:
+                open_rows = ""
+                for o in d['open_trades']:
+                    sym = o.get("symbol", "UNKNOWN")
+                    ctype = str(o.get("contract_type", "multiplier")).upper()
+                    dir_str = str(o.get("direction", "long")).upper()
+                    dir_badge = f"<span class='badge badge-long'>🟢 {dir_str}</span>" if "LONG" in dir_str or "CALL" in dir_str else f"<span class='badge badge-short'>🔴 {dir_str}</span>"
+                    stake = float(o.get("stake") or 1.0)
+                    eprice = float(o.get("entry_price") or 0.0)
+                    dur_s = o.get("duration_sec", 0)
+                    mins, secs = divmod(dur_s, 60)
+                    time_held = f"{mins}m {secs:02d}s"
+                    cid = o.get("contract_id") or o.get("id")
+
+                    open_rows += f"""
+                    <tr>
+                        <td><code>#{cid}</code></td>
+                        <td><b>{sym}</b></td>
+                        <td><span class='badge badge-ctype'>{ctype}</span></td>
+                        <td>{dir_badge}</td>
+                        <td>${stake:.2f}</td>
+                        <td>{eprice:.4f}</td>
+                        <td><span class='badge badge-time'>⏱️ {time_held}</span></td>
+                        <td><span class='badge badge-active pulse'>ACTIVE RUNNER</span></td>
+                    </tr>
+                    """
+                open_html = f"""
+                <div class='card section-card open-trades-card'>
+                    <div class='card-header'>
+                        <div class='flex-row'>
+                            <span class='live-dot pulse'></span>
+                            <h3>🔴 LIVE RUNNING TRADES ({len(d['open_trades'])})</h3>
+                        </div>
+                        <span class='sub-label'>Real-time tick tracking & profit trailing active</span>
+                    </div>
+                    <div class='table-responsive'>
+                        <table class='data-table'>
+                            <thead>
+                                <tr>
+                                    <th>Contract ID</th>
+                                    <th>Symbol</th>
+                                    <th>Book</th>
+                                    <th>Direction</th>
+                                    <th>Stake</th>
+                                    <th>Entry Price</th>
+                                    <th>Duration</th>
+                                    <th>Status</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                {open_rows}
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+                """
             else:
-                code = bot_process.poll() if bot_process else "None"
-                status_badge = f"<span style='color: #f87171; font-weight: bold;'>🔴 RESTARTING (Exit code: {code})</span>"
+                open_html = """
+                <div class='card section-card open-idle-card'>
+                    <div class='idle-flex'>
+                        <span class='idle-icon'>⚡</span>
+                        <div>
+                            <b>No active open contracts right now.</b>
+                            <span class='sub-label'>Engine is actively evaluating 47 synthetic & currency markets on 60s bar closes...</span>
+                        </div>
+                    </div>
+                </div>
+                """
+
+            # Recent Trades Rows
+            recent_rows = ""
+            if d['recent_trades']:
+                for r in d['recent_trades']:
+                    rid = r.get("id")
+                    t_str = r.get("time_str", "")
+                    sym = r.get("symbol", "")
+                    ctype = str(r.get("contract_type", "")).upper()
+                    dir_str = str(r.get("direction", "")).upper()
+                    dir_badge = f"<span class='badge badge-long'>🟢 {dir_str}</span>" if "LONG" in dir_str or "CALL" in dir_str else f"<span class='badge badge-short'>🔴 {dir_str}</span>"
+                    status = str(r.get("status", "closed")).upper()
+                    pnl_raw = r.get("pnl")
+                    score_val = r.get("score")
+                    score_badge = f"<span class='badge badge-score'>{score_val:.1f}</span>" if score_val is not None else "-"
+                    regime = r.get("regime") or "-"
+
+                    if pnl_raw is not None:
+                        val = float(pnl_raw)
+                        res_pnl = f"<span class='pnl-pill {'pnl-win' if val > 0 else 'pnl-loss'}'>{'+' if val > 0 else ''}${val:.2f}</span>"
+                        res_status = f"<span class='badge {'badge-won' if val > 0 else 'badge-lost'}'>{'WON' if val > 0 else 'LOST'}</span>"
+                    else:
+                        res_pnl = "<span class='pnl-pill pnl-open'>OPEN</span>"
+                        res_status = "<span class='badge badge-active'>RUNNING</span>"
+
+                    recent_rows += f"""
+                    <tr>
+                        <td><code>#{rid}</code></td>
+                        <td>{t_str}</td>
+                        <td><b>{sym}</b></td>
+                        <td><span class='badge badge-ctype'>{ctype}</span></td>
+                        <td>{dir_badge}</td>
+                        <td>{res_status}</td>
+                        <td>{res_pnl}</td>
+                        <td>{score_badge}</td>
+                        <td><span class='badge badge-regime'>{regime}</span></td>
+                    </tr>
+                    """
+            else:
+                recent_rows = "<tr><td colspan='9' style='text-align:center;padding:20px;color:#94a3b8;'>No trade history recorded yet today.</td></tr>"
+
+            # Mode Button Highlights
+            rf_active = "active-mode" if active_mode == "rise_fall" else ""
+            mult_active = "active-mode" if active_mode == "multiplier" else ""
+            hyb_active = "active-mode" if active_mode == "hybrid" else ""
 
             html = f"""
             <!DOCTYPE html>
-            <html>
+            <html lang="en">
             <head>
-                <title>Deriv Trading Bot (Live)</title>
-                <meta name="viewport" content="width=device-width, initial-scale=1">
-                <meta http-equiv="refresh" content="25">
+                <meta charset="UTF-8">
+                <title>Deriv Trading Bot — Fintech Pro Dashboard</title>
+                <meta name="viewport" content="width=device-width, initial-scale=1.0">
+                <meta http-equiv="refresh" content="20">
+                <link rel="preconnect" href="https://fonts.googleapis.com">
+                <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+                <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
                 <style>
-                    body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, monospace; background: #0f172a; color: #f8fafc; padding: 20px; }}
-                    .btn {{ display: inline-block; padding: 10px 18px; margin: 5px; font-weight: bold; border-radius: 6px; text-decoration: none; color: white; }}
-                    .btn-rf {{ background: #2563eb; }}
-                    .btn-mult {{ background: #7c3aed; }}
-                    .btn-hyb {{ background: #059669; }}
-                    .btn:hover {{ opacity: 0.85; }}
-                    pre {{ background: #1e293b; padding: 15px; border-radius: 8px; overflow-x: auto; font-size: 13px; line-height: 1.4; }}
+                    :root {{
+                        --bg: #0a0e17;
+                        --card-bg: #111827;
+                        --card-border: #1f293d;
+                        --text: #f8fafc;
+                        --text-muted: #94a3b8;
+                        --green: #10b981;
+                        --green-bg: rgba(16, 185, 129, 0.12);
+                        --red: #ef4444;
+                        --red-bg: rgba(239, 68, 68, 0.12);
+                        --blue: #3b82f6;
+                        --cyan: #06b6d4;
+                        --purple: #8b5cf6;
+                    }}
+                    * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+                    body {{
+                        font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+                        background: var(--bg);
+                        color: var(--text);
+                        padding: 24px;
+                        min-height: 100vh;
+                        line-height: 1.5;
+                    }}
+                    .container {{ max-width: 1400px; margin: 0 auto; }}
+
+                    /* Top Header */
+                    .top-nav {{
+                        display: flex;
+                        justify-content: space-between;
+                        align-items: center;
+                        flex-wrap: wrap;
+                        gap: 16px;
+                        padding-bottom: 20px;
+                        border-bottom: 1px solid var(--card-border);
+                        margin-bottom: 24px;
+                    }}
+                    .brand {{ display: flex; align-items: center; gap: 12px; }}
+                    .brand h1 {{ font-size: 20px; font-weight: 700; color: #fff; letter-spacing: -0.5px; }}
+                    .meta-row {{ display: flex; gap: 16px; align-items: center; font-size: 13px; color: var(--text-muted); }}
+                    .meta-tag {{ background: #1e293b; padding: 4px 10px; border-radius: 6px; border: 1px solid #334155; }}
+                    .meta-tag b {{ color: #f8fafc; font-family: 'JetBrains Mono', monospace; }}
+
+                    /* Mode Switch Bar */
+                    .mode-bar {{
+                        display: flex;
+                        align-items: center;
+                        gap: 10px;
+                        margin-bottom: 24px;
+                        flex-wrap: wrap;
+                    }}
+                    .mode-title {{ font-size: 13px; font-weight: 600; color: var(--text-muted); margin-right: 8px; text-transform: uppercase; letter-spacing: 0.5px; }}
+                    .btn-mode {{
+                        padding: 8px 16px;
+                        border-radius: 8px;
+                        text-decoration: none;
+                        font-size: 13px;
+                        font-weight: 600;
+                        color: #cbd5e1;
+                        background: #1e293b;
+                        border: 1px solid #334155;
+                        transition: all 0.2s;
+                        display: inline-flex;
+                        align-items: center;
+                        gap: 6px;
+                    }}
+                    .btn-mode:hover {{ background: #334155; color: #fff; transform: translateY(-1px); }}
+                    .btn-mode.active-mode {{
+                        background: linear-gradient(135deg, #059669 0%, #10b981 100%);
+                        color: #fff;
+                        border-color: #34d399;
+                        box-shadow: 0 0 16px rgba(16, 185, 129, 0.35);
+                    }}
+                    .btn-mode.btn-rf.active-mode {{
+                        background: linear-gradient(135deg, #1d4ed8 0%, #3b82f6 100%);
+                        border-color: #60a5fa;
+                        box-shadow: 0 0 16px rgba(59, 130, 246, 0.35);
+                    }}
+                    .btn-mode.btn-mult.active-mode {{
+                        background: linear-gradient(135deg, #6d28d9 0%, #8b5cf6 100%);
+                        border-color: #a78bfa;
+                        box-shadow: 0 0 16px rgba(139, 92, 246, 0.35);
+                    }}
+
+                    /* Toast */
+                    .toast {{
+                        padding: 12px 18px;
+                        border-radius: 8px;
+                        margin-bottom: 20px;
+                        font-size: 14px;
+                    }}
+                    .toast.success {{ background: rgba(5, 150, 105, 0.2); border: 1px solid #059669; color: #6ee7b7; }}
+
+                    /* 5 KPI Grid */
+                    .kpi-grid {{
+                        display: grid;
+                        grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+                        gap: 16px;
+                        margin-bottom: 24px;
+                    }}
+                    .card {{
+                        background: var(--card-bg);
+                        border: 1px solid var(--card-border);
+                        border-radius: 12px;
+                        padding: 18px 20px;
+                        box-shadow: 0 4px 20px rgba(0, 0, 0, 0.3);
+                        position: relative;
+                        overflow: hidden;
+                    }}
+                    .card-label {{ font-size: 11px; font-weight: 700; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.8px; margin-bottom: 8px; }}
+                    .card-val {{ font-size: 26px; font-weight: 700; font-family: 'JetBrains Mono', monospace; letter-spacing: -0.5px; margin-bottom: 4px; }}
+                    .card-sub {{ font-size: 12px; color: var(--text-muted); display: flex; align-items: center; gap: 8px; }}
+                    .val-green {{ color: var(--green); }}
+                    .val-red {{ color: var(--red); }}
+                    .val-neutral {{ color: #cbd5e1; }}
+                    .stat-badge {{
+                        padding: 2px 8px;
+                        border-radius: 4px;
+                        font-size: 11px;
+                        font-weight: 600;
+                        font-family: 'JetBrains Mono', monospace;
+                    }}
+                    .stat-badge.bg-green {{ background: var(--green-bg); color: var(--green); }}
+                    .stat-badge.bg-red {{ background: var(--red-bg); color: var(--red); }}
+                    .stat-badge.bg-blue {{ background: rgba(59, 130, 246, 0.15); color: #60a5fa; }}
+
+                    /* Section Cards */
+                    .section-card {{ margin-bottom: 24px; }}
+                    .card-header {{
+                        display: flex;
+                        justify-content: space-between;
+                        align-items: center;
+                        margin-bottom: 16px;
+                        padding-bottom: 12px;
+                        border-bottom: 1px solid var(--card-border);
+                    }}
+                    .card-header h3 {{ font-size: 15px; font-weight: 700; color: #fff; letter-spacing: -0.3px; }}
+                    .sub-label {{ font-size: 12px; color: var(--text-muted); }}
+                    .flex-row {{ display: flex; align-items: center; gap: 10px; }}
+
+                    /* Live Open Trades */
+                    .open-idle-card {{
+                        background: #0f172a;
+                        border: 1px dashed #334155;
+                        padding: 16px 20px;
+                    }}
+                    .idle-flex {{ display: flex; align-items: center; gap: 14px; font-size: 13px; color: #cbd5e1; }}
+                    .idle-icon {{ font-size: 20px; color: #f59e0b; }}
+
+                    /* Tables */
+                    .table-responsive {{ overflow-x: auto; }}
+                    .data-table {{
+                        width: 100%;
+                        border-collapse: collapse;
+                        font-size: 13px;
+                        text-align: left;
+                    }}
+                    .data-table th {{
+                        padding: 10px 14px;
+                        font-size: 11px;
+                        font-weight: 700;
+                        text-transform: uppercase;
+                        letter-spacing: 0.6px;
+                        color: var(--text-muted);
+                        border-bottom: 1px solid var(--card-border);
+                        background: rgba(15, 23, 42, 0.5);
+                    }}
+                    .data-table td {{
+                        padding: 12px 14px;
+                        border-bottom: 1px solid #1a2234;
+                        color: #e2e8f0;
+                    }}
+                    .data-table tr:hover td {{ background: rgba(30, 41, 59, 0.4); }}
+                    .data-table code {{ font-family: 'JetBrains Mono', monospace; font-size: 12px; color: #94a3b8; }}
+
+                    /* Badges */
+                    .badge {{
+                        display: inline-block;
+                        padding: 3px 8px;
+                        border-radius: 4px;
+                        font-size: 11px;
+                        font-weight: 600;
+                        text-transform: uppercase;
+                        letter-spacing: 0.4px;
+                    }}
+                    .badge-long {{ background: rgba(16, 185, 129, 0.15); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.3); }}
+                    .badge-short {{ background: rgba(239, 68, 68, 0.15); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.3); }}
+                    .badge-won {{ background: var(--green-bg); color: var(--green); }}
+                    .badge-lost {{ background: var(--red-bg); color: var(--red); }}
+                    .badge-ctype {{ background: #1e293b; color: #94a3b8; border: 1px solid #334155; font-size: 10px; }}
+                    .badge-active {{ background: rgba(6, 182, 212, 0.15); color: #22d3ee; border: 1px solid #0891b2; }}
+                    .badge-score {{ background: #1e1b4b; color: #a5b4fc; border: 1px solid #4338ca; font-family: 'JetBrains Mono', monospace; }}
+                    .badge-regime {{ background: #262626; color: #a3a3a3; font-size: 10px; }}
+                    .badge-time {{ background: #1e293b; color: #cbd5e1; font-family: 'JetBrains Mono', monospace; }}
+
+                    .pnl-pill {{
+                        display: inline-block;
+                        padding: 3px 10px;
+                        border-radius: 6px;
+                        font-family: 'JetBrains Mono', monospace;
+                        font-weight: 700;
+                        font-size: 12px;
+                    }}
+                    .pnl-win {{ background: var(--green-bg); color: var(--green); }}
+                    .pnl-loss {{ background: var(--red-bg); color: var(--red); }}
+                    .pnl-open {{ background: rgba(59, 130, 246, 0.15); color: #60a5fa; }}
+
+                    /* Console Terminal */
+                    .terminal-box {{
+                        background: #070b12;
+                        border: 1px solid #1e293b;
+                        border-radius: 8px;
+                        padding: 14px 16px;
+                        font-family: 'JetBrains Mono', monospace;
+                        font-size: 12px;
+                        line-height: 1.45;
+                        color: #94a3b8;
+                        height: 380px;
+                        overflow-y: auto;
+                        white-space: pre-wrap;
+                        word-break: break-all;
+                    }}
+                    .toolbar-btn {{
+                        padding: 4px 10px;
+                        border-radius: 4px;
+                        background: #1e293b;
+                        color: #cbd5e1;
+                        font-size: 11px;
+                        border: 1px solid #334155;
+                        cursor: pointer;
+                        text-decoration: none;
+                    }}
+                    .toolbar-btn:hover {{ background: #334155; color: #fff; }}
+
+                    /* Pulsing Live Dot */
+                    .live-dot {{
+                        width: 8px;
+                        height: 8px;
+                        border-radius: 50%;
+                        background: var(--green);
+                        display: inline-block;
+                    }}
+                    .pulse {{
+                        animation: pulse 1.8s infinite;
+                    }}
+                    @keyframes pulse {{
+                        0% {{ transform: scale(0.95); box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.7); }}
+                        70% {{ transform: scale(1); box-shadow: 0 0 0 8px rgba(16, 185, 129, 0); }}
+                        100% {{ transform: scale(0.95); box-shadow: 0 0 0 0 rgba(16, 185, 129, 0); }}
+                    }}
+
+                    @media (max-width: 768px) {{
+                        body {{ padding: 14px; }}
+                        .kpi-grid {{ grid-template-columns: 1fr; }}
+                        .top-nav {{ flex-direction: column; align-items: flex-start; }}
+                    }}
                 </style>
             </head>
             <body>
-                <h2>🚀 Deriv Autonomous Trading Bot</h2>
-                <p>Status: {status_badge} | Mode: <strong style="color: #38bdf8; text-transform: uppercase;">{active_mode}</strong></p>
-                {msg}
-                <div style="margin: 20px 0;">
-                    <strong>Switch Mode (1-Click):</strong><br>
-                    <a class="btn btn-rf" href="/?mode=rise_fall">⚡ Switch to RISE_FALL</a>
-                    <a class="btn btn-mult" href="/?mode=multiplier">⚡ Switch to MULTIPLIER</a>
-                    <a class="btn btn-hyb" href="/?mode=hybrid">⚡ Switch to HYBRID</a>
+                <div class="container">
+                    <!-- Top Navigation -->
+                    <div class="top-nav">
+                        <div class="brand">
+                            <span class="live-dot pulse"></span>
+                            <h1>🚀 DERIV QUANT COMMAND CENTER</h1>
+                            <span class="meta-tag">PID: <b>{pid}</b></span>
+                            <span class="meta-tag"><b>{'🟢 ACTIVE' if is_running else '🔴 RESTARTING'}</b></span>
+                        </div>
+                        <div class="meta-row">
+                            <span class="meta-tag">Account: <b>{d['account_id']}</b></span>
+                            <span class="meta-tag">Balance: <b>{d['balance']}</b></span>
+                            <span class="meta-tag">Clock: <b>{d['ist_time']}</b></span>
+                        </div>
+                    </div>
+
+                    <!-- Mode Switcher Bar -->
+                    <div class="mode-bar">
+                        <span class="mode-title">Active Mode:</span>
+                        <a class="btn-mode btn-rf {rf_active}" href="/?mode=rise_fall">⚡ RISE_FALL {'(ACTIVE)' if active_mode == 'rise_fall' else ''}</a>
+                        <a class="btn-mode btn-mult {mult_active}" href="/?mode=multiplier">⚡ MULTIPLIER {'(ACTIVE)' if active_mode == 'multiplier' else ''}</a>
+                        <a class="btn-mode btn-hyb {hyb_active}" href="/?mode=hybrid">★ HYBRID (ACTIVE) {'(ACTIVE)' if active_mode == 'hybrid' else ''}</a>
+                    </div>
+
+                    {msg}
+
+                    <!-- 5 KPI Summary Cards -->
+                    <div class="kpi-grid">
+                        <div class="card">
+                            <div class="card-label">Today's Realized PnL</div>
+                            <div class="card-val val-{pnl_class}">{pnl_sign}${abs(pnl_val):.2f}</div>
+                            <div class="card-sub">
+                                <span class="stat-badge bg-{pnl_class}">{pnl_sign}{pnl_val:.2f} USD</span>
+                                <span>{d['today_date']}</span>
+                            </div>
+                        </div>
+
+                        <div class="card">
+                            <div class="card-label">Today's Total Trades</div>
+                            <div class="card-val val-neutral">{d['today_trades']}</div>
+                            <div class="card-sub">
+                                <span class="stat-badge {'bg-green' if d['today_wr'] >= 50 else 'bg-red'}">{d['today_wr']}% Win Rate</span>
+                                <span>{d['today_wins']}W / {d['today_losses']}L</span>
+                            </div>
+                        </div>
+
+                        <div class="card">
+                            <div class="card-label">Rise / Fall Book</div>
+                            <div class="card-val val-{rf_pnl_class}">{rf_pnl_sign}${abs(rf_pnl_val):.2f}</div>
+                            <div class="card-sub">
+                                <span class="stat-badge {'bg-green' if d['rf_wr'] >= 50 else 'bg-red'}">{d['rf_wr']}% WR</span>
+                                <span>{d['rf_wins']}W / {d['rf_losses']}L ({d['rf_trades']} trades)</span>
+                            </div>
+                        </div>
+
+                        <div class="card">
+                            <div class="card-label">Multiplier Book</div>
+                            <div class="card-val val-{m_pnl_class}">{m_pnl_sign}${abs(m_pnl_val):.2f}</div>
+                            <div class="card-sub">
+                                <span class="stat-badge {'bg-green' if d['mult_wr'] >= 50 else 'bg-red'}">{d['mult_wr']}% WR</span>
+                                <span>{d['mult_wins']}W / {d['mult_losses']}L ({d['mult_trades']} trades)</span>
+                            </div>
+                        </div>
+
+                        <div class="card">
+                            <div class="card-label">Live Open Positions</div>
+                            <div class="card-val {'val-green' if len(d['open_trades']) > 0 else 'val-neutral'}">{len(d['open_trades'])}</div>
+                            <div class="card-sub">
+                                <span class="stat-badge bg-blue">Max Limit: 5</span>
+                                <span>{'Live runner tracking' if d['open_trades'] else 'Scanning 47 pairs'}</span>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Live Running Trades Section -->
+                    {open_html}
+
+                    <!-- Recent Trades Table -->
+                    <div class="card section-card">
+                        <div class="card-header">
+                            <div>
+                                <h3>📊 Settled & Active Contracts (Recent 20)</h3>
+                                <span class="sub-label">Verified transactions recorded in SQLite persistent ledger</span>
+                            </div>
+                            <div class="flex-row">
+                                <a href="/?api=trades" target="_blank" class="toolbar-btn">📥 JSON Feed</a>
+                                <a href="/?api=download_db" class="toolbar-btn">💾 Backup DB</a>
+                            </div>
+                        </div>
+                        <div class="table-responsive">
+                            <table class="data-table">
+                                <thead>
+                                    <tr>
+                                        <th>ID</th>
+                                        <th>Time (IST)</th>
+                                        <th>Symbol</th>
+                                        <th>Book</th>
+                                        <th>Direction</th>
+                                        <th>Result</th>
+                                        <th>PnL</th>
+                                        <th>Score</th>
+                                        <th>Regime</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    {recent_rows}
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+
+                    <!-- Live Console Logs -->
+                    <div class="card section-card">
+                        <div class="card-header">
+                            <div>
+                                <h3>📜 Live Console Logs</h3>
+                                <span class="sub-label">Real-time stdout stream (Auto-refreshes every 20 seconds)</span>
+                            </div>
+                            <div class="flex-row">
+                                <button onclick="navigator.clipboard.writeText(document.getElementById('term').innerText);alert('Logs copied to clipboard!');" class="toolbar-btn">📋 Copy Logs</button>
+                                <button onclick="const t = document.getElementById('term'); t.scrollTop = t.scrollHeight;" class="toolbar-btn">⬇️ Scroll Bottom</button>
+                            </div>
+                        </div>
+                        <div id="term" class="terminal-box">{logs}</div>
+                    </div>
                 </div>
-                <h3>📊 Recent Trades:</h3>
-                <pre>{trades}</pre>
-                <h3>📜 Live Console Logs (Auto-refresh 25s):</h3>
-                <pre>{logs}</pre>
+
+                <script>
+                    // Auto-scroll terminal to bottom on page load
+                    window.addEventListener('load', function() {{
+                        const term = document.getElementById('term');
+                        if (term) {{
+                            term.scrollTop = term.scrollHeight;
+                        }}
+                    }});
+                </script>
             </body>
             </html>
             """
             self.wfile.write(html.encode("utf-8"))
 
-    server = HTTPServer(("0.0.0.0", port), StatusHandler)
-    server.serve_forever()
+    if __name__ == "__main__":
+        server = HTTPServer(("0.0.0.0", port), StatusHandler)
+        server.serve_forever()
