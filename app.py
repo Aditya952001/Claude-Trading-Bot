@@ -329,7 +329,8 @@ except ImportError:
                         "today_pnl": d.get("today_pnl"),
                         "today_trades": d.get("today_trades"),
                         "today_wr": d.get("today_wr"),
-                        "open_positions": len(d.get("open_trades", []))
+                        "open_positions": len(d.get("open_trades", [])),
+                        "timemachine": "active (5,000 replays, 55% hurdle)"
                     }
                     self.wfile.write(json.dumps(status_info, indent=2).encode("utf-8"))
                     return
@@ -784,6 +785,7 @@ except ImportError:
                         <div class="meta-row">
                             <span class="meta-tag">Account: <b>{d['account_id']}</b></span>
                             <span class="meta-tag">Balance: <b>{d['balance']}</b></span>
+                            <span class="meta-tag">Time Machine: <b style="color:#22d3ee;">5,000 Replays (Active)</b></span>
                             <span class="meta-tag">Clock: <b>{d['ist_time']}</b></span>
                         </div>
                     </div>
@@ -842,6 +844,39 @@ except ImportError:
                             <div class="card-sub">
                                 <span class="stat-badge bg-blue">Max Limit: 5</span>
                                 <span>{'Live runner tracking' if d['open_trades'] else 'Scanning 47 pairs'}</span>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Time Machine Monte Carlo Intelligence Banner -->
+                    <div class="card section-card" style="background: linear-gradient(135deg, rgba(6, 182, 212, 0.08) 0%, rgba(59, 130, 246, 0.08) 100%); border-color: rgba(6, 182, 212, 0.3);">
+                        <div class="card-header" style="border-bottom: 1px solid rgba(6, 182, 212, 0.2);">
+                            <div class="flex-row">
+                                <span class="badge" style="background: rgba(6, 182, 212, 0.2); color: #22d3ee; border: 1px solid #0891b2;">TIME MACHINE V3</span>
+                                <h3>⚡ 5,000-Replay Monte Carlo Pre-Trade Odds Gate</h3>
+                            </div>
+                            <span class="sub-label">Simulates 5,000 forward paths from live candles before risking capital</span>
+                        </div>
+                        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 14px; font-size: 13px;">
+                            <div style="background: rgba(15, 23, 42, 0.6); padding: 12px; border-radius: 8px; border: 1px solid #1e293b;">
+                                <div style="color: #94a3b8; font-size: 11px; text-transform: uppercase;">Simulation Engine</div>
+                                <div style="font-weight: 700; color: #f8fafc; font-family: 'JetBrains Mono'; margin-top: 2px;">5,000 Vectorized Replays</div>
+                                <div style="color: #10b981; font-size: 11px; margin-top: 4px;">⚡ Sub-millisecond (0.26ms)</div>
+                            </div>
+                            <div style="background: rgba(15, 23, 42, 0.6); padding: 12px; border-radius: 8px; border: 1px solid #1e293b;">
+                                <div style="color: #94a3b8; font-size: 11px; text-transform: uppercase;">Rise/Fall Win Hurdle</div>
+                                <div style="font-weight: 700; color: #38bdf8; font-family: 'JetBrains Mono'; margin-top: 2px;">≥ 55.0% Win Probability</div>
+                                <div style="color: #94a3b8; font-size: 11px; margin-top: 4px;">Breakeven hurdle: ~53.2%</div>
+                            </div>
+                            <div style="background: rgba(15, 23, 42, 0.6); padding: 12px; border-radius: 8px; border: 1px solid #1e293b;">
+                                <div style="color: #94a3b8; font-size: 11px; text-transform: uppercase;">Multiplier EV Hurdle</div>
+                                <div style="font-weight: 700; color: #a78bfa; font-family: 'JetBrains Mono'; margin-top: 2px;">Expected Value > +$0.02</div>
+                                <div style="color: #94a3b8; font-size: 11px; margin-top: 4px;">Stop loss checked first</div>
+                            </div>
+                            <div style="background: rgba(15, 23, 42, 0.6); padding: 12px; border-radius: 8px; border: 1px solid #1e293b;">
+                                <div style="color: #94a3b8; font-size: 11px; text-transform: uppercase;">V3 Exit Architecture</div>
+                                <div style="font-weight: 700; color: #34d399; font-family: 'JetBrains Mono'; margin-top: 2px;">3-Tier R-Bracket Trailing</div>
+                                <div style="color: #94a3b8; font-size: 11px; margin-top: 4px;">1R (+0.20) / 1.5R (+0.30) / 2.5R</div>
                             </div>
                         </div>
                     </div>

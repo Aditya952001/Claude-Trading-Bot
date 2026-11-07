@@ -347,25 +347,17 @@ class RiskManager:
         if now - self.last_close_ts.get(intent.symbol, 0) < cooldown:
             veto.append("symbol cooldown after last close")
 
-        # ---- AI Dynamic Asset Filter & Pruner ----
-        # In demo exploration mode, do not hard-block assets so we can gather telemetry and optimize them
-        ctype = getattr(intent, "contract_type", "multiplier")
-        if ctype != "rise_fall" and self.store and hasattr(self.store, "get_symbol_stats"):
+        # ---- AI Dynamic Asset Filter & Pruner (Approach 3) ----
+        # Dynamically evaluates symbol performance in the live SQLite journal across both books
+        if self.store and hasattr(self.store, "get_symbol_stats"):
             stats = self.store.get_symbol_stats(intent.symbol, limit=15)
-            if stats["trades"] >= 5 and stats["win_rate"] < 0.30 and stats["net_pnl"] < -0.50:
-                veto.append(f"AI asset pruner: {intent.symbol} win rate {stats['win_rate']*100:.0f}% (< 30%) with net loss in memory")
+            if stats["trades"] >= 5 and stats["win_rate"] < 0.45 and stats["net_pnl"] < -0.30:
+                veto.append(f"Dynamic asset pruner: {intent.symbol} recent win rate {stats['win_rate']*100:.0f}% (< 45%) with net loss ${stats['net_pnl']:.2f}")
             elif stats["consecutive_losses"] >= 3:
                 last_loss_time = self.last_close_ts.get(intent.symbol, 0)
-                if now - last_loss_time < 3600:
-                    veto.append(f"AI asset cooldown: {intent.symbol} in cooldown after {stats['consecutive_losses']} consecutive losses")
-        elif ctype == "rise_fall":
-            # A v11 hard blacklist (1HZ15V + forex tokens) was removed here:
-            # 1HZ15V is average in the 14-day replay (18 trades, 50% WR,
-            # -$0.06/trade) and the blacklist came from 3 live losses. Forex
-            # is already excluded by RF_ALLOWED_ASSETS, so those tokens were
-            # dead code. Asset-level pruning for RF belongs in the edge guard
-            # (rf_edge_symbol_min_trades), which uses a sample-size threshold.
-            pass
+                if now - last_loss_time < 4 * 3600:  # 4-hour dynamic cooldown
+                    remaining_min = int((4 * 3600 - (now - last_loss_time)) / 60)
+                    veto.append(f"Dynamic asset cooldown: {intent.symbol} in 4h cooldown ({remaining_min}m remaining) after {stats['consecutive_losses']} consecutive losses")
 
         if ctype == "rise_fall" and self.cfg.rf_edge_guard and self.store \
                 and hasattr(self.store, "rf_edge_stats"):

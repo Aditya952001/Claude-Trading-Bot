@@ -61,51 +61,27 @@ from config import StrategyConfig
 COMPONENTS = ("trend", "cross", "rsi", "bbands", "macd")
 MIN_SCORE_FLOOR = 3.5   # Raised to 3.5 to demand >= 4/5 indicator confluence (eliminates 40% WR low-conviction entries)
 
-# Empirical Toxic / Defective instruments identified in 1,346-trade walk-forward audit (Oct 29 - Nov 7, 2026)
-# Globally toxic symbols across all books (defective tick structure, random gaps, noise, negative expectancy)
-TOXIC_SYMBOLS = frozenset({
-    "R_10", "R_50", "R_75",                   # Standard volatility indices (40-46% WR, -$24.22 loss)
-    "1HZ90V", "1HZ50V", "1HZ10V",             # Negative 1HZ variants (-$20.28 loss)
-    "JD75", "JD10",                           # Jump gaps bypass stops (-$9.61 loss)
-    "STPRNG3", "STPRNG4", "STPRNG5",          # Low-liquidity step indices with wide spreads
-    "CRYETHUSD", "CRYBTCUSD"                  # Crypto multi-day negative drag (-$6.05 loss)
-})
-
-# Multiplier exclusions: Spike-prone Boom indices, defective Crash, and off-hour/weekend Forex spread traps
-EXCLUDED_MULT_SYMBOLS = frozenset({
-    "BOOM50", "BOOM300N", "BOOM500", "BOOM600", "BOOM900", "BOOM1000",
-    "CRASH150N", "CRASH500", "CRASH600",
-    "R_100", "STPRNG4", "STPRNG5",
-    "FRXUSDJPY", "FRXUSDCAD", "FRXAUDUSD", "FRXEURUSD", "FRXGBPUSD", "FRXUSDCHF", "FRXEURJPY", "FRXGBPJPY"
-})
-
-# Rise/Fall exclusions: Whipsaw synthetics, spike indices, and wide-spread forex digitals
-EXCLUDED_RF_SYMBOLS = frozenset({
-    "1HZ25V", "1HZ30V", "1HZ75V", "JD50",
-    "BOOM50", "BOOM150N", "BOOM300N", "BOOM500", "BOOM600", "BOOM900", "BOOM1000",
-    "CRASH50", "CRASH150N", "CRASH300", "CRASH300N", "CRASH500", "CRASH600", "CRASH900", "CRASH1000",
-    "FRXUSDCHF", "FRXXAUUSD", "FRXXAGUSD", "FRXGBPUSD", "FRXEURJPY", "FRXGBPJPY"
-})
+# Approach 3: Fully Dynamic Asset Universe
+# Hardcoded static blacklists are removed. The engine evaluates all supported assets,
+# while DerivTimeMachine (5,000-replay Monte Carlo) and the SQLite Self-Learner
+# dynamic asset pruner gate and cooldown underperforming symbols in real-time.
+TOXIC_SYMBOLS = frozenset()
+EXCLUDED_MULT_SYMBOLS = frozenset()
+EXCLUDED_RF_SYMBOLS = frozenset()
 
 
 def rf_symbol_excluded(symbol: str) -> bool:
-    """True if this instrument is excluded from Rise/Fall."""
-    sym = symbol.upper()
-    return sym in EXCLUDED_RF_SYMBOLS or sym in TOXIC_SYMBOLS
+    """Dynamic Approach 3: No static blacklist; DerivTimeMachine gates entries dynamically."""
+    return False
 
 
 def mult_symbol_excluded(symbol: str) -> bool:
-    """True if this instrument is excluded from Multipliers."""
-    sym = symbol.upper()
-    return sym in EXCLUDED_MULT_SYMBOLS or sym in TOXIC_SYMBOLS
+    """Dynamic Approach 3: No static blacklist; DerivTimeMachine gates entries dynamically."""
+    return False
 
 
 def symbol_excluded(symbol: str, contract_type: str = "rise_fall") -> bool:
-    """Check instrument eligibility based on contract type."""
-    if contract_type == "rise_fall":
-        return rf_symbol_excluded(symbol)
-    if contract_type == "multiplier":
-        return mult_symbol_excluded(symbol)
+    """Dynamic Approach 3: No static blacklist; DerivTimeMachine gates entries dynamically."""
     return False
 
 
@@ -117,7 +93,7 @@ class EntryTuning:
     # regime / market-quality gates
     adx_floor: float = 20.0
     adx_floor_fast: float = 22.0          # Jump (JD*) and 1-second (1HZ*) indices
-    atr_pctile_floor: float = 0.10        # NEW: skip dead markets (spread/ties dominate)
+    atr_pctile_floor: float = 0.20        # Volatility expansion gate: skip dead markets (< 20th percentile)
     # structure and extension
     min_spread_atr: float = 0.015         # |EMA fast - EMA slow| >= this * ATR
     max_ext_fast_atr: float = 0.80        # price within this many ATR of EMA fast
@@ -495,7 +471,7 @@ class StrategyEngine:
         else:
             return self._rej(symbol, "score")
 
-        fail = self._gates(d, last, adx, sym, params, contract_type)
+        fail = self._gates(d, last, prev, adx, sym, params, contract_type)
         if fail:
             return self._rej(symbol, fail)
 
@@ -513,12 +489,22 @@ class StrategyEngine:
             indicators=snapshot, components=votes, duration=dur, duration_reason=why,
         )
 
-    def _gates(self, d: int, last: pd.Series, adx: float, sym: str, params: StrategyParams,
+    def _gates(self, d: int, last: pd.Series, prev: Optional[pd.Series], adx: float, sym: str, params: StrategyParams,
                contract_type: str) -> Optional[str]:
         """All hard gates in direction space (d=+1 long, d=-1 short). Returns failing gate or None."""
         T = self.tuning
         close, atr = float(last["close"]), float(last["atr"])
         rf = contract_type == "rise_fall"
+
+        # Volatility Expansion Gate (adapted from day-trader-skill)
+        # Dead markets (< 20th percentile ATR) produce chop, spread traps and slippage
+        if float(last.get("atr_pctile", 0.50)) < T.atr_pctile_floor:
+            return "low_volatility"
+
+        # Minimum Candle Range: must be at least 0.35 * ATR (rejects micro-bars)
+        candle_range = max(1e-12, float(last["high"]) - float(last["low"]))
+        if candle_range < 0.35 * atr:
+            return "micro_range"
 
         # candle conviction: body size, direction, and close location (rejects wick-heavy bars)
         if float(last["body_ratio"]) < (T.min_body_rise_fall if rf else T.min_body_multiplier) \
@@ -527,6 +513,14 @@ class StrategyEngine:
         clv = float(last["clv"]) if d > 0 else 1.0 - float(last["clv"])
         if clv < (T.min_clv_rise_fall if rf else T.min_clv_multiplier):
             return "candle_close"
+
+        # Micro-Pullback Trap Filter (adapted from day-trader-skill trader-entry)
+        # Long: Close must not fail below prior bar low; Short: Close must not fail above prior bar high
+        if prev is not None:
+            if d > 0 and close < float(prev["low"]):
+                return "bull_trap"
+            elif d < 0 and close > float(prev["high"]):
+                return "bear_trap"
 
         # higher-timeframe trend must agree (price side and slope)
         if d * (close - float(last["htf_ema"])) < 0 or d * float(last["htf_slope"]) <= 0:

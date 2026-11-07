@@ -267,10 +267,10 @@ class Config:
     # Rise/Fall asset policy. Forex/metal digitals pay ~0.79-0.82 with a spread,
     # i.e. a 55.5% breakeven on a 1-minute random walk; the backtest measured 40%
     # out-of-sample. They are excluded unless explicitly opted in.
-    # Rise/Fall asset policy - OPTIMIZED based on 1,346-trade walk-forward audit
-    # Proven winners: 1HZ100V (69.4% WR, +$11.13), STPRNG (62.5% WR, +$3.50), JD25 (70% WR, +$3.44), R_100 (54% WR, +$0.69)
-    # Only allow continuous synthetics by default; forex/commodities excluded
-    rf_allowed_assets: Tuple[str, ...] = ("synthetic",)
+    # Approach 3 Dynamic Asset Policy:
+    # All asset classes open for evaluation; DerivTimeMachine (5,000 Monte Carlo replays)
+    # and the SQLite dynamic pruner gate individual instruments dynamically in real-time.
+    rf_allowed_assets: Tuple[str, ...] = ("synthetic", "forex", "commodities", "crypto")
     # The LLM pre-trade veto is advisory by default (log-only). It added latency
     # (429s) and its rules were fitted to a 65-trade sample with no OOS edge.
     gemini_veto_enabled: bool = False
@@ -279,6 +279,13 @@ class Config:
     active_hours_filter_enabled: bool = True
     active_hours_ist_start: int = 8   # 08:00 AM IST
     active_hours_ist_end: int = 21    # 09:00 PM IST (exclusive: up to 20:59:59)
+
+    # Time Machine Monte Carlo Validator (Adapted from day-trader-skill)
+    # Replays 5,000 forward paths from live candle return distributions before placing orders
+    timemachine_enabled: bool = True
+    timemachine_replays: int = 5000
+    timemachine_rf_hurdle: float = 0.550     # 55.0% min win probability required for Rise/Fall
+    timemachine_mult_min_ev: float = 0.020   # +$0.02 EV per $1.00 staked required for Multipliers
 
     # --- Hybrid isolation ---------------------------------------------------
     # In HYBRID mode Multiplier and Rise/Fall run as two separate books. Each
@@ -373,7 +380,7 @@ class Config:
                   rise_fall_duration_unit=rf_unit,
                   rf_allowed_assets=tuple(
                       a.strip().lower() for a in
-                      os.getenv("RF_ALLOWED_ASSETS", "synthetic").split(",") if a.strip()
+                      os.getenv("RF_ALLOWED_ASSETS", "synthetic,forex,commodities,crypto").split(",") if a.strip()
                   ),
                   gemini_veto_enabled=os.getenv("GEMINI_VETO_ENABLED", "false").lower()
                   in ("true", "1", "yes"),
@@ -381,6 +388,11 @@ class Config:
                   in ("true", "1", "yes"),
                   active_hours_ist_start=int(os.getenv("ACTIVE_HOURS_IST_START", "8")),
                   active_hours_ist_end=int(os.getenv("ACTIVE_HOURS_IST_END", "21")),
+                  timemachine_enabled=os.getenv("TIMEMACHINE_ENABLED", "true").lower()
+                  in ("true", "1", "yes"),
+                  timemachine_replays=int(os.getenv("TIMEMACHINE_REPLAYS", "5000")),
+                  timemachine_rf_hurdle=float(os.getenv("TIMEMACHINE_RF_HURDLE", "0.550")),
+                  timemachine_mult_min_ev=float(os.getenv("TIMEMACHINE_MULT_MIN_EV", "0.020")),
                   hybrid_isolated_risk=os.getenv("HYBRID_ISOLATED_RISK", "true").lower()
                   in ("true", "1", "yes"),
                   hybrid_block_cross_symbol=os.getenv("HYBRID_BLOCK_CROSS_SYMBOL", "true").lower()

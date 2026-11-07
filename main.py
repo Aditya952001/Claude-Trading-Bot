@@ -35,6 +35,8 @@ from risk_manager import (HARD_MAX_TOTAL_OPEN_RISK, OpenPosition, RiskManager,
                           TradeIntent)
 from strategy_engine import (StrategyEngine, compute_indicators,
                              mult_symbol_excluded, rf_symbol_excluded, symbol_excluded)
+from deriv_timemachine import DerivTimeMachine
+from deriv_exit_planner import DerivExitPlanner, BracketExitPlan
 from telegram_notifier import TelegramNotifier
 
 log = logging.getLogger("bot")
@@ -59,6 +61,7 @@ class ActiveTradeTracker:
     exit_reason: str = "Broker settlement / market close"
     entry_indicators: dict = field(default_factory=dict)
     pre_trade_veto: str = ""
+    exit_plan: Optional[BracketExitPlan] = None
 
 
 def setup_logging(log_dir: str, level: str) -> None:
@@ -116,6 +119,19 @@ class TradingBot:
         # contract closes. This is not a static split — both books scan their
         # full capability sets.
         self.gemini = GeminiAdvisor()
+        self.timemachine = DerivTimeMachine(
+            replays=getattr(cfg, "timemachine_replays", 5000),
+            rf_edge_hurdle=getattr(cfg, "timemachine_rf_hurdle", 0.550),
+            mult_min_ev_usd=getattr(cfg, "timemachine_mult_min_ev", 0.020)
+        )
+        self.exit_planner = DerivExitPlanner(
+            risk_unit_usd=getattr(cfg.risk, "max_loss_cut_usd", 0.20),
+            tier1_r=1.0,
+            tier2_r=1.5,
+            tier3_r=2.5,
+            trail_fraction=getattr(cfg.risk, "trail_profit_fraction", 0.75),
+            green_shield_lock_usd=0.10,
+        )
         self.telegram = TelegramNotifier(
             bot_token=cfg.telegram.bot_token,
             chat_id=cfg.telegram.chat_id,
@@ -155,12 +171,11 @@ class TradingBot:
             return "rise_fall"
         if self.cfg.trade_mode is TradeMode.MULTIPLIER:
             return "multiplier"
-        # In HYBRID mode: if symbol is excluded from multipliers, scan as rise_fall
-        if mult_symbol_excluded(symbol) and sc.supports_rise_fall:
+        if self.cfg.hybrid_signal_priority == "rise_fall" and sc.supports_rise_fall and self._leg_enabled("rise_fall", symbol):
             return "rise_fall"
-        if sc.supports_multiplier and not mult_symbol_excluded(symbol) and self._leg_enabled("multiplier", symbol):
+        if sc.supports_multiplier and self._leg_enabled("multiplier", symbol):
             return "multiplier"
-        if sc.supports_rise_fall and not rf_symbol_excluded(symbol) and self._leg_enabled("rise_fall", symbol):
+        if sc.supports_rise_fall and self._leg_enabled("rise_fall", symbol):
             return "rise_fall"
         return "multiplier"
 
@@ -926,6 +941,48 @@ class TradingBot:
         except Exception as exc:
             log.warning("Gemini veto check notice (%s); failing open to allow validated trade", exc)
 
+        # Monte Carlo Pre-Trade Odds Validator (Adapted from day-trader-skill Time Machine)
+        # Replays 5,000 forward paths from live candle return distributions before risking capital
+        if getattr(self.cfg, "timemachine_enabled", True):
+            tm_approved_orders = []
+            for o in orders_to_place:
+                if o.contract_type == "rise_fall":
+                    tm_verdict = self.timemachine.validate_rise_fall(
+                        symbol=symbol,
+                        candles=feed.frame(),
+                        entry_price=price,
+                        direction=o.direction,
+                        duration_bars=getattr(o, "duration", 3),
+                        payout_rate=0.88,
+                        stake=o.stake
+                    )
+                else:
+                    tm_verdict = self.timemachine.validate_multiplier(
+                        symbol=symbol,
+                        candles=feed.frame(),
+                        entry_price=price,
+                        direction=o.direction,
+                        stop_loss_usd=o.stop_loss_amount,
+                        take_profit_usd=o.take_profit_amount,
+                        stake=o.stake,
+                        multiplier=o.multiplier
+                    )
+
+                if not tm_verdict.approved:
+                    log.info("TIMEMACHINE VETO [%s %s %s]: %s",
+                             o.contract_type.upper(), symbol, o.direction, tm_verdict.reason)
+                    continue
+
+                log.info("TIMEMACHINE PASS [%s %s %s]: Win Prob %.1f%% >= %.1f%% hurdle | EV: +$%.3f (simulated in %.1fms)",
+                         o.contract_type.upper(), symbol, o.direction,
+                         tm_verdict.win_probability * 100, tm_verdict.breakeven_hurdle * 100,
+                         tm_verdict.expected_value, tm_verdict.elapsed_ms)
+                tm_approved_orders.append(o)
+
+            orders_to_place = tm_approved_orders
+            if not orders_to_place:
+                return
+
         if self.dry_run:
             for o in orders_to_place:
                 if o.contract_type == "multiplier":
@@ -968,6 +1025,17 @@ class TradingBot:
                     f"╚════════════════════════════════════════════════════════════════════════╝"
                 )
                 log.info(open_card)
+                exit_plan = None
+                if o.contract_type == "multiplier":
+                    exit_plan = self.exit_planner.plan_bracket(
+                        symbol=o.symbol, direction=o.direction,
+                        entry_price=price, atr=sig.atr,
+                        stake=o.stake, multiplier=o.multiplier
+                    )
+                    log.info("BRACKET PLANNED [%s]: 1R SL=$%.4f | 1.0R T1=+$%.2f ($%.4f) | 1.5R T2=+$%.2f ($%.4f) | 2.5R T3=+$%.2f ($%.4f)",
+                             o.symbol, exit_plan.stop_price, exit_plan.tier1_usd, exit_plan.tier1_price,
+                             exit_plan.tier2_usd, exit_plan.tier2_price, exit_plan.tier3_usd, exit_plan.tier3_price)
+
                 self._book_for(o.contract_type).register_open(cid, o.symbol, o.risk_amount, o.stake, contract_type=o.contract_type)
                 self._active_trackers[cid] = ActiveTradeTracker(
                     contract_id=cid, symbol=o.symbol, direction=o.direction,
@@ -975,6 +1043,7 @@ class TradingBot:
                     contract_type=o.contract_type,
                     entry_indicators=dict(sig.indicators),
                     pre_trade_veto=ai_reason,
+                    exit_plan=exit_plan,
                 )
                 self.store.log_open_trade(
                     contract_id=cid, symbol=o.symbol, asset_class=sc.asset_class.value,
