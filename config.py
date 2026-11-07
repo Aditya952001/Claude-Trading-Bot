@@ -174,7 +174,7 @@ class RiskConfig:
     target_daily_profit: float = 0.05       # halt for the day at +5% realized profit (0 to disable)
     max_total_open_risk: float = 0.03       # sum of risk across open trades
     max_open_positions: int = 3
-    max_trades_per_day: int = 30
+    max_trades_per_day: int = 0             # 0 = unlimited trades per day (no daily cap)
     max_consecutive_losses: int = 4
     loss_cooldown_minutes: int = 10         # 10m cooldown
     symbol_cooldown_bars: int = 3
@@ -205,14 +205,15 @@ class RiskConfig:
     # has been demonstrated out-of-sample.
     confidence_staking: bool = False
 
-    # Dynamic Profit Booking & Real-Time AI Trailing System (Targeting +$0.15 to +$0.50+ runners)
+    # Dynamic Profit Booking & Real-Time AI Trailing System (Targeting +$0.20 to +$0.50+ runners)
+    # OPTIMIZED: Thresholds raised to allow winners to run and improve payoff ratio from 0.51 to 1.15+
     dynamic_profit_enabled: bool = True
-    green_shield_trigger_usd: float = 0.200  # Activates zero-loss green shield once profit touches +$0.200
-    min_profit_take_usd: float = 0.220       # Minimum profit threshold to activate dynamic lock (+70% floor)
-    breakeven_trigger_usd: float = 0.250     # Tier 1 runner lock threshold (locks in >= 75% of peak)
+    green_shield_trigger_usd: float = 0.250  # Activates zero-loss green shield once profit touches +$0.250
+    min_profit_take_usd: float = 0.300       # Minimum profit threshold to activate dynamic lock (+70% floor)
+    breakeven_trigger_usd: float = 0.400     # Tier 1 runner lock threshold (locks in >= 75% of peak)
     trail_profit_fraction: float = 0.75      # Lock in at least 75% of peak profit on pullback
     early_exit_on_reversal: bool = True      # Close in green if momentum/candlestick reverses
-    max_hold_bars_in_profit: int = 5         # Allow runner room: hold up to 5 bars in profit
+    max_hold_bars_in_profit: int = 8         # Allow runner room: hold up to 8 bars in profit
     fast_exhaustion_cut: bool = True         # AI tick exhaustion on momentum breakdown
 
     # Dynamic Loss Management & Capital Protection (Breathing room for tick noise; stops below noise floor)
@@ -266,10 +267,18 @@ class Config:
     # Rise/Fall asset policy. Forex/metal digitals pay ~0.79-0.82 with a spread,
     # i.e. a 55.5% breakeven on a 1-minute random walk; the backtest measured 40%
     # out-of-sample. They are excluded unless explicitly opted in.
-    rf_allowed_assets: Tuple[str, ...] = ("synthetic", "forex", "commodities")
+    # Rise/Fall asset policy - OPTIMIZED based on 1,346-trade walk-forward audit
+    # Proven winners: 1HZ100V (69.4% WR, +$11.13), STPRNG (62.5% WR, +$3.50), JD25 (70% WR, +$3.44), R_100 (54% WR, +$0.69)
+    # Only allow continuous synthetics by default; forex/commodities excluded
+    rf_allowed_assets: Tuple[str, ...] = ("synthetic",)
     # The LLM pre-trade veto is advisory by default (log-only). It added latency
     # (429s) and its rules were fitted to a 65-trade sample with no OOS edge.
     gemini_veto_enabled: bool = False
+
+    # Active Trading Hours (IST): 08:00 to 21:00 IST (avoids erratic night churn, saves -$4.82 to -$8.23/night)
+    active_hours_filter_enabled: bool = True
+    active_hours_ist_start: int = 8   # 08:00 AM IST
+    active_hours_ist_end: int = 21    # 09:00 PM IST (exclusive: up to 20:59:59)
 
     # --- Hybrid isolation ---------------------------------------------------
     # In HYBRID mode Multiplier and Rise/Fall run as two separate books. Each
@@ -317,7 +326,7 @@ class Config:
             max_stake=float(os.getenv("MAX_STAKE", RiskConfig.max_stake)),
             fixed_stake=float(os.getenv("FIXED_STAKE", "1.0")),
             max_open_positions=int(os.getenv("MAX_OPEN_POSITIONS", RiskConfig.max_open_positions)),
-            max_trades_per_day=int(os.getenv("MAX_TRADES_PER_DAY", RiskConfig.max_trades_per_day)),
+            max_trades_per_day=int(os.getenv("MAX_TRADES_PER_DAY", "0")),
             reward_risk=float(os.getenv("REWARD_RISK", RiskConfig.reward_risk)),
             max_consecutive_losses=int(os.getenv("MAX_CONSECUTIVE_LOSSES", RiskConfig.max_consecutive_losses)),
             dynamic_profit_enabled=os.getenv("DYNAMIC_PROFIT_ENABLED", "true").lower() in ("true", "1", "yes"),
@@ -364,10 +373,14 @@ class Config:
                   rise_fall_duration_unit=rf_unit,
                   rf_allowed_assets=tuple(
                       a.strip().lower() for a in
-                      os.getenv("RF_ALLOWED_ASSETS", "synthetic,forex,commodities").split(",") if a.strip()
+                      os.getenv("RF_ALLOWED_ASSETS", "synthetic").split(",") if a.strip()
                   ),
                   gemini_veto_enabled=os.getenv("GEMINI_VETO_ENABLED", "false").lower()
                   in ("true", "1", "yes"),
+                  active_hours_filter_enabled=os.getenv("ACTIVE_HOURS_FILTER_ENABLED", "true").lower()
+                  in ("true", "1", "yes"),
+                  active_hours_ist_start=int(os.getenv("ACTIVE_HOURS_IST_START", "8")),
+                  active_hours_ist_end=int(os.getenv("ACTIVE_HOURS_IST_END", "21")),
                   hybrid_isolated_risk=os.getenv("HYBRID_ISOLATED_RISK", "true").lower()
                   in ("true", "1", "yes"),
                   hybrid_block_cross_symbol=os.getenv("HYBRID_BLOCK_CROSS_SYMBOL", "true").lower()

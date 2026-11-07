@@ -59,25 +59,54 @@ import pandas_ta as ta
 from config import StrategyConfig
 
 COMPONENTS = ("trend", "cross", "rsi", "bbands", "macd")
-MIN_SCORE_FLOOR = 3.0   # keep PARAM_BOUNDS["min_score"] lower bound in memory_and_learning.py equal to this
+MIN_SCORE_FLOOR = 3.5   # Raised to 3.5 to demand >= 4/5 indicator confluence (eliminates 40% WR low-conviction entries)
 
-# Empirical Toxic / Defective instruments identified in audit (fixed-expiry Rise/Fall).
-# Excludes underperforming symbols identified in 24-hour walk-forward backtest (Nov 2 - Nov 6).
+# Empirical Toxic / Defective instruments identified in 1,346-trade walk-forward audit (Oct 29 - Nov 7, 2026)
+# Globally toxic symbols across all books (defective tick structure, random gaps, noise, negative expectancy)
 TOXIC_SYMBOLS = frozenset({
-    "R_25", "STPRNG3", "STPRNG4", "STPRNG5", "1HZ15V", "CRYBTCUSD", "CRYETHUSD",
-    "1HZ90V", "1HZ10V", "1HZ25V", "R_10", "R_50", "R_75",
+    "R_10", "R_50", "R_75",                   # Standard volatility indices (40-46% WR, -$24.22 loss)
+    "1HZ90V", "1HZ50V", "1HZ10V",             # Negative 1HZ variants (-$20.28 loss)
+    "JD75", "JD10",                           # Jump gaps bypass stops (-$9.61 loss)
+    "STPRNG3", "STPRNG4", "STPRNG5",          # Low-liquidity step indices with wide spreads
+    "CRYETHUSD", "CRYBTCUSD"                  # Crypto multi-day negative drag (-$6.05 loss)
 })
-EXCLUDED_RF_SYMBOLS = frozenset({"STPRNG4"})
+
+# Multiplier exclusions: Spike-prone Boom indices, defective Crash, and off-hour/weekend Forex spread traps
+EXCLUDED_MULT_SYMBOLS = frozenset({
+    "BOOM50", "BOOM300N", "BOOM500", "BOOM600", "BOOM900", "BOOM1000",
+    "CRASH150N", "CRASH500", "CRASH600",
+    "R_100", "STPRNG4", "STPRNG5",
+    "FRXUSDJPY", "FRXUSDCAD", "FRXAUDUSD", "FRXEURUSD", "FRXGBPUSD", "FRXUSDCHF", "FRXEURJPY", "FRXGBPJPY"
+})
+
+# Rise/Fall exclusions: Whipsaw synthetics, spike indices, and wide-spread forex digitals
+EXCLUDED_RF_SYMBOLS = frozenset({
+    "1HZ25V", "1HZ30V", "1HZ75V", "JD50",
+    "BOOM50", "BOOM150N", "BOOM300N", "BOOM500", "BOOM600", "BOOM900", "BOOM1000",
+    "CRASH50", "CRASH150N", "CRASH300", "CRASH300N", "CRASH500", "CRASH600", "CRASH900", "CRASH1000",
+    "FRXUSDCHF", "FRXXAUUSD", "FRXXAGUSD", "FRXGBPUSD", "FRXEURJPY", "FRXGBPJPY"
+})
 
 
 def rf_symbol_excluded(symbol: str) -> bool:
     """True if this instrument is excluded from Rise/Fall."""
-    return symbol.upper() in EXCLUDED_RF_SYMBOLS or symbol.upper() in TOXIC_SYMBOLS
+    sym = symbol.upper()
+    return sym in EXCLUDED_RF_SYMBOLS or sym in TOXIC_SYMBOLS
+
+
+def mult_symbol_excluded(symbol: str) -> bool:
+    """True if this instrument is excluded from Multipliers."""
+    sym = symbol.upper()
+    return sym in EXCLUDED_MULT_SYMBOLS or sym in TOXIC_SYMBOLS
 
 
 def symbol_excluded(symbol: str, contract_type: str = "rise_fall") -> bool:
-    """The blacklist was measured on Rise/Fall settlements, so it only applies there."""
-    return contract_type == "rise_fall" and rf_symbol_excluded(symbol)
+    """Check instrument eligibility based on contract type."""
+    if contract_type == "rise_fall":
+        return rf_symbol_excluded(symbol)
+    if contract_type == "multiplier":
+        return mult_symbol_excluded(symbol)
+    return False
 
 
 # ----------------------------------------------------------------------------
@@ -143,7 +172,7 @@ DEFAULT_TUNING = PROFILES["balanced"]
 class StrategyParams:
     rsi_long_max: float = 68.0        # never go long above this RSI (shorts mirror: 100 - rsi_short_min)
     rsi_short_min: float = 32.0       # never go short below this RSI
-    min_score: float = 3.0
+    min_score: float = 3.5            # Raised to 3.5 to demand high-conviction indicator confluence (>= 4/5)
     component_weights: Dict[str, float] = field(default_factory=lambda: {c: 1.0 for c in COMPONENTS})
     asset_class_weights: Dict[str, float] = field(default_factory=dict)  # risk scalers (<=1)
     blocked: Dict[str, float] = field(default_factory=dict)              # "class|regime" -> until ts

@@ -21,6 +21,8 @@ data/
 *.pkl
 KILL_SWITCH
 *.csv
+*trades*.json
+*today*.json
 
 # Experiments & Scratch
 scratch/

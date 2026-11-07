@@ -336,7 +336,7 @@ class RiskManager:
             self.consecutive_losses = 0
             self._save()
 
-        if self.trades_today >= self.cfg.max_trades_per_day:
+        if self.cfg.max_trades_per_day > 0 and self.trades_today >= self.cfg.max_trades_per_day:
             veto.append("max trades per day reached")
         if len(self.open_positions) >= self.max_positions:
             veto.append("max open positions reached")
