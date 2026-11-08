@@ -207,8 +207,10 @@ class MemoryStore:
         """Reconciles closed transactions from Deriv profit table on startup.
         Ensures stats, trade counts, and daily PnL persist across server restarts."""
         inserted = 0
+        # Sort ascending by purchase_time so historical transactions are inserted chronologically
+        sorted_txs = sorted(transactions, key=lambda x: int(x.get("purchase_time", 0)))
         with self._lock, self._db:
-            for t in transactions:
+            for t in sorted_txs:
                 cid = t.get("contract_id")
                 if not cid:
                     continue
@@ -216,6 +218,13 @@ class MemoryStore:
                 if existing:
                     continue
                 sym = t.get("underlying_symbol", "")
+                if not sym:
+                    shortcode = t.get("shortcode", "")
+                    parts = shortcode.split("_")
+                    if len(parts) > 2 and parts[1] == "R":
+                        sym = f"R_{parts[2]}"
+                    elif len(parts) > 1:
+                        sym = parts[1]
                 buy = float(t.get("buy_price", 1.0))
                 sell = float(t.get("sell_price", 0.0))
                 pnl = round(sell - buy, 2)

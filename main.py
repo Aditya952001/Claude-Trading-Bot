@@ -498,11 +498,13 @@ class TradingBot:
                     contract_type=ctype,
                 )
                 try:
-                    self.store.record_entry(
+                    self.store.log_open_trade(
                         contract_id=cid,
                         symbol=sym,
                         asset_class="synthetic",
                         direction=direction,
+                        entry_time=float(c.get("purchase_time", time.time())),
+                        entry_price=0.0,
                         stake=stake,
                         multiplier=int(c.get("shortcode", "").split("_")[3]) if "_" in c.get("shortcode", "") else 100,
                         risk_amount=stake,
@@ -1591,6 +1593,11 @@ class TradingBot:
                 if self._last_audit_report_time == 0.0 or (time.time() - self._last_audit_report_time >= audit_interval_sec):
                     self._last_audit_report_time = time.time()
                     await self._emit_engine_audit_report()
+
+                # Periodic broker reconciliation: sync recently settled broker trades every 60 seconds
+                if time.time() - getattr(self, "_last_broker_trade_sync", 0.0) >= 60.0:
+                    self._last_broker_trade_sync = time.time()
+                    await self._sync_recent_broker_trades()
 
                 await self._maybe_send_daily_summary()
 

@@ -232,11 +232,11 @@ def get_dashboard_data():
             open_list.append(d)
         data["open_trades"] = open_list
 
-        # 3. Today's Trades Query (ONLY today's trades, sorted newest first)
+        # 3. Today's Trades Query (ONLY today's trades, sorted strictly chronological newest first)
         q_today = """
             SELECT * FROM trades
             WHERE entry_time >= ?
-            ORDER BY id DESC
+            ORDER BY entry_time DESC, id DESC
         """
         today_rows = cur.execute(q_today, (today_start_epoch,)).fetchall()
         today_list = []
@@ -393,18 +393,18 @@ except ImportError:
             is_running = bot_process is not None and bot_process.poll() is None
             pid = bot_process.pid if is_running else "N/A"
 
-            # Color helpers
+            # Color helpers with proper negative sign preservation
             pnl_val = d['today_pnl']
             pnl_class = "green" if pnl_val > 0 else ("red" if pnl_val < 0 else "neutral")
-            pnl_sign = "+" if pnl_val > 0 else ""
+            pnl_sign = "+" if pnl_val > 0 else ("-" if pnl_val < 0 else "")
 
             rf_pnl_val = d['rf_pnl']
             rf_pnl_class = "green" if rf_pnl_val > 0 else ("red" if rf_pnl_val < 0 else "neutral")
-            rf_pnl_sign = "+" if rf_pnl_val > 0 else ""
+            rf_pnl_sign = "+" if rf_pnl_val > 0 else ("-" if rf_pnl_val < 0 else "")
 
             m_pnl_val = d['mult_pnl']
             m_pnl_class = "green" if m_pnl_val > 0 else ("red" if m_pnl_val < 0 else "neutral")
-            m_pnl_sign = "+" if m_pnl_val > 0 else ""
+            m_pnl_sign = "+" if m_pnl_val > 0 else ("-" if m_pnl_val < 0 else "")
 
             # Active Open Positions Block
             open_html = ""
@@ -480,8 +480,11 @@ except ImportError:
             # Recent Trades Rows
             recent_rows = ""
             if d['recent_trades']:
-                for r in d['recent_trades']:
-                    rid = r.get("id")
+                total_today = len(d['recent_trades'])
+                for idx, r in enumerate(d['recent_trades']):
+                    seq_num = total_today - idx
+                    cid = r.get("contract_id") or r.get("id")
+                    cid_tag = f"<span style='font-size:10px;color:#64748b;display:block;'>#{cid}</span>"
                     t_str = r.get("time_str", "")
                     sym = r.get("symbol", "")
                     ctype = str(r.get("contract_type", "")).upper()
@@ -506,7 +509,7 @@ except ImportError:
 
                     recent_rows += f"""
                     <tr class='trade-row' data-book='{book_type}' data-outcome='{outcome}'>
-                        <td><code>#{rid}</code></td>
+                        <td><b>#{seq_num}</b>{cid_tag}</td>
                         <td>{t_str}</td>
                         <td><b>{sym}</b></td>
                         <td><span class='badge badge-ctype'>{ctype}</span></td>
