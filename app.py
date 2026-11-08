@@ -59,8 +59,8 @@ def start_bot_process(mode=None):
         except Exception:
             pass
 
-        # Clear stale instance locks unconditionally
-        for lock_path in ("data/bot.lock", "data/bot_memory.sqlite3-wal", "STOP_AFTER_TRADE"):
+        # Clear stale instance locks unconditionally (never delete sqlite wal files manually)
+        for lock_path in ("data/bot.lock", "STOP_AFTER_TRADE"):
             if os.path.exists(lock_path):
                 try:
                     os.unlink(lock_path)
