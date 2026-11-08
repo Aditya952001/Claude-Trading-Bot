@@ -76,7 +76,10 @@ def setup_logging(log_dir: str, level: str) -> None:
     fh = RotatingFileHandler(Path(log_dir) / "bot.log", maxBytes=5_000_000, backupCount=5)
     fh.setFormatter(fmt)
     root.addHandler(sh)
-    root.addHandler(fh)
+    # Avoid duplicate lines when stdout is already redirected to bot.log by supervisor
+    stdout_name = getattr(sys.stdout, "name", "")
+    if not (isinstance(stdout_name, str) and "bot.log" in stdout_name):
+        root.addHandler(fh)
 
 
 class TradingBot:
