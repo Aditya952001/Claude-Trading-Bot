@@ -1058,19 +1058,20 @@ class TradingBot:
                     contract_type=o.contract_type)
 
                 # Dispatch real-time Telegram alert
-                asyncio.create_task(self.telegram.notify_trade_open({
-                    "contract_id": cid,
-                    "symbol": o.symbol,
-                    "direction": o.direction,
-                    "contract_type": o.contract_type,
-                    "stake": o.stake,
-                    "entry_price": price,
-                    "duration": getattr(o, "duration", 0),
-                    "duration_unit": getattr(o, "duration_unit", "m"),
-                    "duration_reason": rf_reason,
-                    "score": sig.score,
-                    "indicators": dict(sig.indicators),
-                }))
+                if getattr(self.cfg.telegram, "notify_trade_open", True):
+                    asyncio.create_task(self.telegram.notify_trade_open({
+                        "contract_id": cid,
+                        "symbol": o.symbol,
+                        "direction": o.direction,
+                        "contract_type": o.contract_type,
+                        "stake": o.stake,
+                        "entry_price": price,
+                        "duration": getattr(o, "duration", 0),
+                        "duration_unit": getattr(o, "duration_unit", "m"),
+                        "duration_reason": rf_reason,
+                        "score": sig.score,
+                        "indicators": dict(sig.indicators),
+                    }))
                 await self._track_contract(cid)
             except DerivAPIError as exc:
                 log.error("Order rejected by Deriv [%s %s]: %s", o.contract_type, o.symbol, exc)

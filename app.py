@@ -93,9 +93,15 @@ def get_recent_logs(lines=45):
     if not os.path.exists(log_path):
         return "Log file not created yet. Waiting for bot initialization..."
     try:
-        with open(log_path, "r", encoding="utf-8", errors="ignore") as f:
-            all_lines = f.readlines()
-            return "".join(all_lines[-lines:])
+        # High-speed tail: read at most last 64KB from file end (prevents server blocking)
+        with open(log_path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            seek_bytes = min(size, 65536)
+            f.seek(size - seek_bytes)
+            chunk = f.read().decode("utf-8", errors="ignore")
+            chunk_lines = chunk.splitlines(keepends=True)
+            return "".join(chunk_lines[-lines:])
     except Exception as e:
         return f"Error reading logs: {e}"
 
@@ -226,16 +232,20 @@ def get_dashboard_data():
             open_list.append(d)
         data["open_trades"] = open_list
 
-        # 3. Recent Trades query (last 20 settled)
-        q_recent = "SELECT * FROM trades ORDER BY id DESC LIMIT 20"
-        recent_rows = cur.execute(q_recent).fetchall()
-        recent_list = []
-        for r in recent_rows:
+        # 3. Today's Trades Query (ONLY today's trades, sorted newest first)
+        q_today = """
+            SELECT * FROM trades
+            WHERE entry_time >= ?
+            ORDER BY id DESC
+        """
+        today_rows = cur.execute(q_today, (today_start_epoch,)).fetchall()
+        today_list = []
+        for r in today_rows:
             d = dict(r)
             etime = d.get("entry_time") or time.time()
             d["time_str"] = datetime.fromtimestamp(etime, tz=IST).strftime("%H:%M:%S")
-            recent_list.append(d)
-        data["recent_trades"] = recent_list
+            today_list.append(d)
+        data["recent_trades"] = today_list
 
         conn.close()
     except Exception as exc:
@@ -281,9 +291,11 @@ try:
         demo.queue().launch(server_name="0.0.0.0", server_port=port)
 
 except ImportError:
-    from http.server import HTTPServer, BaseHTTPRequestHandler
+    from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
     class StatusHandler(BaseHTTPRequestHandler):
+        timeout = 10
+
         def do_HEAD(self):
             self.send_response(200)
             self.send_header("Content-type", "text/html; charset=utf-8")
@@ -291,6 +303,13 @@ except ImportError:
 
         def do_GET(self):
             parsed = urllib.parse.urlparse(self.path)
+
+            # Fast response for mobile browser probe requests (avoids heavy DB/log read)
+            if parsed.path in ("/favicon.ico", "/apple-touch-icon.png", "/apple-touch-icon-precomposed.png", "/robots.txt"):
+                self.send_response(204)
+                self.end_headers()
+                return
+
             query = urllib.parse.parse_qs(parsed.query)
 
             # API Endpoints
@@ -474,8 +493,11 @@ except ImportError:
                     score_badge = f"<span class='badge badge-score'>{score_val:.1f}</span>" if score_val is not None else "-"
                     regime = r.get("regime") or "-"
 
+                    val = float(pnl_raw) if pnl_raw is not None else 0.0
+                    outcome = "win" if val > 0 else ("loss" if val < 0 else "open")
+                    book_type = "rise_fall" if ("RISE" in ctype or "CALL" in ctype or "PUT" in ctype) else "multiplier"
+
                     if pnl_raw is not None:
-                        val = float(pnl_raw)
                         res_pnl = f"<span class='pnl-pill {'pnl-win' if val > 0 else 'pnl-loss'}'>{'+' if val > 0 else ''}${val:.2f}</span>"
                         res_status = f"<span class='badge {'badge-won' if val > 0 else 'badge-lost'}'>{'WON' if val > 0 else 'LOST'}</span>"
                     else:
@@ -483,7 +505,7 @@ except ImportError:
                         res_status = "<span class='badge badge-active'>RUNNING</span>"
 
                     recent_rows += f"""
-                    <tr>
+                    <tr class='trade-row' data-book='{book_type}' data-outcome='{outcome}'>
                         <td><code>#{rid}</code></td>
                         <td>{t_str}</td>
                         <td><b>{sym}</b></td>
@@ -496,7 +518,7 @@ except ImportError:
                     </tr>
                     """
             else:
-                recent_rows = "<tr><td colspan='9' style='text-align:center;padding:20px;color:#94a3b8;'>No trade history recorded yet today.</td></tr>"
+                recent_rows = "<tr><td colspan='9' style='text-align:center;padding:24px;color:#94a3b8;'>⚡ No trades executed yet today. Monitoring 47 pairs on closed candles...</td></tr>"
 
             # Mode Button Highlights
             rf_active = "active-mode" if active_mode == "rise_fall" else ""
@@ -509,8 +531,7 @@ except ImportError:
             <head>
                 <meta charset="UTF-8">
                 <title>Deriv Trading Bot — Fintech Pro Dashboard</title>
-                <meta name="viewport" content="width=device-width, initial-scale=1.0">
-                <meta http-equiv="refresh" content="20">
+                <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0">
                 <link rel="preconnect" href="https://fonts.googleapis.com">
                 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
                 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
@@ -765,10 +786,60 @@ except ImportError:
                         100% {{ transform: scale(0.95); box-shadow: 0 0 0 0 rgba(16, 185, 129, 0); }}
                     }}
 
+                    /* Interactive Filter Bar */
+                    .filter-bar {{
+                        display: flex;
+                        gap: 8px;
+                        margin-bottom: 16px;
+                        overflow-x: auto;
+                        padding-bottom: 4px;
+                        -webkit-overflow-scrolling: touch;
+                    }}
+                    .filter-pill {{
+                        padding: 6px 14px;
+                        border-radius: 20px;
+                        background: #1e293b;
+                        border: 1px solid #334155;
+                        color: #94a3b8;
+                        font-size: 12px;
+                        font-weight: 600;
+                        cursor: pointer;
+                        white-space: nowrap;
+                        transition: all 0.15s;
+                        display: inline-flex;
+                        align-items: center;
+                        gap: 6px;
+                        user-select: none;
+                        min-height: 36px;
+                    }}
+                    .filter-pill:hover {{ background: #334155; color: #f8fafc; }}
+                    .filter-pill.active {{
+                        background: #3b82f6;
+                        border-color: #60a5fa;
+                        color: #fff;
+                        box-shadow: 0 0 12px rgba(59, 130, 246, 0.4);
+                    }}
+
+                    /* Advanced Mobile Responsiveness */
                     @media (max-width: 768px) {{
-                        body {{ padding: 14px; }}
+                        body {{ padding: 12px 10px; }}
+                        .top-nav {{ flex-direction: column; align-items: stretch; gap: 12px; }}
+                        .brand h1 {{ font-size: 16px; }}
+                        .meta-row {{ flex-wrap: wrap; gap: 6px; }}
+                        .meta-tag {{ font-size: 11px; padding: 4px 8px; }}
+                        .kpi-grid {{ grid-template-columns: repeat(2, 1fr); gap: 10px; }}
+                        .card {{ padding: 14px 12px; }}
+                        .card-val {{ font-size: 20px; }}
+                        .card-label {{ font-size: 10px; }}
+                        .btn-mode {{ flex: 1 1 30%; justify-content: center; min-height: 44px; font-size: 12px; padding: 8px 10px; }}
+                        .data-table th, .data-table td {{ padding: 8px 10px; font-size: 11px; }}
+                        .terminal-box {{ height: 260px; font-size: 11px; }}
+                    }}
+
+                    @media (max-width: 480px) {{
                         .kpi-grid {{ grid-template-columns: 1fr; }}
-                        .top-nav {{ flex-direction: column; align-items: flex-start; }}
+                        .btn-mode {{ flex: 1 1 100%; }}
+                        .filter-pill {{ font-size: 11px; padding: 6px 12px; min-height: 40px; }}
                     }}
                 </style>
             </head>
@@ -888,16 +959,26 @@ except ImportError:
                     <div class="card section-card">
                         <div class="card-header">
                             <div>
-                                <h3>📊 Settled & Active Contracts (Recent 20)</h3>
-                                <span class="sub-label">Verified transactions recorded in SQLite persistent ledger</span>
+                                <h3>📊 Today's Trades ({len(d['recent_trades'])})</h3>
+                                <span class="sub-label">Transactions executed today ({d['today_date']}) in IST (Newest first)</span>
                             </div>
                             <div class="flex-row">
                                 <a href="/?api=trades" target="_blank" class="toolbar-btn">📥 JSON Feed</a>
                                 <a href="/?api=download_db" class="toolbar-btn">💾 Backup DB</a>
                             </div>
                         </div>
+
+                        <!-- Interactive Filter Bar -->
+                        <div class="filter-bar">
+                            <button class="filter-pill active" onclick="applyFilter('all', this)">All Today ({len(d['recent_trades'])})</button>
+                            <button class="filter-pill" onclick="applyFilter('rise_fall', this)">⚡ Rise/Fall ({d['rf_trades']})</button>
+                            <button class="filter-pill" onclick="applyFilter('multiplier', this)">⚡ Multiplier ({d['mult_trades']})</button>
+                            <button class="filter-pill" onclick="applyFilter('win', this)">🟢 Wins ({d['today_wins']})</button>
+                            <button class="filter-pill" onclick="applyFilter('loss', this)">🔴 Losses ({d['today_losses']})</button>
+                        </div>
+
                         <div class="table-responsive">
-                            <table class="data-table">
+                            <table class="data-table" id="tradesTable">
                                 <thead>
                                     <tr>
                                         <th>ID</th>
@@ -923,9 +1004,10 @@ except ImportError:
                         <div class="card-header">
                             <div>
                                 <h3>📜 Live Console Logs</h3>
-                                <span class="sub-label">Real-time stdout stream (Auto-refreshes every 20 seconds)</span>
+                                <span class="sub-label">Real-time stdout stream (Background-aware auto-refresh)</span>
                             </div>
                             <div class="flex-row">
+                                <button id="autoRefreshBtn" onclick="toggleAutoRefresh(this);" class="toolbar-btn">⏸️ Pause Auto-Refresh</button>
                                 <button onclick="navigator.clipboard.writeText(document.getElementById('term').innerText);alert('Logs copied to clipboard!');" class="toolbar-btn">📋 Copy Logs</button>
                                 <button onclick="const t = document.getElementById('term'); t.scrollTop = t.scrollHeight;" class="toolbar-btn">⬇️ Scroll Bottom</button>
                             </div>
@@ -935,12 +1017,71 @@ except ImportError:
                 </div>
 
                 <script>
-                    // Auto-scroll terminal to bottom on page load
-                    window.addEventListener('load', function() {{
-                        const term = document.getElementById('term');
-                        if (term) {{
-                            term.scrollTop = term.scrollHeight;
+                    // Filter today's trades table instantaneously in client-side JS
+                    function applyFilter(category, btn) {{
+                        document.querySelectorAll('.filter-pill').forEach(function(b) {{ b.classList.remove('active'); }});
+                        if (btn) btn.classList.add('active');
+
+                        var rows = document.querySelectorAll('.trade-row');
+                        rows.forEach(function(row) {{
+                            var book = row.getAttribute('data-book');
+                            var outcome = row.getAttribute('data-outcome');
+
+                            if (category === 'all') {{
+                                row.style.display = '';
+                            }} else if (category === 'rise_fall') {{
+                                row.style.display = (book === 'rise_fall') ? '' : 'none';
+                            }} else if (category === 'multiplier') {{
+                                row.style.display = (book === 'multiplier') ? '' : 'none';
+                            }} else if (category === 'win') {{
+                                row.style.display = (outcome === 'win') ? '' : 'none';
+                            }} else if (category === 'loss') {{
+                                row.style.display = (outcome === 'loss') ? '' : 'none';
+                            }}
+                        }});
+                    }}
+
+                    // Smart Visibility-Aware Auto-Refresh
+                    // Automatically pauses when phone is locked or screen is off to prevent mobile background socket lag
+                    var refreshTimer = null;
+                    var isPaused = false;
+
+                    function scheduleRefresh() {{
+                        if (refreshTimer) clearTimeout(refreshTimer);
+                        if (!isPaused && !document.hidden) {{
+                            refreshTimer = setTimeout(function() {{
+                                if (!document.hidden && !isPaused) {{
+                                    window.location.reload();
+                                }}
+                            }}, 25000);
                         }}
+                    }}
+
+                    function toggleAutoRefresh(btn) {{
+                        isPaused = !isPaused;
+                        if (isPaused) {{
+                            if (refreshTimer) clearTimeout(refreshTimer);
+                            btn.innerText = '▶️ Resume Auto-Refresh';
+                            btn.style.color = '#f59e0b';
+                        }} else {{
+                            btn.innerText = '⏸️ Pause Auto-Refresh';
+                            btn.style.color = '#cbd5e1';
+                            scheduleRefresh();
+                        }}
+                    }}
+
+                    document.addEventListener('visibilitychange', function() {{
+                        if (document.hidden) {{
+                            if (refreshTimer) clearTimeout(refreshTimer);
+                        }} else {{
+                            scheduleRefresh();
+                        }}
+                    }});
+
+                    window.addEventListener('load', function() {{
+                        var term = document.getElementById('term');
+                        if (term) term.scrollTop = term.scrollHeight;
+                        scheduleRefresh();
                     }});
                 </script>
             </body>
@@ -949,5 +1090,5 @@ except ImportError:
             self.wfile.write(html.encode("utf-8"))
 
     if __name__ == "__main__":
-        server = HTTPServer(("0.0.0.0", port), StatusHandler)
+        server = ThreadingHTTPServer(("0.0.0.0", port), StatusHandler)
         server.serve_forever()

@@ -245,7 +245,8 @@ class TelegramConfig:
     enabled: bool = False
     bot_token: str = ""
     chat_id: str = ""
-    report_interval_min: int = 15
+    report_interval_min: int = 30
+    notify_trade_open: bool = True
 
 
 # ----------------------------------------------------------------------------
@@ -367,12 +368,14 @@ class Config:
 
         tg_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
         tg_chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
-        tg_interval = int(os.getenv("TELEGRAM_REPORT_INTERVAL_MIN", "15"))
+        tg_interval = int(os.getenv("TELEGRAM_REPORT_INTERVAL_MIN", "30"))
+        tg_open = os.getenv("TELEGRAM_NOTIFY_TRADE_OPEN", "true").lower() in ("true", "1", "yes")
         telegram = TelegramConfig(
             enabled=bool(tg_token and tg_chat_id),
             bot_token=tg_token,
             chat_id=tg_chat_id,
             report_interval_min=tg_interval,
+            notify_trade_open=tg_open,
         )
 
         cfg = cls(deriv=deriv, risk=risk, learning=LearningConfig(), telegram=telegram,
