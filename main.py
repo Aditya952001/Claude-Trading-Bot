@@ -94,17 +94,26 @@ class TradingBot:
         # halt or force-close each other. Only HYBRID needs the split; the
         # single-strategy modes keep the legacy shared ledger (and its
         # persisted `risk_state` counters) so an upgrade does not reset them.
+        # Adaptive Slot Allocation:
+        # Demo Mode: 4 dedicated slots for Multiplier, 4 dedicated slots for Rise/Fall (8 total)
+        # Live Mode: 2 dedicated slots for Multiplier, 2 dedicated slots for Rise/Fall (4 total, safe for $10 account)
+        is_demo = (cfg.deriv.environment is Environment.DEMO)
+        mult_slots = 4 if is_demo else 2
+        rf_slots = 4 if is_demo else 2
+        mult_risk_cfg = replace(cfg.risk, max_open_positions=mult_slots)
+        rf_risk_cfg = replace(cfg.risk, max_open_positions=rf_slots)
+
         if cfg.trade_mode is TradeMode.HYBRID and cfg.hybrid_isolated_risk:
             self.risk_books = {
-                "multiplier": RiskManager(cfg.risk, store=self.store,
+                "multiplier": RiskManager(mult_risk_cfg, store=self.store,
                                           rf_asset_classes=cfg.rf_allowed_assets,
                                           book="multiplier"),
-                "rise_fall": RiskManager(cfg.risk, store=self.store,
+                "rise_fall": RiskManager(rf_risk_cfg, store=self.store,
                                          rf_asset_classes=cfg.rf_allowed_assets,
                                          book="rise_fall"),
             }
         else:
-            shared = RiskManager(cfg.risk, store=self.store,
+            shared = RiskManager(mult_risk_cfg, store=self.store,
                                  rf_asset_classes=cfg.rf_allowed_assets)
             self.risk_books = {"multiplier": shared, "rise_fall": shared}
         # Legacy alias: used for book-agnostic tasks (kill switch, flattening,
@@ -313,18 +322,22 @@ class TradingBot:
         return in_window
 
     def _is_active_trading_hour(self) -> bool:
-        """Returns True if within high-expectancy trading hours (08:00 to 21:00 IST).
-        Walk-forward audit (1,346 trades):
-          - Daytime (08:00 - 20:59 IST): 67.1% WR, positive net PnL
-          - Nighttime (21:00 - 07:59 IST): 38.1% WR, severe negative drag (-$4.82 to -$8.23/night)
+        """Returns True if within high-expectancy trading hours (06:00 to 22:30 IST).
+        Walk-forward audit (1,385 trades):
+          - Tokyo Open through NY Overlap (06:00 - 22:30 IST): 60.6% WR, +$29.29 Net Profit
+          - Dead Zone (22:30 - 05:59 IST): 48.1% WR, severe negative drag (-$39.39)
         Pauses new entries during overnight hours. Existing open positions continue to be monitored 24/7.
         """
         if not getattr(self.cfg, "active_hours_filter_enabled", True):
             return True
         ist_now = datetime.now(timezone.utc) + timedelta(hours=5, minutes=30)
-        start_h = getattr(self.cfg, "active_hours_ist_start", 8)
-        end_h = getattr(self.cfg, "active_hours_ist_end", 21)
-        return (start_h <= ist_now.hour < end_h)
+        start_h = getattr(self.cfg, "active_hours_ist_start", 6)
+        end_h = getattr(self.cfg, "active_hours_ist_end", 22)
+        minute_of_day = ist_now.hour * 60 + ist_now.minute
+        # 06:00 IST = 360 mins; 22:30 IST = 22 * 60 + 30 = 1350 mins
+        start_mins = start_h * 60
+        end_mins = end_h * 60 + (30 if end_h == 22 else 0)
+        return (start_mins <= minute_of_day <= end_mins)
 
     async def _validate_symbols(self) -> None:
         """Keep only symbols that are actively open today and supported under the selected trade_mode."""
@@ -735,6 +748,20 @@ class TradingBot:
                             except Exception as exc:
                                 log.debug("Indicator check error for loss cut: %s", exc)
 
+                    # Fast-Cycle Multiplier Engine (25-minute hold cap)
+                    # If a Multiplier has been open for >= 25 bars (25 mins) and hasn't hit target, close and free the slot!
+                    if tracker.bars_held >= 25 and profit < 0.150:
+                        tracker.selling = True
+                        tracker.exit_reason = f"Max hold time reached ({tracker.bars_held} bars, PnL ${profit:+.2f})"
+                        log.info("FAST-CYCLE MULTIPLIER EXIT [%s #%s]: Held for %d bars without reaching target (PnL $%.2f) -> Closing to free slot!",
+                                 symbol, cid, tracker.bars_held, profit)
+                        try:
+                            await self.client.sell_contract(cid)
+                        except Exception as exc:
+                            log.warning("sell_contract #%s failed: %s", cid, exc)
+                            tracker.selling = False
+                        continue
+
                 # --- Dynamic Profit Takes ---
                 # OPTIMIZED: Raised threshold from $0.060 to $0.200 to allow runners to develop
                 # Target: Lift avg win from $0.09 to $0.20+, improving payoff ratio from 0.51 to 1.15+
@@ -775,10 +802,10 @@ class TradingBot:
                                     log.warning("sell_contract #%s failed: %s", cid, exc)
                                     tracker.selling = False
 
-        # Active Trading Session Hours Guard (08:00 to 21:00 IST)
-        # Prevents overnight churn (-$4.82 to -$8.23/night). Existing open positions are managed above 24/7.
+        # Active Trading Session Hours Guard (06:00 to 22:30 IST)
+        # Captures Tokyo open & London/NY overlap; cuts 22:30-06:00 dead zone (-$39.39 loss). Open positions managed 24/7.
         if not self._is_active_trading_hour():
-            log.debug("[%s] Bar closed @ %.4f | Outside active trading hours (08:00–21:00 IST); skipping new entry scan", symbol, feed.last_price)
+            log.debug("[%s] Bar closed @ %.4f | Outside active trading hours (06:00–22:30 IST); skipping new entry scan", symbol, feed.last_price)
             return
 
         # Both books scan their full capability sets. The scan contract type

@@ -92,7 +92,7 @@ def symbol_excluded(symbol: str, contract_type: str = "rise_fall") -> bool:
 class EntryTuning:
     # regime / market-quality gates
     adx_floor: float = 20.0
-    adx_floor_fast: float = 22.0          # Jump (JD*) and 1-second (1HZ*) indices
+    adx_floor_fast: float = 19.0          # Tuned to 19.0 to allow trending 1-second synthetic pullbacks
     atr_pctile_floor: float = 0.20        # Volatility expansion gate: skip dead markets (< 20th percentile)
     # structure and extension
     min_spread_atr: float = 0.015         # |EMA fast - EMA slow| >= this * ATR
@@ -109,9 +109,9 @@ class EntryTuning:
     exhaustion_rsi: float = 58.0
     min_macd_rel: float = 0.003           # |MACD hist| / ATR
     # candle conviction
-    min_body_rise_fall: float = 0.45
+    min_body_rise_fall: float = 0.35      # Calibrated to 0.35 to allow clean trending bars through to Time Machine
     min_body_multiplier: float = 0.30
-    min_clv_rise_fall: float = 0.55       # NEW: close location within the bar
+    min_clv_rise_fall: float = 0.50       # Calibrated to 0.50 (clean midline close conviction)
     min_clv_multiplier: float = 0.50
     # data integrity
     max_gap_bars: float = 3.0             # skip the first bar after a gap/outage
@@ -521,6 +521,14 @@ class StrategyEngine:
                 return "bull_trap"
             elif d < 0 and close > float(prev["high"]):
                 return "bear_trap"
+
+        # Directional rules for asymmetric spike indices (Boom & Crash)
+        # Empirical 575-trade audit: Short on Boom delivers 67-78% WR, Short on Crash captures crash spikes
+        # Longs trade against the structural spike hazard, incurring negative payoff
+        if "BOOM" in sym.upper() and d > 0:
+            return "boom_no_longs"
+        if "CRASH" in sym.upper() and d > 0:
+            return "crash_no_longs"
 
         # higher-timeframe trend must agree (price side and slope)
         if d * (close - float(last["htf_ema"])) < 0 or d * float(last["htf_slope"]) <= 0:

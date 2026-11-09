@@ -192,11 +192,8 @@ class RiskConfig:
     flatten_on_kill_switch: bool = False
 
     # --- Rise/Fall evidence guard (capital preservation) ---
-    # Only keep placing fixed-expiry contracts while the bot's own closed-trade
-    # history proves a positive edge: the 95% Wilson lower bound of the win rate
-    # must sit above the payout breakeven. With n < rf_edge_min_trades it allows
-    # exploration at the fixed (minimum) stake.
-    rf_edge_guard: bool = True
+    # Disabled by default in favor of live DerivTimeMachine 5,000-replay Monte Carlo odds verification
+    rf_edge_guard: bool = False
     rf_edge_min_trades: int = 40
     rf_edge_symbol_min_trades: int = 20
     rf_edge_lookback: int = 120
@@ -276,10 +273,10 @@ class Config:
     # (429s) and its rules were fitted to a 65-trade sample with no OOS edge.
     gemini_veto_enabled: bool = False
 
-    # Active Trading Hours (IST): 08:00 to 21:00 IST (avoids erratic night churn, saves -$4.82 to -$8.23/night)
+    # Active Trading Hours (IST): 06:00 to 22:30 IST (captures Tokyo open + London/NY overlap, avoids 22:30-06:00 dead zone)
     active_hours_filter_enabled: bool = True
-    active_hours_ist_start: int = 8   # 08:00 AM IST
-    active_hours_ist_end: int = 21    # 09:00 PM IST (exclusive: up to 20:59:59)
+    active_hours_ist_start: int = 6   # 06:00 AM IST (Tokyo / Asian market open)
+    active_hours_ist_end: int = 22    # 10:30 PM IST (London close & NY afternoon)
 
     # Time Machine Monte Carlo Validator (Adapted from day-trader-skill)
     # Replays 5,000 forward paths from live candle return distributions before placing orders
@@ -352,7 +349,7 @@ class Config:
             cut_on_opposing_signal=os.getenv("CUT_ON_OPPOSING_SIGNAL", "true").lower() in ("true", "1", "yes"),
             tighten_loss_bars=int(os.getenv("TIGHTEN_LOSS_BARS", RiskConfig.tighten_loss_bars)),
             adverse_tick_cut=os.getenv("ADVERSE_TICK_CUT", "true").lower() in ("true", "1", "yes"),
-            rf_edge_guard=os.getenv("RF_EDGE_GUARD_ENABLED", "true").lower() in ("true", "1", "yes"),
+            rf_edge_guard=os.getenv("RF_EDGE_GUARD_ENABLED", "false").lower() in ("true", "1", "yes"),
             rf_edge_min_trades=int(os.getenv("RF_EDGE_MIN_TRADES", RiskConfig.rf_edge_min_trades)),
             rf_edge_symbol_min_trades=int(os.getenv("RF_EDGE_SYMBOL_MIN_TRADES", RiskConfig.rf_edge_symbol_min_trades)),
             confidence_staking=os.getenv("CONFIDENCE_STAKING", "false").lower() in ("true", "1", "yes"),
@@ -389,8 +386,8 @@ class Config:
                   in ("true", "1", "yes"),
                   active_hours_filter_enabled=os.getenv("ACTIVE_HOURS_FILTER_ENABLED", "true").lower()
                   in ("true", "1", "yes"),
-                  active_hours_ist_start=int(os.getenv("ACTIVE_HOURS_IST_START", "8")),
-                  active_hours_ist_end=int(os.getenv("ACTIVE_HOURS_IST_END", "21")),
+                  active_hours_ist_start=int(os.getenv("ACTIVE_HOURS_IST_START", "6")),
+                  active_hours_ist_end=int(os.getenv("ACTIVE_HOURS_IST_END", "22")),
                   timemachine_enabled=os.getenv("TIMEMACHINE_ENABLED", "true").lower()
                   in ("true", "1", "yes"),
                   timemachine_replays=int(os.getenv("TIMEMACHINE_REPLAYS", "5000")),
