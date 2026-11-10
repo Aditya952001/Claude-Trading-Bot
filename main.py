@@ -814,6 +814,47 @@ class TradingBot:
         scan_type = self._scan_contract_type(symbol, sc)
         sig = self.strategy.evaluate(symbol, sc.asset_class.value, feed.frame(), params,
                                      contract_type=scan_type)
+        # Direct Time Machine Alpha Generator (generates statistical setups when indicators are flat)
+        if sig is None and getattr(self.cfg, "timemachine_alpha_mode", True):
+            raw_frame = feed.frame()
+            if len(raw_frame) >= 30:
+                try:
+                    ind_frame = compute_indicators(raw_frame, self.cfg.strategy)
+                    last_ind = ind_frame.iloc[-1]
+                    rsi_val = float(last_ind.get("rsi", 50.0))
+                    pctb_val = float(last_ind.get("bb_pctb", 0.5))
+                    alpha_sig = self.timemachine.generate_alpha_signal(
+                        symbol=symbol,
+                        candles=raw_frame,
+                        contract_type=scan_type,
+                        duration_bars=3,
+                        min_win_prob=0.535,
+                        rsi=rsi_val,
+                        pctb=pctb_val,
+                        indicators=dict(last_ind)
+                    )
+                    if alpha_sig:
+                        from strategy_engine import Signal
+                        sig = Signal(
+                            symbol=symbol,
+                            asset_class=sc.asset_class.value,
+                            direction=alpha_sig["direction"],
+                            score=float(alpha_sig["score"]),
+                            confidence=float(alpha_sig["confidence"]),
+                            regime="trend" if abs(alpha_sig["score"]) >= 4.0 else "range",
+                            price=feed.last_price,
+                            atr=float(last_ind.get("atr", 1.0)),
+                            bar_time=raw_frame.index[-1],
+                            indicators=dict(last_ind),
+                            components={"trend": 1 if alpha_sig["direction"] == "long" else -1, "timemachine": 1},
+                            duration=alpha_sig["duration"],
+                            duration_reason=alpha_sig["reason"]
+                        )
+                        log.info("⚡ TIMEMACHINE DIRECT ALPHA SIGNAL [%s %s]: %s (Simulated Win Prob: %.1f%%)",
+                                 symbol, sig.direction.upper(), alpha_sig["reason"], alpha_sig["win_probability"] * 100)
+                except Exception as exc:
+                    log.debug("Time Machine Alpha generation skipped: %s", exc)
+
         if sig is None:
             current_min = int(time.time() // 60)
             if current_min != self._last_bar_close_minute:
@@ -986,7 +1027,8 @@ class TradingBot:
                         direction=o.direction,
                         duration_bars=getattr(o, "duration", 3),
                         payout_rate=0.88,
-                        stake=o.stake
+                        stake=o.stake,
+                        indicators=sig.indicators
                     )
                 else:
                     tm_verdict = self.timemachine.validate_multiplier(
@@ -997,7 +1039,8 @@ class TradingBot:
                         stop_loss_usd=o.stop_loss_amount,
                         take_profit_usd=o.take_profit_amount,
                         stake=o.stake,
-                        multiplier=o.multiplier
+                        multiplier=o.multiplier,
+                        indicators=sig.indicators
                     )
 
                 if not tm_verdict.approved:

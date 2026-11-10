@@ -281,6 +281,7 @@ class Config:
     # Time Machine Monte Carlo Validator (Adapted from day-trader-skill)
     # Replays 5,000 forward paths from live candle return distributions before placing orders
     timemachine_enabled: bool = True
+    timemachine_alpha_mode: bool = True      # Direct Monte Carlo Alpha generation (bypasses indicator starvation)
     timemachine_replays: int = 5000
     timemachine_rf_hurdle: float = 0.550     # 55.0% min win probability required for Rise/Fall
     timemachine_mult_min_ev: float = 0.020   # +$0.02 EV per $1.00 staked required for Multipliers
@@ -389,6 +390,8 @@ class Config:
                   active_hours_ist_start=int(os.getenv("ACTIVE_HOURS_IST_START", "6")),
                   active_hours_ist_end=int(os.getenv("ACTIVE_HOURS_IST_END", "22")),
                   timemachine_enabled=os.getenv("TIMEMACHINE_ENABLED", "true").lower()
+                  in ("true", "1", "yes"),
+                  timemachine_alpha_mode=os.getenv("TIMEMACHINE_ALPHA_MODE", "true").lower()
                   in ("true", "1", "yes"),
                   timemachine_replays=int(os.getenv("TIMEMACHINE_REPLAYS", "5000")),
                   timemachine_rf_hurdle=float(os.getenv("TIMEMACHINE_RF_HURDLE", "0.550")),
