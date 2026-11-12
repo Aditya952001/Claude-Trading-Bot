@@ -267,12 +267,20 @@ class MemoryStore:
             self._db.execute("INSERT INTO reviews(ts, report) VALUES(?,?)",
                              (time.time(), json.dumps(report)))
 
-    def get_symbol_stats(self, symbol: str, limit: int = 15) -> dict:
+    def get_symbol_stats(self, symbol: str, limit: int = 15, today_only: bool = True) -> dict:
+        """Query symbol stats. By default, resets every day at 12:00 AM IST (today_only=True)."""
         with self._lock:
-            rows = self._db.execute(
-                "SELECT pnl FROM trades WHERE symbol=? AND status='closed' AND pnl IS NOT NULL "
-                "ORDER BY exit_time DESC LIMIT ?", (symbol, limit)
-            ).fetchall()
+            if today_only:
+                rows = self._db.execute(
+                    "SELECT pnl FROM trades WHERE symbol=? AND status='closed' AND pnl IS NOT NULL "
+                    "AND date(entry_time, 'unixepoch', '+330 minutes') = date('now', '+330 minutes') "
+                    "ORDER BY exit_time DESC LIMIT ?", (symbol, limit)
+                ).fetchall()
+            else:
+                rows = self._db.execute(
+                    "SELECT pnl FROM trades WHERE symbol=? AND status='closed' AND pnl IS NOT NULL "
+                    "ORDER BY exit_time DESC LIMIT ?", (symbol, limit)
+                ).fetchall()
         if not rows:
             return {"trades": 0, "wins": 0, "win_rate": 0.5, "net_pnl": 0.0, "consecutive_losses": 0}
         pnls = [r["pnl"] for r in rows]

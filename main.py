@@ -867,20 +867,18 @@ class TradingBot:
             log.debug("[%s] Bar closed @ %.4f | Evaluated -> No trade signal", symbol, feed.last_price)
             return
 
-        # Pillar 2: Opposing Signal Cut
-        # If an opposing signal appears against an open trade on this symbol, cut the existing position immediately.
-        # Multiplier trades only: a Rise/Fall signal must never cut a
-        # Multiplier trade (that was the cross-strategy conflict).
+        # Pillar 2: Opposing Signal Cut (Guarded against premature paper-cuts)
+        # Cuts trade only if in meaningful drawdown (profit <= -$0.150) to allow normal breathing room
         if self.cfg.risk.cut_on_opposing_signal:
             for cid, tracker in list(self._active_trackers.items()):
-                if tracker.symbol == symbol and not tracker.selling and tracker.contract_type == "multiplier":
+                if tracker.symbol == symbol and not tracker.selling and tracker.contract_type == "multiplier" and tracker.current_profit <= -0.150:
                     opposing = (
                         (tracker.direction == "long" and sig.direction == "short") or
                         (tracker.direction == "short" and sig.direction == "long")
                     )
                     if opposing:
                         tracker.selling = True
-                        tracker.exit_reason = f"Opposing {sig.direction.upper()} signal fired"
+                        tracker.exit_reason = f"Opposing {sig.direction.upper()} signal fired while in loss"
                         log.info("DYNAMIC LOSS CUT [%s #%s]: Opposing %s signal fired against open %s (PnL $%.2f) -> Cutting trade now!",
                                  symbol, cid, sig.direction.upper(), tracker.direction.upper(), tracker.current_profit)
                         try:

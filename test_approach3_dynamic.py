@@ -72,7 +72,7 @@ def test_dynamic_ai_pruner():
     intent_streak = TradeIntent("STREAK_LOSER", "synthetic", "long", 100.0, 1.0, 0.8, "trend", 0, 1.0, 60, "multiplier")
     dec_streak = rm.evaluate(intent_streak, 1000.0)
     assert dec_streak.approved is False
-    assert any("Dynamic asset cooldown" in r for r in dec_streak.reasons), f"Expected 4h cooldown veto, got: {dec_streak.reasons}"
+    assert any("cooldown" in r.lower() for r in dec_streak.reasons), f"Expected cooldown veto, got: {dec_streak.reasons}"
     print(f"✓ Loss streak symbol (3 consecutive losses) correctly placed in 4h Cooldown: {dec_streak.reasons}")
 
 

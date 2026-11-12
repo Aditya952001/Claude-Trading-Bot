@@ -130,6 +130,7 @@ class RiskManager:
         self.day: str = ""
         self.day_start_equity: float = 0.0
         self.realized_pnl_today: float = 0.0
+        self.peak_realized_pnl_today: float = 0.0
         self.trades_today: int = 0
         self.consecutive_losses: int = 0
         self.halted_until: float = 0.0
@@ -149,8 +150,8 @@ class RiskManager:
         raw = self.store.get_kv(self._state_key)
         if raw:
             s = json.loads(raw)
-            for k in ("day", "day_start_equity", "realized_pnl_today", "trades_today",
-                      "consecutive_losses", "halted_until", "last_close_ts"):
+            for k in ("day", "day_start_equity", "realized_pnl_today", "peak_realized_pnl_today",
+                      "trades_today", "consecutive_losses", "halted_until", "last_close_ts"):
                 if k in s:
                     setattr(self, k, s[k])
 
@@ -159,7 +160,9 @@ class RiskManager:
             return
         self.store.set_kv(self._state_key, json.dumps({
             "day": self.day, "day_start_equity": self.day_start_equity,
-            "realized_pnl_today": self.realized_pnl_today, "trades_today": self.trades_today,
+            "realized_pnl_today": self.realized_pnl_today,
+            "peak_realized_pnl_today": self.peak_realized_pnl_today,
+            "trades_today": self.trades_today,
             "consecutive_losses": self.consecutive_losses, "halted_until": self.halted_until,
             "last_close_ts": self.last_close_ts,
         }))
@@ -182,8 +185,10 @@ class RiskManager:
             self.day = today
             self.day_start_equity = self._equity(balance)
             self.realized_pnl_today = 0.0
+            self.peak_realized_pnl_today = 0.0
             self.trades_today = 0
-            log.info("New risk day %s, start equity %.2f", today, self.day_start_equity)
+            self.last_close_ts.clear()  # Daily clean slate at midnight IST: resets all symbol cooldowns
+            log.info("New risk day %s, start equity %.2f | Symbol cooldowns reset", today, self.day_start_equity)
             self._save()
 
     def register_open(self, contract_id: int, symbol: str, risk_amount: float, stake: float, contract_type: str = "multiplier") -> None:
@@ -198,6 +203,8 @@ class RiskManager:
     def register_close(self, contract_id: int, pnl: float) -> None:
         pos = self.open_positions.pop(contract_id, None)
         self.realized_pnl_today += pnl
+        if self.realized_pnl_today > self.peak_realized_pnl_today:
+            self.peak_realized_pnl_today = self.realized_pnl_today
         if pos:
             self.last_close_ts[pos.symbol] = self.clock()
         if pnl < 0:
@@ -240,9 +247,47 @@ class RiskManager:
                 self.realized_pnl_today <= -self.max_dd * self.day_start_equity)
 
     def daily_target_profit_hit(self) -> bool:
+        # Dynamic Stepped Trailing Profit Lock
+        target_usd = float(getattr(self.cfg, "target_daily_profit_usd", 8.0) or 8.0)
+        peak = self.peak_realized_pnl_today
+        current = self.realized_pnl_today
+
+        if target_usd > 0 and peak >= target_usd:
+            # Tier 1 (Peak >= $8.00): Floor = $6.00 (locks at least $6.00, allows running toward $10.00)
+            floor = 6.00
+            # Tier 2 (Peak >= $10.00): Floor = $8.00 (locks at least $8.00, allows running toward $12.00+)
+            if peak >= 10.00:
+                floor = 8.00
+            # Tier 3 (Peak >= $12.00+): Floor trails 80% of peak profit!
+            if peak >= 12.00:
+                floor = max(10.00, round(peak * 0.80, 2))
+
+            if current <= floor:
+                log.info("STEPPED PROFIT LOCK TRIGGERED: Peak was +$%.2f, current +$%.2f <= Floor +$%.2f -> Halting day!",
+                         peak, current, floor)
+                return True
+
+        # Percentage fallback
         return (self.cfg.target_daily_profit > 0 and
                 self.day_start_equity > 0 and
                 self.realized_pnl_today >= self.cfg.target_daily_profit * self.day_start_equity)
+
+    def dynamic_max_trades(self) -> int:
+        base_cap = self.cfg.max_trades_per_day if self.cfg.max_trades_per_day > 0 else 30
+        peak = self.peak_realized_pnl_today
+        current = self.realized_pnl_today
+
+        # In drawdown: restrict to 20 trades to stop churn
+        if current <= -1.50:
+            return 20
+        # In profit tiers: expand allowance dynamically!
+        if peak >= 12.00:
+            return base_cap + 35  # e.g. 30 + 35 = 65 trades
+        elif peak >= 10.00:
+            return base_cap + 25  # e.g. 30 + 25 = 55 trades
+        elif peak >= 8.00:
+            return base_cap + 15  # e.g. 30 + 15 = 45 trades
+        return base_cap
 
     def status(self) -> dict:
         return {"day": self.day, "day_start_equity": round(self.day_start_equity, 2),
@@ -336,8 +381,8 @@ class RiskManager:
             self.consecutive_losses = 0
             self._save()
 
-        if self.cfg.max_trades_per_day > 0 and self.trades_today >= self.cfg.max_trades_per_day:
-            veto.append("max trades per day reached")
+        if self.trades_today >= self.dynamic_max_trades():
+            veto.append(f"max trades per day reached ({self.trades_today}/{self.dynamic_max_trades()})")
         if len(self.open_positions) >= self.max_positions:
             veto.append("max open positions reached")
         ctype = getattr(intent, "contract_type", "multiplier")
@@ -351,13 +396,25 @@ class RiskManager:
         # Dynamically evaluates symbol performance in the live SQLite journal across both books
         if self.store and hasattr(self.store, "get_symbol_stats"):
             stats = self.store.get_symbol_stats(intent.symbol, limit=15)
+            last_loss_time = self.last_close_ts.get(intent.symbol, 0)
+            # 1. Underperforming symbol (<45% WR with net loss): enforce rolling 2-hour cooldown (never permanent deadlock!)
             if stats["trades"] >= 5 and stats["win_rate"] < 0.45 and stats["net_pnl"] < -0.30:
-                veto.append(f"Dynamic asset pruner: {intent.symbol} recent win rate {stats['win_rate']*100:.0f}% (< 45%) with net loss ${stats['net_pnl']:.2f}")
+                cooldown_sec = 2 * 3600  # 2-hour cooldown
+                if last_loss_time > 0 and (now - last_loss_time < cooldown_sec):
+                    remaining_min = max(1, int((cooldown_sec - (now - last_loss_time)) / 60))
+                    veto.append(f"Dynamic asset cooldown: {intent.symbol} in 2h cooldown ({remaining_min}m left, WR {stats['win_rate']*100:.0f}%, PnL ${stats['net_pnl']:.2f})")
+                elif last_loss_time == 0:
+                    veto.append(f"Dynamic asset pruner: {intent.symbol} recent win rate {stats['win_rate']*100:.0f}% (< 45%) with net loss ${stats['net_pnl']:.2f}")
+                    self.last_close_ts[intent.symbol] = now
+            # 2. Consecutive loss streak (3+ losses): enforce 3-hour cooldown
             elif stats["consecutive_losses"] >= 3:
-                last_loss_time = self.last_close_ts.get(intent.symbol, 0)
-                if now - last_loss_time < 4 * 3600:  # 4-hour dynamic cooldown
-                    remaining_min = int((4 * 3600 - (now - last_loss_time)) / 60)
-                    veto.append(f"Dynamic asset cooldown: {intent.symbol} in 4h cooldown ({remaining_min}m remaining) after {stats['consecutive_losses']} consecutive losses")
+                cooldown_sec = 3 * 3600
+                if last_loss_time > 0 and (now - last_loss_time < cooldown_sec):
+                    remaining_min = max(1, int((cooldown_sec - (now - last_loss_time)) / 60))
+                    veto.append(f"Loss streak cooldown: {intent.symbol} in 3h cooldown ({remaining_min}m left) after {stats['consecutive_losses']} losses")
+                elif last_loss_time == 0:
+                    veto.append(f"Loss streak cooldown: {intent.symbol} in 3h cooldown after {stats['consecutive_losses']} losses")
+                    self.last_close_ts[intent.symbol] = now
 
         if ctype == "rise_fall" and self.cfg.rf_edge_guard and self.store \
                 and hasattr(self.store, "rf_edge_stats"):

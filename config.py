@@ -172,9 +172,10 @@ class RiskConfig:
     max_risk_per_trade: float = 0.01        # 1% of equity risked per trade
     max_daily_drawdown: float = 0.03        # halt for the day at -3% realized loss
     target_daily_profit: float = 0.05       # halt for the day at +5% realized profit (0 to disable)
+    target_daily_profit_usd: float = 8.00   # Fixed dollar daily profit target (halts trading when morning hits target!)
     max_total_open_risk: float = 0.03       # sum of risk across open trades
     max_open_positions: int = 3
-    max_trades_per_day: int = 0             # 0 = unlimited trades per day (no daily cap)
+    max_trades_per_day: int = 40            # Max 40 trades/day (prevents 200-trade churn & afternoon overtrading)
     max_consecutive_losses: int = 4
     loss_cooldown_minutes: int = 10         # 10m cooldown
     symbol_cooldown_bars: int = 3
@@ -328,11 +329,12 @@ class Config:
             max_risk_per_trade=float(os.getenv("MAX_RISK_PER_TRADE", RiskConfig.max_risk_per_trade)),
             max_daily_drawdown=float(os.getenv("MAX_DAILY_DRAWDOWN", RiskConfig.max_daily_drawdown)),
             target_daily_profit=float(os.getenv("TARGET_DAILY_PROFIT", RiskConfig.target_daily_profit)),
+            target_daily_profit_usd=float(os.getenv("TARGET_DAILY_PROFIT_USD", "8.00")),
             min_stake=float(os.getenv("MIN_STAKE", RiskConfig.min_stake)),
             max_stake=float(os.getenv("MAX_STAKE", RiskConfig.max_stake)),
             fixed_stake=float(os.getenv("FIXED_STAKE", "1.0")),
             max_open_positions=int(os.getenv("MAX_OPEN_POSITIONS", RiskConfig.max_open_positions)),
-            max_trades_per_day=int(os.getenv("MAX_TRADES_PER_DAY", "0")),
+            max_trades_per_day=int(os.getenv("MAX_TRADES_PER_DAY", "40")),
             reward_risk=float(os.getenv("REWARD_RISK", RiskConfig.reward_risk)),
             max_consecutive_losses=int(os.getenv("MAX_CONSECUTIVE_LOSSES", RiskConfig.max_consecutive_losses)),
             dynamic_profit_enabled=os.getenv("DYNAMIC_PROFIT_ENABLED", "true").lower() in ("true", "1", "yes"),
