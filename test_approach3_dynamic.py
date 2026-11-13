@@ -78,6 +78,7 @@ def test_dynamic_ai_pruner():
 
 def test_dynamic_timemachine_validation():
     print("\n--- Test 3: Verify Time Machine Gating on Any Asset ---")
+    np.random.seed(42)
     tm = DerivTimeMachine(replays=3000, random_seed=42)
 
     # Synthetic candles with flat/negative drift

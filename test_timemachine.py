@@ -120,9 +120,34 @@ def test_insufficient_data():
     print("✓ test_insufficient_data passed!")
 
 
+def test_timemachine_alpha_boom_crash_guard():
+    """Verify that Time Machine Alpha generator never generates CALL/LONG on Boom or Crash."""
+    tm = DerivTimeMachine(replays=3000, random_seed=42)
+    # Generate strongly bullish candles
+    closes = 100.0 * np.exp(np.cumsum(np.full(100, 0.003)))
+    df_bull = pd.DataFrame({
+        "open": closes * 0.999,
+        "high": closes * 1.002,
+        "low": closes * 0.998,
+        "close": closes
+    })
+    # For Boom and Crash, CALL should be blocked
+    sig_boom = tm.generate_alpha_signal("BOOM1000", df_bull, min_win_prob=0.50)
+    assert sig_boom is None, f"Boom CALL should be blocked, got: {sig_boom}"
+
+    sig_crash = tm.generate_alpha_signal("CRASH500", df_bull, min_win_prob=0.50)
+    assert sig_crash is None, f"Crash CALL should be blocked, got: {sig_crash}"
+
+    # For standard synthetic (e.g. 1HZ100V), CALL should be allowed
+    sig_normal = tm.generate_alpha_signal("1HZ100V", df_bull, min_win_prob=0.50)
+    assert sig_normal is not None and sig_normal["direction"] == "long"
+    print("✓ test_timemachine_alpha_boom_crash_guard passed! Boom & Crash Longs 100% blocked.")
+
+
 if __name__ == "__main__":
     test_rise_fall_bullish_drift()
     test_multiplier_ev()
     test_simulation_speed()
     test_insufficient_data()
-    print("\n🎉 ALL 4 TIME MACHINE UNIT TESTS PASSED WITH 100% SUCCESS!")
+    test_timemachine_alpha_boom_crash_guard()
+    print("\n🎉 ALL 5 TIME MACHINE UNIT TESTS PASSED WITH 100% SUCCESS!")

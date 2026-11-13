@@ -834,6 +834,10 @@ class TradingBot:
                         indicators=dict(last_ind)
                     )
                     if alpha_sig:
+                        # Enforce Boom & Crash Short-only rule on Direct Alpha signals
+                        if ("BOOM" in symbol.upper() or "CRASH" in symbol.upper()) and alpha_sig.get("direction") == "long":
+                            alpha_sig = None
+                    if alpha_sig:
                         from strategy_engine import Signal
                         sig = Signal(
                             symbol=symbol,

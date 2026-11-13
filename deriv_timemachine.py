@@ -407,6 +407,9 @@ class DerivTimeMachine:
 
         # 1. Evaluate CALL
         if prob_call >= min_win_prob and prob_call > prob_put + 0.03:
+            # Enforce Boom & Crash Short-only rule: Never buy tops on spike hazard indices
+            if "BOOM" in symbol.upper() or "CRASH" in symbol.upper():
+                return None
             # Exhaustion Rail
             if rsi is not None and rsi > 66.0:
                 return None
