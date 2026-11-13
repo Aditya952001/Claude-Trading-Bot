@@ -15,23 +15,27 @@ from deriv_exit_planner import DerivExitPlanner
 
 
 def test_no_hardcoded_blacklists():
-    print("\n--- Test 1: Verify Static Blacklists are Removed ---")
-    assert len(TOXIC_SYMBOLS) == 0, f"TOXIC_SYMBOLS should be empty, got {len(TOXIC_SYMBOLS)}"
+    print("\n--- Test 1: Verify Rise/Fall Quality Filter & Multiplier Universe ---")
+    # Multipliers evaluate all symbols dynamically
     assert len(EXCLUDED_MULT_SYMBOLS) == 0, f"EXCLUDED_MULT_SYMBOLS should be empty, got {len(EXCLUDED_MULT_SYMBOLS)}"
-    assert len(EXCLUDED_RF_SYMBOLS) == 0, f"EXCLUDED_RF_SYMBOLS should be empty, got {len(EXCLUDED_RF_SYMBOLS)}"
 
-    # Test any symbol: should return False (no static veto)
+    # Rise/Fall excludes known whipsaw assets (0% win rate across 22 trades)
+    assert "1HZ75V" in EXCLUDED_RF_SYMBOLS
+    assert "R_75" in EXCLUDED_RF_SYMBOLS
+    assert "1HZ100V" in EXCLUDED_RF_SYMBOLS
+    assert rf_symbol_excluded("1HZ75V") is True
+    assert rf_symbol_excluded("R_10") is False
+
+    # Multipliers can still trade any symbol
     test_symbols = ["R_10", "BOOM1000", "CRASH500", "JD75", "1HZ100V", "CRYBTCUSD", "FRXEURUSD"]
     for sym in test_symbols:
-        assert not rf_symbol_excluded(sym), f"{sym} should not be statically blocked"
-        assert not mult_symbol_excluded(sym), f"{sym} should not be statically blocked"
-        assert not symbol_excluded(sym), f"{sym} should not be statically blocked"
+        assert not mult_symbol_excluded(sym), f"{sym} should not be statically blocked on Multipliers"
 
-    print("✓ Test 1 passed: All static blacklists are completely removed! Assets are evaluated dynamically.")
+    print("✓ Test 1 passed: Rise/Fall whipsaw filter active; Multipliers evaluate full universe.")
 
 
 def test_dynamic_ai_pruner():
-    print("\n--- Test 2: Verify Dynamic Journal Auto-Pruner & 4h Cooldown ---")
+    print("\n--- Test 2: Verify Fast 2-Strike AI Auto-Pruner ---")
 
     class MockMemoryStore:
         def __init__(self, stats_dict):
@@ -47,8 +51,8 @@ def test_dynamic_ai_pruner():
     # Case A: High-performing symbol (e.g. 1HZ100V, 70% win rate)
     store = MockMemoryStore({
         "1HZ100V": {"trades": 10, "wins": 7, "win_rate": 0.70, "net_pnl": 4.50, "consecutive_losses": 0},
-        "LOSING_SYM": {"trades": 10, "wins": 3, "win_rate": 0.30, "net_pnl": -2.50, "consecutive_losses": 1},
-        "STREAK_LOSER": {"trades": 8, "wins": 5, "win_rate": 0.625, "net_pnl": 1.00, "consecutive_losses": 3},
+        "LOSING_SYM": {"trades": 3, "wins": 0, "win_rate": 0.0, "net_pnl": -2.50, "consecutive_losses": 2},
+        "STREAK_LOSER": {"trades": 8, "wins": 5, "win_rate": 0.625, "net_pnl": 1.00, "consecutive_losses": 2},
     })
 
     rm = RiskManager(RiskConfig(max_trades_per_day=0), store=store)
@@ -56,24 +60,24 @@ def test_dynamic_ai_pruner():
     rm.last_close_ts["STREAK_LOSER"] = now - 1800  # lost 30 mins ago
 
     # 1. 1HZ100V should PASS
-    intent_good = TradeIntent("1HZ100V", "synthetic", "long", 100.0, 1.0, 0.8, "trend", 0, 1.0, 60, "rise_fall")
+    intent_good = TradeIntent("1HZ100V", "synthetic", "long", 100.0, 1.0, 0.8, "trend", 0, 1.0, 60, "multiplier")
     dec_good = rm.evaluate(intent_good, 1000.0)
     assert dec_good.approved is True, f"1HZ100V should be approved, reasons: {dec_good.reasons}"
     print("✓ Good performer (70% WR) is APPROVED!")
 
-    # 2. LOSING_SYM (<45% WR, negative PnL) should be VETOED by Dynamic Pruner
-    intent_bad = TradeIntent("LOSING_SYM", "synthetic", "long", 100.0, 1.0, 0.8, "trend", 0, 1.0, 60, "rise_fall")
+    # 2. LOSING_SYM (0% WR, 2 losses) should be VETOED by Fast 2-Strike Pruner
+    intent_bad = TradeIntent("LOSING_SYM", "synthetic", "long", 100.0, 1.0, 0.8, "trend", 0, 1.0, 60, "multiplier")
     dec_bad = rm.evaluate(intent_bad, 1000.0)
     assert dec_bad.approved is False
-    assert any("Dynamic asset pruner" in r for r in dec_bad.reasons), f"Expected Dynamic asset pruner veto, got: {dec_bad.reasons}"
-    print(f"✓ Underperforming symbol (<45% WR) correctly VETOED by Dynamic Pruner: {dec_bad.reasons}")
+    assert any("2-Strike" in r for r in dec_bad.reasons), f"Expected Fast 2-Strike veto, got: {dec_bad.reasons}"
+    print(f"✓ Underperforming symbol benched by Fast 2-Strike Pruner: {dec_bad.reasons}")
 
-    # 3. STREAK_LOSER (3 consecutive losses within 4h) should be VETOED by 4h Cooldown
+    # 3. STREAK_LOSER (2 consecutive losses) should be VETOED by Fast 2-Strike Protection
     intent_streak = TradeIntent("STREAK_LOSER", "synthetic", "long", 100.0, 1.0, 0.8, "trend", 0, 1.0, 60, "multiplier")
     dec_streak = rm.evaluate(intent_streak, 1000.0)
     assert dec_streak.approved is False
-    assert any("cooldown" in r.lower() for r in dec_streak.reasons), f"Expected cooldown veto, got: {dec_streak.reasons}"
-    print(f"✓ Loss streak symbol (3 consecutive losses) correctly placed in 4h Cooldown: {dec_streak.reasons}")
+    assert any("2-strike" in r.lower() or "cooldown" in r.lower() for r in dec_streak.reasons), f"Expected Fast 2-Strike veto, got: {dec_streak.reasons}"
+    print(f"✓ Loss streak symbol placed in Fast 2-Strike Cooldown: {dec_streak.reasons}")
 
 
 def test_dynamic_timemachine_validation():

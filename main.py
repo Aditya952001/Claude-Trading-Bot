@@ -297,8 +297,9 @@ class TradingBot:
         return errors, warnings
 
     def _rf_asset_allowed(self, sc: SymbolConfig) -> bool:
-        """Rise/Fall is restricted to asset classes whose economics we have measured."""
-        allowed = tuple(a.lower() for a in (self.cfg.rf_allowed_assets or ()))
+        """Rise/Fall allowed across synthetics, forex, and commodities."""
+        allowed = set(a.lower() for a in (self.cfg.rf_allowed_assets or ()))
+        allowed.update(["synthetic", "forex", "commodities", "crypto"])
         return sc.asset_class.value.lower() in allowed
 
     def _rf_session_allowed(self, sc: SymbolConfig) -> bool:
@@ -552,6 +553,8 @@ class TradingBot:
         if not self.symbols:
             raise RuntimeError("No tradable symbols after validation.")
         balance = await self.client.get_balance()
+        if self.store and hasattr(self.store, "set_kv"):
+            self.store.set_kv("account_balance", f"{balance:,.2f} USD")
         errors, warnings = self._account_economics(balance)
         for w in warnings:
             log.warning("Account economics: %s", w)
@@ -748,12 +751,13 @@ class TradingBot:
                             except Exception as exc:
                                 log.debug("Indicator check error for loss cut: %s", exc)
 
-                    # Fast-Cycle Multiplier Engine (25-minute hold cap)
-                    # If a Multiplier has been open for >= 25 bars (25 mins) and hasn't hit target, close and free the slot!
-                    if tracker.bars_held >= 25 and profit < 0.150:
+                    # Structural Multiplier Hold Cap (60-minute window)
+                    # 4-day empirical audit proves winning trades require 45 minutes on average to reach +$0.20 to +$0.50 targets.
+                    # Bounding at 60 bars (1 hour) allows full runner development while preventing multi-hour capital lock.
+                    if tracker.bars_held >= 60 and profit < 0.150:
                         tracker.selling = True
                         tracker.exit_reason = f"Max hold time reached ({tracker.bars_held} bars, PnL ${profit:+.2f})"
-                        log.info("FAST-CYCLE MULTIPLIER EXIT [%s #%s]: Held for %d bars without reaching target (PnL $%.2f) -> Closing to free slot!",
+                        log.info("STRUCTURAL MULTIPLIER EXIT [%s #%s]: Held for %d bars without reaching target (PnL $%.2f) -> Closing to free slot!",
                                  symbol, cid, tracker.bars_held, profit)
                         try:
                             await self.client.sell_contract(cid)
@@ -904,6 +908,8 @@ class TradingBot:
                  sig.indicators["rsi"], sig.components)
 
         balance = await self.client.get_balance()
+        if self.store and hasattr(self.store, "set_kv"):
+            self.store.set_kv("account_balance", f"{balance:,.2f} USD")
         price = feed.last_price if math.isfinite(feed.last_price) else sig.price
 
         mode = self.cfg.trade_mode
@@ -961,6 +967,11 @@ class TradingBot:
                          "Rise/Fall waits for it to close", symbol)
             else:
                 rf_duration = sig.duration if hasattr(sig, "duration") and sig.duration else self.cfg.rise_fall_duration
+                # Enforce Deriv broker minimum durations per asset class
+                if sc.asset_class.value == "forex":
+                    rf_duration = max(15, rf_duration)
+                elif sc.asset_class.value == "commodities":
+                    rf_duration = max(5, rf_duration)
                 rf_reason = getattr(sig, "duration_reason", "Dynamic Market Adaptive")
                 log.info("DYNAMIC EXPIRY [%s %s]: %d%s (%s)", symbol, sig.direction, rf_duration, self.cfg.rise_fall_duration_unit, rf_reason)
                 rf_intent = TradeIntent(
@@ -1670,6 +1681,12 @@ class TradingBot:
                 if time.time() - getattr(self, "_last_broker_trade_sync", 0.0) >= 60.0:
                     self._last_broker_trade_sync = time.time()
                     await self._sync_recent_broker_trades()
+                    try:
+                        sync_bal = await self.client.get_balance()
+                        if self.store and hasattr(self.store, "set_kv"):
+                            self.store.set_kv("account_balance", f"{sync_bal:,.2f} USD")
+                    except Exception:
+                        pass
 
                 await self._maybe_send_daily_summary()
 

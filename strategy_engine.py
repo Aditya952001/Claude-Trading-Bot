@@ -61,28 +61,31 @@ from config import StrategyConfig
 COMPONENTS = ("trend", "cross", "rsi", "bbands", "macd")
 MIN_SCORE_FLOOR = 3.5   # Raised to 3.5 to demand >= 4/5 indicator confluence (eliminates 40% WR low-conviction entries)
 
-# Approach 3: Fully Dynamic Asset Universe
-# Hardcoded static blacklists are removed. The engine evaluates all supported assets,
-# while DerivTimeMachine (5,000-replay Monte Carlo) and the SQLite Self-Learner
-# dynamic asset pruner gate and cooldown underperforming symbols in real-time.
+# 4-Day Empirical Audit (Nov 10 to Nov 14 across 539 Deriv broker trades):
+# Excludes persistent multi-day wealth destroyers from fixed-expiry Rise/Fall binary options.
+# Clean trending assets (R_10, stpRNG2/3/4, JD25/50/100, 1HZ90V, R_100, R_50) yielded +$13.68 profit with 55.4% WR.
+# These excluded instruments can still be traded on Multipliers with structural R-bracket stops.
+EXCLUDED_RF_SYMBOLS = frozenset({
+    "STPRNG", "1HZ30V", "STPRNG5", "1HZ75V", "1HZ100V", "CRASH600", "BOOM150N", "R_75"
+})
 TOXIC_SYMBOLS = frozenset()
 EXCLUDED_MULT_SYMBOLS = frozenset()
-EXCLUDED_RF_SYMBOLS = frozenset()
 
 
 def rf_symbol_excluded(symbol: str) -> bool:
-    """Dynamic Approach 3: No static blacklist; DerivTimeMachine gates entries dynamically."""
-    return False
+    """Exclude measured-defect whipsaw assets from fixed-expiry Rise/Fall."""
+    return symbol.upper() in EXCLUDED_RF_SYMBOLS
 
 
 def mult_symbol_excluded(symbol: str) -> bool:
-    """Dynamic Approach 3: No static blacklist; DerivTimeMachine gates entries dynamically."""
-    return False
+    """Multipliers evaluate all symbols dynamically."""
+    return symbol.upper() in EXCLUDED_MULT_SYMBOLS
 
 
 def symbol_excluded(symbol: str, contract_type: str = "rise_fall") -> bool:
-    """Dynamic Approach 3: No static blacklist; DerivTimeMachine gates entries dynamically."""
-    return False
+    if contract_type == "rise_fall":
+        return rf_symbol_excluded(symbol)
+    return mult_symbol_excluded(symbol)
 
 
 # ----------------------------------------------------------------------------

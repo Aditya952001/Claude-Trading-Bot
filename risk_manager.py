@@ -393,28 +393,24 @@ class RiskManager:
         if now - self.last_close_ts.get(intent.symbol, 0) < cooldown:
             veto.append("symbol cooldown after last close")
 
-        # ---- AI Dynamic Asset Filter & Pruner (Approach 3) ----
+        # ---- AI Dynamic Asset Filter & Pruner (Fast 2-Strike Protection) ----
         # Dynamically evaluates symbol performance in the live SQLite journal across both books
         if self.store and hasattr(self.store, "get_symbol_stats"):
             stats = self.store.get_symbol_stats(intent.symbol, limit=15)
             last_loss_time = self.last_close_ts.get(intent.symbol, 0)
-            # 1. Underperforming symbol (<45% WR with net loss): enforce rolling 2-hour cooldown (never permanent deadlock!)
-            if stats["trades"] >= 5 and stats["win_rate"] < 0.45 and stats["net_pnl"] < -0.30:
-                cooldown_sec = 2 * 3600  # 2-hour cooldown
+
+            # Fast 2-Strike Rule: Cooldown any symbol that has 2 consecutive losses or 2+ trades with 0% win rate
+            is_streak_loser = stats.get("consecutive_losses", 0) >= 2
+            is_zero_wr_loser = stats.get("trades", 0) >= 2 and stats.get("win_rate", 1.0) == 0.0
+            is_underperformer = stats.get("trades", 0) >= 3 and stats.get("win_rate", 1.0) < 0.40 and stats.get("net_pnl", 0.0) < -0.30
+
+            if is_streak_loser or is_zero_wr_loser or is_underperformer:
+                cooldown_sec = 3 * 3600  # 3-hour cooldown
                 if last_loss_time > 0 and (now - last_loss_time < cooldown_sec):
                     remaining_min = max(1, int((cooldown_sec - (now - last_loss_time)) / 60))
-                    veto.append(f"Dynamic asset cooldown: {intent.symbol} in 2h cooldown ({remaining_min}m left, WR {stats['win_rate']*100:.0f}%, PnL ${stats['net_pnl']:.2f})")
+                    veto.append(f"Fast 2-Strike Cooldown: {intent.symbol} in 3h cooldown ({remaining_min}m left, losses={stats.get('consecutive_losses')}, WR={stats['win_rate']*100:.0f}%, PnL=${stats['net_pnl']:.2f})")
                 elif last_loss_time == 0:
-                    veto.append(f"Dynamic asset pruner: {intent.symbol} recent win rate {stats['win_rate']*100:.0f}% (< 45%) with net loss ${stats['net_pnl']:.2f}")
-                    self.last_close_ts[intent.symbol] = now
-            # 2. Consecutive loss streak (3+ losses): enforce 3-hour cooldown
-            elif stats["consecutive_losses"] >= 3:
-                cooldown_sec = 3 * 3600
-                if last_loss_time > 0 and (now - last_loss_time < cooldown_sec):
-                    remaining_min = max(1, int((cooldown_sec - (now - last_loss_time)) / 60))
-                    veto.append(f"Loss streak cooldown: {intent.symbol} in 3h cooldown ({remaining_min}m left) after {stats['consecutive_losses']} losses")
-                elif last_loss_time == 0:
-                    veto.append(f"Loss streak cooldown: {intent.symbol} in 3h cooldown after {stats['consecutive_losses']} losses")
+                    veto.append(f"Fast 2-Strike Pruner: {intent.symbol} benched after 2 losses (WR {stats['win_rate']*100:.0f}%, PnL ${stats['net_pnl']:.2f})")
                     self.last_close_ts[intent.symbol] = now
 
         if ctype == "rise_fall" and self.cfg.rf_edge_guard and self.store \

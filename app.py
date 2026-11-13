@@ -136,25 +136,42 @@ def get_dashboard_data():
         "recent_trades": [],
     }
 
-    # Extract live balance from recent bot logs if available
+    # 1. Extract live balance directly from SQLite kv_store if available
+    try:
+        if os.path.exists(db_path):
+            _conn = sqlite3.connect(db_path, timeout=5.0)
+            _cur = _conn.cursor()
+            _cur.execute("SELECT value FROM kv_store WHERE key='account_balance'")
+            _row = _cur.fetchone()
+            if _row and _row[0]:
+                data["balance"] = str(_row[0]).strip()
+            _conn.close()
+    except Exception:
+        pass
+
+    # 2. Extract live balance and account ID from recent bot logs as fallback
     try:
         log_path = "logs/bot.log"
         if os.path.exists(log_path):
             with open(log_path, "r", encoding="utf-8", errors="ignore") as f:
                 for line in reversed(f.readlines()[-200:]):
-                    if "Balance:" in line or "balance:" in line:
+                    if data["balance"] == "9,939.34 USD" and ("balance" in line.lower() or "equity" in line.lower()):
                         import re
-                        m = re.search(r"balance:\s*\$?([0-9,.]+\s*[A-Z]{3}|[0-9,.]+)", line, re.IGNORECASE)
+                        m = re.search(r"(?:balance[:\s=]+|Day Equity:\s*)\$?([0-9,.]+)", line, re.IGNORECASE)
                         if m:
-                            data["balance"] = m.group(1).strip()
-                            if "USD" not in data["balance"]:
-                                data["balance"] += " USD"
-                            break
-                    if "Authorized:" in line:
+                            bal_str = m.group(1).strip()
+                            try:
+                                bal_float = float(bal_str.replace(",", ""))
+                                data["balance"] = f"{bal_float:,.2f} USD"
+                            except Exception:
+                                data["balance"] = bal_str if "USD" in bal_str else f"{bal_str} USD"
+                    if "Authorized" in line or "Account " in line:
                         import re
-                        m = re.search(r"Authorized:\s*([A-Za-z0-9]+)", line)
+                        m = re.search(r"(?:Authorized.*loginid=|Account\s+)([A-Za-z0-9]+)", line)
                         if m:
                             data["account_id"] = m.group(1).strip()
+                    if data["balance"] != "9,939.34 USD" and data["account_id"] != "DOT94806841":
+                        break
     except Exception:
         pass
 
