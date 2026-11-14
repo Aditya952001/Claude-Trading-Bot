@@ -23,7 +23,7 @@ except ImportError:
 
 # Global state
 bot_process = None
-active_mode = os.getenv("TRADE_MODE", "hybrid").strip().lower()
+active_mode = os.getenv("TRADE_MODE", "rise_fall").strip().lower()
 _bot_lock = threading.Lock()
 
 def start_bot_process(mode=None):

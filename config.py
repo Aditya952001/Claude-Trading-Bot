@@ -258,7 +258,7 @@ class Config:
     risk: RiskConfig = field(default_factory=RiskConfig)
     learning: LearningConfig = field(default_factory=LearningConfig)
     telegram: TelegramConfig = field(default_factory=TelegramConfig)
-    trade_mode: TradeMode = TradeMode.HYBRID
+    trade_mode: TradeMode = TradeMode.RISE_FALL
     rise_fall_duration: int = 3
     rise_fall_duration_unit: str = "m"
     log_dir: str = "logs"
@@ -357,11 +357,11 @@ class Config:
             rf_edge_symbol_min_trades=int(os.getenv("RF_EDGE_SYMBOL_MIN_TRADES", RiskConfig.rf_edge_symbol_min_trades)),
             confidence_staking=os.getenv("CONFIDENCE_STAKING", "false").lower() in ("true", "1", "yes"),
         )
-        mode_str = os.getenv("TRADE_MODE", "hybrid").lower()
+        mode_str = os.getenv("TRADE_MODE", "rise_fall").lower()
         try:
             trade_mode = TradeMode(mode_str)
         except ValueError:
-            trade_mode = TradeMode.HYBRID
+            trade_mode = TradeMode.RISE_FALL
 
         rf_duration = int(os.getenv("RISE_FALL_DURATION", "3"))
         rf_unit = os.getenv("RISE_FALL_DURATION_UNIT", "m")

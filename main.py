@@ -95,11 +95,11 @@ class TradingBot:
         # single-strategy modes keep the legacy shared ledger (and its
         # persisted `risk_state` counters) so an upgrade does not reset them.
         # Adaptive Slot Allocation:
-        # Demo Mode: 4 dedicated slots for Multiplier, 4 dedicated slots for Rise/Fall (8 total)
-        # Live Mode: 2 dedicated slots for Multiplier, 2 dedicated slots for Rise/Fall (4 total, safe for $10 account)
+        # Adaptive Slot Allocation:
+        # Rise/Fall Dedicated Mode: 6 concurrent slots on Demo, 3 on Live (safe for $10 account)
         is_demo = (cfg.deriv.environment is Environment.DEMO)
         mult_slots = 4 if is_demo else 2
-        rf_slots = 4 if is_demo else 2
+        rf_slots = 6 if is_demo else 3
         mult_risk_cfg = replace(cfg.risk, max_open_positions=mult_slots)
         rf_risk_cfg = replace(cfg.risk, max_open_positions=rf_slots)
 
@@ -112,13 +112,19 @@ class TradingBot:
                                          rf_asset_classes=cfg.rf_allowed_assets,
                                          book="rise_fall"),
             }
+        elif cfg.trade_mode is TradeMode.RISE_FALL:
+            rf_manager = RiskManager(rf_risk_cfg, store=self.store,
+                                     rf_asset_classes=cfg.rf_allowed_assets,
+                                     book="rise_fall")
+            self.risk_books = {"multiplier": rf_manager, "rise_fall": rf_manager}
         else:
             shared = RiskManager(mult_risk_cfg, store=self.store,
-                                 rf_asset_classes=cfg.rf_allowed_assets)
+                                 rf_asset_classes=cfg.rf_allowed_assets,
+                                 book="multiplier")
             self.risk_books = {"multiplier": shared, "rise_fall": shared}
         # Legacy alias: used for book-agnostic tasks (kill switch, flattening,
         # global status). Position accounting always goes through _book_for().
-        self.risk = self.risk_books["multiplier"]
+        self.risk = self.risk_books["rise_fall"] if cfg.trade_mode is TradeMode.RISE_FALL else self.risk_books["multiplier"]
         # Equity for sizing/limits must include the other book's open stakes.
         for name, book in self.risk_books.items():
             others = [b for n, b in self.risk_books.items() if n != name and b is not book]
