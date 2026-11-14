@@ -34,7 +34,7 @@ def test_feature1_timemachine():
 
 def test_feature2_exit_planner():
     print("\n--- Testing Feature 2: Multi-Target R-Bracket Exit Planner ---")
-    ep = DerivExitPlanner(risk_unit_usd=0.20, tier1_r=1.0, tier2_r=1.5, tier3_r=2.5)
+    ep = DerivExitPlanner(risk_unit_usd=0.20, tier1_r=0.6, tier2_r=1.0, tier3_r=1.75)
 
     plan = ep.plan_bracket(
         symbol="CRASH500",
@@ -45,26 +45,26 @@ def test_feature2_exit_planner():
         multiplier=100
     )
 
-    assert plan.tier1_usd == 0.20   # 1.0R
-    assert plan.tier2_usd == 0.30   # 1.5R
-    assert plan.tier3_usd == 0.50   # 2.5R
+    assert plan.tier1_usd == 0.12   # 0.6R (+12% gain)
+    assert plan.tier2_usd == 0.20   # 1.0R (+20% gain)
+    assert plan.tier3_usd == 0.35   # 1.75R (+35% gain)
     assert plan.stop_price < 1000.0
     assert plan.tier1_price > 1000.0
     assert plan.tier2_price > plan.tier1_price
     assert plan.tier3_price > plan.tier2_price
 
-    # 1. Test Tier 3 runner exit (+0.55 hit)
-    eval_t3 = ep.evaluate_tick_exit(plan, current_profit=0.55, peak_profit=0.55, green_shield_active=True)
+    # 1. Test Tier 3 runner exit (+0.40 hit)
+    eval_t3 = ep.evaluate_tick_exit(plan, current_profit=0.40, peak_profit=0.40, green_shield_active=True)
     assert eval_t3.should_exit is True
     assert eval_t3.exit_type == "target"
 
-    # 2. Test Tier 2 trailing stop (peak was +0.35, pulled back to +0.22)
-    eval_trail = ep.evaluate_tick_exit(plan, current_profit=0.22, peak_profit=0.35, green_shield_active=True)
+    # 2. Test Tier 2 trailing stop (peak was +0.28, pulled back to +0.18)
+    eval_trail = ep.evaluate_tick_exit(plan, current_profit=0.18, peak_profit=0.28, green_shield_active=True)
     assert eval_trail.should_exit is True
     assert eval_trail.exit_type == "trail_stop"
 
-    # 3. Test holding an active runner (+0.25 climbing, peak +0.25)
-    eval_hold = ep.evaluate_tick_exit(plan, current_profit=0.25, peak_profit=0.25, green_shield_active=True)
+    # 3. Test holding an active runner (+0.16 climbing, peak +0.16)
+    eval_hold = ep.evaluate_tick_exit(plan, current_profit=0.16, peak_profit=0.16, green_shield_active=True)
     assert eval_hold.should_exit is False
 
     print("✓ Feature 2 (Exit Planner): Pre-planned R-multiples and dynamic trailing verified!")

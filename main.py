@@ -782,8 +782,8 @@ class TradingBot:
                             tracker.selling = False
                         continue
 
-                    # Candlestick reversal while in strong profit (>= $0.150): lock in strong gain
-                    if self.cfg.risk.early_exit_on_reversal and profit >= 0.150:
+                    # Candlestick reversal while in strong profit (>= $0.120): lock in strong gain
+                    if self.cfg.risk.early_exit_on_reversal and profit >= 0.120:
                         df = feed.frame()
                         if len(df) >= 2:
                             last_bar = df.iloc[-1]

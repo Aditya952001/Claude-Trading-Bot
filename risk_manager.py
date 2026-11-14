@@ -252,9 +252,12 @@ class RiskManager:
         peak = self.peak_realized_pnl_today
         current = self.realized_pnl_today
 
-        if target_usd > 0 and peak >= target_usd:
+        # Tier 0 (Early Profit Shield): If peak reaches +$6.00+, lock at least +$4.00 cash floor
+        if peak >= 6.00:
+            floor = 4.00
             # Tier 1 (Peak >= $8.00): Floor = $6.00 (locks at least $6.00, allows running toward $10.00)
-            floor = 6.00
+            if peak >= 8.00:
+                floor = 6.00
             # Tier 2 (Peak >= $10.00): Floor = $8.00 (locks at least $8.00, allows running toward $12.00+)
             if peak >= 10.00:
                 floor = 8.00
@@ -273,21 +276,15 @@ class RiskManager:
                 self.realized_pnl_today >= self.cfg.target_daily_profit * self.day_start_equity)
 
     def dynamic_max_trades(self) -> int:
-        base_cap = self.cfg.max_trades_per_day if self.cfg.max_trades_per_day > 0 else 60
-        base_cap = max(60, base_cap)
-        peak = self.peak_realized_pnl_today
+        # User requested removing the fixed 60-trade ceiling: allow continuous trading (up to 250 trades)
+        # while capital is protected by the Stepped Trailing Profit Lock and Daily Drawdown Limit
+        base_cap = self.cfg.max_trades_per_day if self.cfg.max_trades_per_day > 0 else 250
+        base_cap = max(250, base_cap)
         current = self.realized_pnl_today
 
-        # In severe drawdown (beyond -$4.00), throttle to 40 trades; do not freeze on minor -$1.50 fluctuations!
+        # In severe drawdown (beyond -$4.00), throttle to 40 trades to protect capital from churn
         if current <= -4.00:
             return 40
-        # In profit tiers: expand allowance dynamically!
-        if peak >= 12.00:
-            return base_cap + 40  # e.g. 60 + 40 = 100 trades
-        elif peak >= 10.00:
-            return base_cap + 30  # e.g. 60 + 30 = 90 trades
-        elif peak >= 8.00:
-            return base_cap + 20  # e.g. 60 + 20 = 80 trades
         return base_cap
 
     def status(self) -> dict:

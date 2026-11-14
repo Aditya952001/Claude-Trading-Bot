@@ -50,11 +50,11 @@ class DerivExitPlanner:
     def __init__(
         self,
         risk_unit_usd: float = 0.20,      # 1R = $0.20 (matches -$0.20 max loss cap)
-        tier1_r: float = 1.0,             # 1.0R = +$0.20 (Green Shield lock)
-        tier2_r: float = 1.5,             # 1.5R = +$0.30 (75% Trail Lock)
-        tier3_r: float = 2.5,             # 2.5R = +$0.50 (Runner Target)
+        tier1_r: float = 0.6,             # 0.6R = +$0.12 (Green Shield activation at +12% gain)
+        tier2_r: float = 1.0,             # 1.0R = +$0.20 (75% Trail Lock at +20% gain)
+        tier3_r: float = 1.75,            # 1.75R = +$0.35 (Runner Target at +35% gain)
         trail_fraction: float = 0.75,     # Lock 75% of peak profit in Tier 2
-        green_shield_lock_usd: float = 0.10, # Guaranteed profit floor once Green Shield triggers
+        green_shield_lock_usd: float = 0.05, # Guaranteed +$0.05 profit floor once Green Shield triggers
     ):
         self.risk_unit_usd = risk_unit_usd
         self.tier1_r = tier1_r
