@@ -231,8 +231,10 @@ class MemoryStore:
                 p_time = float(t.get("purchase_time", 0))
                 s_time = float(t.get("sell_time", p_time))
                 ctype_raw = str(t.get("contract_type", "")).lower()
-                ctype = "rise_fall" if ("call" in ctype_raw or "put" in ctype_raw) else "multiplier"
-                direction = "long" if ("call" in ctype_raw or "up" in ctype_raw) else "short"
+                shortcode_raw = str(t.get("shortcode", "")).lower()
+                is_rf = ("call" in ctype_raw or "put" in ctype_raw or "call" in shortcode_raw or "put" in shortcode_raw)
+                ctype = "rise_fall" if is_rf else "multiplier"
+                direction = "long" if ("call" in ctype_raw or "up" in ctype_raw or "call" in shortcode_raw or "multup" in shortcode_raw) else "short"
                 self._db.execute(
                     """
                     INSERT OR IGNORE INTO trades (

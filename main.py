@@ -543,14 +543,38 @@ class TradingBot:
             log.warning("Could not reconcile broker portfolio on startup: %s", exc)
 
     async def _sync_recent_broker_trades(self) -> None:
-        """Reconciles closed contracts from Deriv profit table on startup.
-        Ensures daily PnL and trade counts survive container restarts/redeploys."""
+        """Reconciles closed contracts from Deriv profit table with pagination.
+        Ensures 100% of today's trades and PnL survive container restarts."""
         try:
-            res = await self.client.request({"profit_table": 1, "description": 1, "limit": 100, "sort": "DESC"})
-            txs = res.get("profit_table", {}).get("transactions", [])
-            if txs:
-                count = self.store.sync_broker_transactions(txs)
-                log.info("Broker trade sync: Reconciled %d closed contracts from Deriv profit table", count)
+            all_txs = []
+            offset = 0
+            ist = timezone(timedelta(hours=5, minutes=30))
+            now_ist = datetime.now(timezone.utc).astimezone(ist)
+            today_start = now_ist.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc).timestamp()
+
+            while True:
+                res = await self.client.request({
+                    "profit_table": 1,
+                    "description": 1,
+                    "limit": 100,
+                    "offset": offset,
+                    "sort": "DESC"
+                })
+                txs = res.get("profit_table", {}).get("transactions", [])
+                if not txs:
+                    break
+                all_txs.extend(txs)
+                # If oldest transaction in this batch was purchased before today's start, we have fetched all of today!
+                if float(txs[-1].get("purchase_time", 0)) < today_start:
+                    break
+                if len(txs) < 100:
+                    break
+                offset += len(txs)
+
+            if all_txs:
+                count = self.store.sync_broker_transactions(all_txs)
+                log.info("Broker trade sync: Reconciled %d closed contracts from Deriv profit table (Total fetched: %d)",
+                         count, len(all_txs))
         except Exception as exc:
             log.warning("Broker trade sync skipped: %s", exc)
 

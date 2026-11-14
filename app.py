@@ -116,7 +116,7 @@ def get_dashboard_data():
     data = {
         "ist_time": now_ist.strftime("%H:%M:%S IST"),
         "today_date": now_ist.strftime("%b %d, %Y"),
-        "balance": "9,939.34 USD",
+        "balance": "-- USD",
         "account_id": "DOT94806841",
         "today_pnl": 0.0,
         "today_trades": 0,
@@ -137,15 +137,27 @@ def get_dashboard_data():
         "recent_trades": [],
     }
 
-    # 1. Extract live balance directly from SQLite kv_store if available
+    # 1. Extract live balance directly from SQLite kv if available
     try:
         if os.path.exists(db_path):
             _conn = sqlite3.connect(db_path, timeout=5.0)
             _cur = _conn.cursor()
-            _cur.execute("SELECT value FROM kv_store WHERE key='account_balance'")
+            # Try explicit account_balance first
+            _cur.execute("SELECT value FROM kv WHERE key='account_balance'")
             _row = _cur.fetchone()
             if _row and _row[0]:
                 data["balance"] = str(_row[0]).strip()
+            else:
+                # Fallback to persistent risk_state equity calculation
+                _cur.execute("SELECT value FROM kv WHERE key IN ('risk_state:rise_fall', 'risk_state')")
+                for _r in _cur.fetchall():
+                    if _r and _r[0]:
+                        import json
+                        s = json.loads(_r[0])
+                        eq = float(s.get("day_start_equity", 0.0)) + float(s.get("realized_pnl_today", 0.0))
+                        if eq > 0:
+                            data["balance"] = f"{eq:,.2f} USD"
+                            break
             _conn.close()
     except Exception:
         pass
@@ -155,10 +167,10 @@ def get_dashboard_data():
         log_path = "logs/bot.log"
         if os.path.exists(log_path):
             with open(log_path, "r", encoding="utf-8", errors="ignore") as f:
-                for line in reversed(f.readlines()[-200:]):
-                    if data["balance"] == "9,939.34 USD" and ("balance" in line.lower() or "equity" in line.lower()):
+                for line in reversed(f.readlines()[-250:]):
+                    if data["balance"] == "-- USD" and ("balance" in line.lower() or "equity" in line.lower()):
                         import re
-                        m = re.search(r"(?:balance[:\s=]+|Day Equity:\s*)\$?([0-9,.]+)", line, re.IGNORECASE)
+                        m = re.search(r"(?:balance[:\s=]+|Day Equity:\s*\$?|Updated Balance:\s*\$?)\s*([0-9,]+(?:\.[0-9]+)?)", line, re.IGNORECASE)
                         if m:
                             bal_str = m.group(1).strip()
                             try:
@@ -171,7 +183,7 @@ def get_dashboard_data():
                         m = re.search(r"(?:Authorized.*loginid=|Account\s+)([A-Za-z0-9]+)", line)
                         if m:
                             data["account_id"] = m.group(1).strip()
-                    if data["balance"] != "9,939.34 USD" and data["account_id"] != "DOT94806841":
+                    if data["balance"] != "-- USD" and data["account_id"] != "DOT94806841":
                         break
     except Exception:
         pass
@@ -887,7 +899,7 @@ except ImportError:
                         <span class="mode-title">Active Mode:</span>
                         <a class="btn-mode btn-rf {rf_active}" href="/?mode=rise_fall">⚡ RISE_FALL {'(ACTIVE)' if active_mode == 'rise_fall' else ''}</a>
                         <a class="btn-mode btn-mult {mult_active}" href="/?mode=multiplier">⚡ MULTIPLIER {'(ACTIVE)' if active_mode == 'multiplier' else ''}</a>
-                        <a class="btn-mode btn-hyb {hyb_active}" href="/?mode=hybrid">★ HYBRID (ACTIVE) {'(ACTIVE)' if active_mode == 'hybrid' else ''}</a>
+                        <a class="btn-mode btn-hyb {hyb_active}" href="/?mode=hybrid">★ HYBRID {'(ACTIVE)' if active_mode == 'hybrid' else ''}</a>
                     </div>
 
                     {msg}
@@ -913,7 +925,7 @@ except ImportError:
                         </div>
 
                         <div class="card">
-                            <div class="card-label">Rise / Fall Book</div>
+                            <div class="card-label">Rise / Fall Book {'<span style="font-size:10px;color:#22c55e;font-weight:700;">(ACTIVE)</span>' if active_mode == 'rise_fall' else ''}</div>
                             <div class="card-val val-{rf_pnl_class}">{rf_pnl_sign}${abs(rf_pnl_val):.2f}</div>
                             <div class="card-sub">
                                 <span class="stat-badge {'bg-green' if d['rf_wr'] >= 50 else 'bg-red'}">{d['rf_wr']}% WR</span>
@@ -922,7 +934,7 @@ except ImportError:
                         </div>
 
                         <div class="card">
-                            <div class="card-label">Multiplier Book</div>
+                            <div class="card-label">Multiplier Book {'<span style="font-size:10px;color:#f87171;font-weight:700;">(DISABLED)</span>' if active_mode == 'rise_fall' else ''}</div>
                             <div class="card-val val-{m_pnl_class}">{m_pnl_sign}${abs(m_pnl_val):.2f}</div>
                             <div class="card-sub">
                                 <span class="stat-badge {'bg-green' if d['mult_wr'] >= 50 else 'bg-red'}">{d['mult_wr']}% WR</span>
@@ -934,7 +946,7 @@ except ImportError:
                             <div class="card-label">Live Open Positions</div>
                             <div class="card-val {'val-green' if len(d['open_trades']) > 0 else 'val-neutral'}">{len(d['open_trades'])}</div>
                             <div class="card-sub">
-                                <span class="stat-badge bg-blue">Max Limit: 5</span>
+                                <span class="stat-badge bg-blue">Max Limit: 6</span>
                                 <span>{'Live runner tracking' if d['open_trades'] else 'Scanning 47 pairs'}</span>
                             </div>
                         </div>
