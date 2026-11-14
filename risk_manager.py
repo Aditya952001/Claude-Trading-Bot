@@ -252,18 +252,18 @@ class RiskManager:
         peak = self.peak_realized_pnl_today
         current = self.realized_pnl_today
 
-        # Tier 0 (Early Profit Shield): If peak reaches +$6.00+, lock at least +$4.00 cash floor
+        # Tier 0 (Early Profit Shield): If peak reaches +$6.00+, lock at least +$3.50 cash floor
         if peak >= 6.00:
-            floor = 4.00
-            # Tier 1 (Peak >= $8.00): Floor = $6.00 (locks at least $6.00, allows running toward $10.00)
+            floor = 3.50
+            # Tier 1 (Peak >= $8.00): Floor = $5.50 (locks at least $5.50, allows running toward $10.00)
             if peak >= 8.00:
-                floor = 6.00
-            # Tier 2 (Peak >= $10.00): Floor = $8.00 (locks at least $8.00, allows running toward $12.00+)
+                floor = 5.50
+            # Tier 2 (Peak >= $10.00): Floor = $7.50 (locks at least $7.50, allows running toward $12.00+)
             if peak >= 10.00:
-                floor = 8.00
-            # Tier 3 (Peak >= $12.00+): Floor trails 80% of peak profit!
+                floor = 7.50
+            # Tier 3 (Peak >= $12.00+): Floor trails 75% of peak profit!
             if peak >= 12.00:
-                floor = max(10.00, round(peak * 0.80, 2))
+                floor = max(8.50, round(peak * 0.75, 2))
 
             if current <= floor:
                 log.info("STEPPED PROFIT LOCK TRIGGERED: Peak was +$%.2f, current +$%.2f <= Floor +$%.2f -> Halting day!",
@@ -390,16 +390,20 @@ class RiskManager:
         if now - self.last_close_ts.get(intent.symbol, 0) < cooldown:
             veto.append("symbol cooldown after last close")
 
-        # ---- AI Dynamic Asset Filter & Pruner (Fast 2-Strike Protection) ----
+        # ---- AI Dynamic Asset Filter & Pruner (Net-Loss-Only Fast 2-Strike Protection) ----
         # Dynamically evaluates symbol performance in the live SQLite journal across both books
         if self.store and hasattr(self.store, "get_symbol_stats"):
             stats = self.store.get_symbol_stats(intent.symbol, limit=15)
             last_loss_time = self.last_close_ts.get(intent.symbol, 0)
+            net_pnl = float(stats.get("net_pnl", 0.0) or 0.0)
 
-            # Fast 2-Strike Rule: Cooldown any symbol that has 2 consecutive losses or 2+ trades with 0% win rate
-            is_streak_loser = stats.get("consecutive_losses", 0) >= 2
-            is_zero_wr_loser = stats.get("trades", 0) >= 2 and stats.get("win_rate", 1.0) == 0.0
-            is_underperformer = stats.get("trades", 0) >= 3 and stats.get("win_rate", 1.0) < 0.40 and stats.get("net_pnl", 0.0) < -0.30
+            # Professional Trader Rule: Only bench symbols that are NET LOSS-MAKERS (net_pnl < -0.30)!
+            # Never bench profitable goldmine assets (e.g. CRASH150N +$7.07, R_50 +$6.26, JD100 +$2.40)
+            # just because of a normal 2-loss statistical dip.
+            is_net_loser = net_pnl < -0.30
+            is_streak_loser = is_net_loser and stats.get("consecutive_losses", 0) >= 2
+            is_zero_wr_loser = is_net_loser and stats.get("trades", 0) >= 2 and stats.get("win_rate", 1.0) == 0.0
+            is_underperformer = is_net_loser and stats.get("trades", 0) >= 3 and stats.get("win_rate", 1.0) < 0.40
 
             if is_streak_loser or is_zero_wr_loser or is_underperformer:
                 cooldown_sec = 3 * 3600  # 3-hour cooldown
@@ -407,7 +411,7 @@ class RiskManager:
                     remaining_min = max(1, int((cooldown_sec - (now - last_loss_time)) / 60))
                     veto.append(f"Fast 2-Strike Cooldown: {intent.symbol} in 3h cooldown ({remaining_min}m left, losses={stats.get('consecutive_losses')}, WR={stats['win_rate']*100:.0f}%, PnL=${stats['net_pnl']:.2f})")
                 elif last_loss_time == 0:
-                    veto.append(f"Fast 2-Strike Pruner: {intent.symbol} benched after 2 losses (WR {stats['win_rate']*100:.0f}%, PnL ${stats['net_pnl']:.2f})")
+                    veto.append(f"Fast 2-Strike Pruner: {intent.symbol} benched after losses (WR {stats['win_rate']*100:.0f}%, PnL ${stats['net_pnl']:.2f})")
                     self.last_close_ts[intent.symbol] = now
 
         if ctype == "rise_fall" and self.cfg.rf_edge_guard and self.store \

@@ -52,7 +52,7 @@ def test_dynamic_ai_pruner():
     store = MockMemoryStore({
         "1HZ100V": {"trades": 10, "wins": 7, "win_rate": 0.70, "net_pnl": 4.50, "consecutive_losses": 0},
         "LOSING_SYM": {"trades": 3, "wins": 0, "win_rate": 0.0, "net_pnl": -2.50, "consecutive_losses": 2},
-        "STREAK_LOSER": {"trades": 8, "wins": 5, "win_rate": 0.625, "net_pnl": 1.00, "consecutive_losses": 2},
+        "STREAK_LOSER": {"trades": 8, "wins": 3, "win_rate": 0.375, "net_pnl": -1.50, "consecutive_losses": 2},
     })
 
     rm = RiskManager(RiskConfig(max_trades_per_day=0), store=store)

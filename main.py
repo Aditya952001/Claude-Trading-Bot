@@ -707,11 +707,27 @@ class TradingBot:
 
     async def _signal_worker(self) -> None:
         while True:
-            symbol = await self._queue.get()
-            try:
-                await self._process_symbol(symbol)
-            except Exception:
-                log.exception("Error processing %s", symbol)
+            # Drain batch of symbols closing on the same minute mark
+            symbols = [await self._queue.get()]
+            await asyncio.sleep(0.05)  # allow other bar-close events to arrive in batch
+            while not self._queue.empty():
+                try:
+                    symbols.append(self._queue.get_nowait())
+                except asyncio.QueueEmpty:
+                    break
+
+            # Cross-Asset Opportunity Ranking: Prioritize symbols by proven win rate and profit
+            if len(symbols) > 1 and self.store and hasattr(self.store, "get_symbol_stats"):
+                def _sym_rank(sym: str) -> tuple:
+                    st = self.store.get_symbol_stats(sym, limit=15)
+                    return (float(st.get("net_pnl", 0.0) or 0.0), float(st.get("win_rate", 0.0) or 0.0))
+                symbols.sort(key=_sym_rank, reverse=True)
+
+            for symbol in symbols:
+                try:
+                    await self._process_symbol(symbol)
+                except Exception:
+                    log.exception("Error processing %s", symbol)
 
     # ------------------------------------------------------------------ #
     # Decision pipeline
