@@ -1858,8 +1858,8 @@ class TradingBot:
 
 async def _amain(args) -> None:
     cfg = Config.from_env()
-    if args.mode:
-        cfg = replace(cfg, trade_mode=TradeMode(args.mode.lower()))
+    # Permanently enforce RISE_FALL mode: Multipliers are disabled
+    cfg = replace(cfg, trade_mode=TradeMode.RISE_FALL)
     setup_logging(cfg.log_dir, args.log_level)
     bot = TradingBot(cfg, dry_run=args.dry_run)
     if args.preflight:
