@@ -68,6 +68,7 @@ def start_bot_process(mode=None):
                     pass
 
         active_mode = "rise_fall"
+        os.environ["BOT_LOG_STDOUT_REDIRECTED"] = "1"
         cmd = [sys.executable, "main.py", "--mode", "rise_fall", "--force-lock"]
         os.makedirs("logs", exist_ok=True)
         log_file = open("logs/bot.log", "a")
@@ -101,8 +102,13 @@ def get_recent_logs(lines=45):
             seek_bytes = min(size, 65536)
             f.seek(size - seek_bytes)
             chunk = f.read().decode("utf-8", errors="ignore")
-            chunk_lines = chunk.splitlines(keepends=True)
-            return "".join(chunk_lines[-lines:])
+            raw_lines = [l for l in chunk.splitlines() if l.strip()]
+            # Filter consecutive duplicate lines (eliminates duplicate log records)
+            deduped = []
+            for l in raw_lines:
+                if not deduped or l != deduped[-1]:
+                    deduped.append(l)
+            return "\n".join(deduped[-lines:]) + "\n"
     except Exception as e:
         return f"Error reading logs: {e}"
 

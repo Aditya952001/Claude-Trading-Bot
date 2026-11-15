@@ -72,13 +72,16 @@ def setup_logging(log_dir: str, level: str) -> None:
     root.handlers.clear()
     sh = logging.StreamHandler(sys.stdout)
     sh.setFormatter(fmt)
-    Path(log_dir).mkdir(parents=True, exist_ok=True)
-    fh = RotatingFileHandler(Path(log_dir) / "bot.log", maxBytes=5_000_000, backupCount=5)
-    fh.setFormatter(fmt)
     root.addHandler(sh)
-    # Avoid duplicate lines when stdout is already redirected to bot.log by supervisor
-    stdout_name = getattr(sys.stdout, "name", "")
-    if not (isinstance(stdout_name, str) and "bot.log" in stdout_name):
+
+    # Avoid duplicate lines when stdout is already redirected to bot.log by supervisor/app.py
+    # When stdout is redirected by subprocess, sys.stdout.isatty() is False, meaning
+    # StreamHandler(sys.stdout) is already writing directly into bot.log!
+    is_stdout_redirected = (not sys.stdout.isatty()) or (os.getenv("BOT_LOG_STDOUT_REDIRECTED") == "1")
+    if not is_stdout_redirected:
+        Path(log_dir).mkdir(parents=True, exist_ok=True)
+        fh = RotatingFileHandler(Path(log_dir) / "bot.log", maxBytes=5_000_000, backupCount=5)
+        fh.setFormatter(fmt)
         root.addHandler(fh)
 
 
