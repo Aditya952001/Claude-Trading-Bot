@@ -60,6 +60,7 @@ class TradeIntent:
     contract_type: str = "multiplier"     # 'multiplier' | 'rise_fall'
     duration: int = 3
     duration_unit: str = "m"
+    score: float = 4.0
 
 
 @dataclass(frozen=True)
@@ -444,9 +445,10 @@ class RiskManager:
 
             if is_streak_loser or is_zero_wr_loser or is_underperformer:
                 cooldown_sec = 30 * 60  # Calibrated to 30 minutes (30 1m bars)!
-                # Elite Signal Override: If Time Machine win probability is >= 90% and Confluence Score >= 4.5,
+                # Elite Signal Override: If Time Machine win probability is >= 90% and Confluence Score >= 4.0,
                 # the fresh breakout momentum proves the chop regime has ended; authorize entry!
-                is_elite_setup = float(intent.confidence or 0.0) >= 0.90 and abs(float(intent.score or 0.0)) >= 4.5
+                score_val = getattr(intent, "score", 4.0)
+                is_elite_setup = float(intent.confidence or 0.0) >= 0.90 and abs(float(score_val or 0.0)) >= 4.0
                 if is_elite_setup:
                     pass  # Elite A+ setup supercedes stale cooldown!
                 elif last_loss_time > 0 and (now - last_loss_time < cooldown_sec):

@@ -1087,7 +1087,8 @@ class TradingBot:
                     multiplier=0, tick_age_sec=feed.tick_age_sec, granularity=sc.granularity,
                     contract_type="rise_fall",
                     duration=rf_duration,
-                    duration_unit=self.cfg.rise_fall_duration_unit
+                    duration_unit=self.cfg.rise_fall_duration_unit,
+                    score=float(sig.score)
                 )
                 rf_decision = self._book_for("rise_fall").evaluate(rf_intent, balance, asset_weight=weight)
                 if rf_decision.approved and rf_decision.order:
