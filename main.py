@@ -328,23 +328,35 @@ class TradingBot:
                       sc.symbol, ist_now.hour, ist_now.minute)
         return in_window
 
-    def _is_active_trading_hour(self) -> bool:
-        """Returns True if within high-expectancy trading hours (06:00 to 22:30 IST).
-        Walk-forward audit (1,385 trades):
-          - Tokyo Open through NY Overlap (06:00 - 22:30 IST): 60.6% WR, +$29.29 Net Profit
-          - Dead Zone (22:30 - 05:59 IST): 48.1% WR, severe negative drag (-$39.39)
-        Pauses new entries during overnight hours. Existing open positions continue to be monitored 24/7.
+    def get_market_session(self) -> str:
         """
+        Determines current trading session based on Indian Standard Time (IST):
+          - 'golden': High-liquidity power hours (06:00-07:30, 11:00-13:00, 17:00-20:00 IST)
+                      Trades standard high-expectancy setups: Time Machine hurdle >= 70%, max open = 3.
+          - 'dead_zone': Consolidation hours (07:30-11:00, 13:00-17:00, 20:00-22:30 IST)
+                         Switches to Ultra-Selective Sniper Gate: Time Machine hurdle >= 85%, Score >= 4.5,
+                         max open = 1 (single position only, zero wave risk!), goldmine assets only.
+          - 'sleep': Late night / overnight (22:30-06:00 IST) -> Fully paused (spreads widen).
+        """
+        ist_now = datetime.now(timezone.utc) + timedelta(hours=5, minutes=30)
+        mins = ist_now.hour * 60 + ist_now.minute
+
+        # 1. Golden Windows: 06:00-07:30, 11:00-13:00, 17:00-20:00 IST
+        if (360 <= mins <= 450) or (660 <= mins <= 780) or (1020 <= mins <= 1200):
+            return "golden"
+
+        # 2. Consolidation / Dead Zones: 07:30-11:00, 13:00-17:00, 20:00-22:30 IST
+        if (451 <= mins <= 659) or (781 <= mins <= 1019) or (1201 <= mins <= 1350):
+            return "dead_zone"
+
+        # 3. Overnight: 22:30 - 06:00
+        return "sleep"
+
+    def _is_active_trading_hour(self) -> bool:
+        """Returns True if within active market sessions; pauses during overnight dead zone (22:30 to 06:00 IST)."""
         if not getattr(self.cfg, "active_hours_filter_enabled", True):
             return True
-        ist_now = datetime.now(timezone.utc) + timedelta(hours=5, minutes=30)
-        start_h = getattr(self.cfg, "active_hours_ist_start", 6)
-        end_h = getattr(self.cfg, "active_hours_ist_end", 22)
-        minute_of_day = ist_now.hour * 60 + ist_now.minute
-        # 06:00 IST = 360 mins; 22:30 IST = 22 * 60 + 30 = 1350 mins
-        start_mins = start_h * 60
-        end_mins = end_h * 60 + (30 if end_h == 22 else 0)
-        return (start_mins <= minute_of_day <= end_mins)
+        return self.get_market_session() != "sleep"
 
     async def _validate_symbols(self) -> None:
         """Keep only symbols that are actively open today and supported under the selected trade_mode."""
@@ -601,6 +613,26 @@ class TradingBot:
         # Recover trades that were open when we last stopped (local + broker)
         await self._recover_open_trades()
         await self._sync_recent_broker_trades()
+
+        # Reconcile risk manager with today's real database ledger so morning profits are never lost on restart
+        if self.store and hasattr(self.store, "get_day_stats"):
+            try:
+                today_stats = self.store.get_day_stats(0, "entry")
+                today_pnl = float(today_stats.get("pnl", 0.0) or 0.0)
+                today_trades = int(today_stats.get("total_trades", 0) or 0)
+                for name, book in self.risk_books.items():
+                    if today_pnl != 0.0:
+                        book.realized_pnl_today = today_pnl
+                        book.peak_realized_pnl_today = max(book.peak_realized_pnl_today, today_pnl)
+                    if today_trades > 0:
+                        book.trades_today = today_trades
+                    book.reconcile_equity(balance)
+                    book._save()
+                log.info("Risk reconciled from database: Realized PnL %+.2f USD (Peak: %+.2f USD, %d trades)",
+                         self.risk.realized_pnl_today, self.risk.peak_realized_pnl_today, self.risk.trades_today)
+            except Exception as exc:
+                log.warning("Risk ledger reconciliation skipped: %s", exc)
+
         for cid, tracker in list(self._active_trackers.items()):
             await self._track_contract(cid)
             log.info("Re-attached to open contract %s (%s, %s)",
@@ -873,12 +905,14 @@ class TradingBot:
                     last_ind = ind_frame.iloc[-1]
                     rsi_val = float(last_ind.get("rsi", 50.0))
                     pctb_val = float(last_ind.get("bb_pctb", 0.5))
+                    current_session = self.get_market_session()
+                    min_alpha_prob = 0.850 if current_session == "dead_zone" else 0.700
                     alpha_sig = self.timemachine.generate_alpha_signal(
                         symbol=symbol,
                         candles=raw_frame,
                         contract_type=scan_type,
                         duration_bars=3,
-                        min_win_prob=0.535,
+                        min_win_prob=min_alpha_prob,
                         rsi=rsi_val,
                         pctb=pctb_val,
                         indicators=dict(last_ind)
@@ -952,6 +986,29 @@ class TradingBot:
         log.info("SIGNAL %s %s score=%.2f conf=%.2f regime=%s rsi=%.1f votes=%s",
                  symbol, sig.direction, sig.score, sig.confidence, sig.regime,
                  sig.indicators["rsi"], sig.components)
+
+        session = self.get_market_session()
+        if session == "dead_zone":
+            # Dead-Zone Sniper Mode: Strict quality gate
+            # 1. Single Position Cap: max 1 open position across portfolio (zero wave risk!)
+            if len(self.risk.open_positions) >= 1:
+                log.info("SNIPER VETO [%s]: Dead-Zone slot full (max 1 open position allowed during consolidation)", symbol)
+                return
+            # 2. Confluence Score Gate: Require near-perfect confluence (abs(score) >= 4.5 / 5.0)
+            if abs(sig.score) < 4.5:
+                log.info("SNIPER VETO [%s %s]: Score %.2f < 4.5 in Dead Zone consolidation window",
+                         symbol, sig.direction, abs(sig.score))
+                return
+            # 3. Restrict to proven Dead-Zone Goldmine assets
+            dz_allowed_shorts = {"CRASH150N", "JD25", "R_10"}
+            dz_allowed_any = {"STPRNG3", "STPRNG2", "1HZ90V"}
+            sym_up = symbol.upper()
+            if sym_up in dz_allowed_shorts and sig.direction != "short":
+                log.info("SNIPER VETO [%s %s]: Only SHORTS allowed on %s in Dead Zone", symbol, sig.direction, symbol)
+                return
+            if sym_up not in dz_allowed_shorts and sym_up not in dz_allowed_any:
+                log.info("SNIPER VETO [%s %s]: Asset not permitted in Dead Zone consolidation window", symbol, sig.direction)
+                return
 
         balance = await self.client.get_balance()
         if self.store and hasattr(self.store, "set_kv"):
@@ -1077,6 +1134,8 @@ class TradingBot:
         # Replays 5,000 forward paths from live candle return distributions before risking capital
         if getattr(self.cfg, "timemachine_enabled", True):
             tm_approved_orders = []
+            session = self.get_market_session()
+            rf_hurdle_target = 0.850 if session == "dead_zone" else getattr(self.cfg, "timemachine_rf_hurdle", 0.700)
             for o in orders_to_place:
                 if o.contract_type == "rise_fall":
                     tm_verdict = self.timemachine.validate_rise_fall(
@@ -1087,7 +1146,8 @@ class TradingBot:
                         duration_bars=getattr(o, "duration", 3),
                         payout_rate=0.88,
                         stake=o.stake,
-                        indicators=sig.indicators
+                        indicators=sig.indicators,
+                        hurdle_override=rf_hurdle_target
                     )
                 else:
                     tm_verdict = self.timemachine.validate_multiplier(
@@ -1731,6 +1791,18 @@ class TradingBot:
                         sync_bal = await self.client.get_balance()
                         if self.store and hasattr(self.store, "set_kv"):
                             self.store.set_kv("account_balance", f"{sync_bal:,.2f} USD")
+                        if self.store and hasattr(self.store, "get_day_stats"):
+                            today_stats = self.store.get_day_stats(0, "entry")
+                            today_pnl = float(today_stats.get("pnl", 0.0) or 0.0)
+                            today_trades = int(today_stats.get("total_trades", 0) or 0)
+                            for name, book in self.risk_books.items():
+                                if today_pnl != 0.0:
+                                    book.realized_pnl_today = today_pnl
+                                    book.peak_realized_pnl_today = max(book.peak_realized_pnl_today, today_pnl)
+                                if today_trades > 0:
+                                    book.trades_today = today_trades
+                                book.reconcile_equity(sync_bal)
+                                book._save()
                     except Exception:
                         pass
 

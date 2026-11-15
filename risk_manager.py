@@ -30,7 +30,7 @@ import math
 import os
 import time
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from typing import Dict, List, Optional
 
 from config import RiskConfig
@@ -176,7 +176,8 @@ class RiskManager:
     # State updates (called by the orchestrator)
     # ------------------------------------------------------------------ #
     def _today(self) -> str:
-        return datetime.fromtimestamp(self.clock(), tz=timezone.utc).strftime("%Y-%m-%d")
+        # Indian Standard Time (IST, UTC+5:30): day boundary flips at 12:00 AM Midnight IST
+        return datetime.fromtimestamp(self.clock(), tz=timezone(timedelta(hours=5, minutes=30))).strftime("%Y-%m-%d")
 
     def _equity(self, balance: float) -> float:
         # Deriv deducts open stakes from balance, so add them back for equity.

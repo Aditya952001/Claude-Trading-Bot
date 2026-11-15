@@ -93,6 +93,7 @@ class DerivTimeMachine:
         payout_rate: float = 0.88,   # Standard Deriv payout ~88%
         stake: float = 1.00,
         indicators: Optional[dict] = None,
+        hurdle_override: Optional[float] = None,
     ) -> TimeMachineVerdict:
         """
         Replay Rise/Fall contract 5,000-10,000 times over duration_bars.
@@ -160,7 +161,8 @@ class DerivTimeMachine:
         # Mathematical breakeven hurdle for this specific payout
         # e.g. at 0.88 payout, breakeven is 1/(1+0.88) = 53.19%
         breakeven = 1.0 / (1.0 + payout_rate)
-        hurdle = max(breakeven, self.rf_edge_hurdle)
+        effective_hurdle = hurdle_override if hurdle_override is not None else self.rf_edge_hurdle
+        hurdle = max(breakeven, effective_hurdle)
 
         # Expected Value (EV) per trade in USD
         # EV = (P_win * payout * stake) - ((1 - P_win) * stake)
