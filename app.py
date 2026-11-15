@@ -946,7 +946,7 @@ except ImportError:
                             <div class="card-label">Live Open Positions</div>
                             <div class="card-val {'val-green' if len(d['open_trades']) > 0 else 'val-neutral'}">{len(d['open_trades'])}</div>
                             <div class="card-sub">
-                                <span class="stat-badge bg-blue">Max Limit: 6</span>
+                                <span class="stat-badge bg-blue">Max Limit: 3</span>
                                 <span>{'Live runner tracking' if d['open_trades'] else 'Scanning 47 pairs'}</span>
                             </div>
                         </div>
@@ -969,8 +969,8 @@ except ImportError:
                             </div>
                             <div style="background: rgba(15, 23, 42, 0.6); padding: 12px; border-radius: 8px; border: 1px solid #1e293b;">
                                 <div style="color: #94a3b8; font-size: 11px; text-transform: uppercase;">Rise/Fall Win Hurdle</div>
-                                <div style="font-weight: 700; color: #38bdf8; font-family: 'JetBrains Mono'; margin-top: 2px;">≥ 55.0% Win Probability</div>
-                                <div style="color: #94a3b8; font-size: 11px; margin-top: 4px;">Breakeven hurdle: ~53.2%</div>
+                                <div style="font-weight: 700; color: #38bdf8; font-family: 'JetBrains Mono'; margin-top: 2px;">≥ 70.0% Win Probability</div>
+                                <div style="color: #94a3b8; font-size: 11px; margin-top: 4px;">Breakeven hurdle: ~52.6%</div>
                             </div>
                             <div style="background: rgba(15, 23, 42, 0.6); padding: 12px; border-radius: 8px; border: 1px solid #1e293b;">
                                 <div style="color: #94a3b8; font-size: 11px; text-transform: uppercase;">Multiplier EV Hurdle</div>

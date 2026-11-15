@@ -96,10 +96,10 @@ class TradingBot:
         # persisted `risk_state` counters) so an upgrade does not reset them.
         # Adaptive Slot Allocation:
         # Adaptive Slot Allocation:
-        # Rise/Fall Dedicated Mode: 6 concurrent slots on Demo, 3 on Live (safe for $10 account)
+        # Cap max concurrent open positions at 3 to eliminate wave risk and control drawdowns
         is_demo = (cfg.deriv.environment is Environment.DEMO)
-        mult_slots = 4 if is_demo else 2
-        rf_slots = 6 if is_demo else 3
+        mult_slots = 3 if is_demo else 2
+        rf_slots = 3
         mult_risk_cfg = replace(cfg.risk, max_open_positions=mult_slots)
         rf_risk_cfg = replace(cfg.risk, max_open_positions=rf_slots)
 

@@ -172,7 +172,7 @@ class RiskConfig:
     max_risk_per_trade: float = 0.01        # 1% of equity risked per trade
     max_daily_drawdown: float = 0.03        # halt for the day at -3% realized loss
     target_daily_profit: float = 0.05       # halt for the day at +5% realized profit (0 to disable)
-    target_daily_profit_usd: float = 8.00   # Fixed dollar daily profit target (halts trading when morning hits target!)
+    target_daily_profit_usd: float = 4.00   # Continuous +$2 stepped profit lock starting at $4.00!
     max_total_open_risk: float = 0.03       # sum of risk across open trades
     max_open_positions: int = 3
     max_trades_per_day: int = 40            # Max 40 trades/day (prevents 200-trade churn & afternoon overtrading)
@@ -284,7 +284,7 @@ class Config:
     timemachine_enabled: bool = True
     timemachine_alpha_mode: bool = True      # Direct Monte Carlo Alpha generation (bypasses indicator starvation)
     timemachine_replays: int = 5000
-    timemachine_rf_hurdle: float = 0.550     # 55.0% min win probability required for Rise/Fall
+    timemachine_rf_hurdle: float = 0.700     # 70.0% min win probability required for Rise/Fall (eliminates <75% sub-breakeven drag)
     timemachine_mult_min_ev: float = 0.020   # +$0.02 EV per $1.00 staked required for Multipliers
 
     # --- Hybrid isolation ---------------------------------------------------
@@ -329,7 +329,7 @@ class Config:
             max_risk_per_trade=float(os.getenv("MAX_RISK_PER_TRADE", RiskConfig.max_risk_per_trade)),
             max_daily_drawdown=float(os.getenv("MAX_DAILY_DRAWDOWN", RiskConfig.max_daily_drawdown)),
             target_daily_profit=float(os.getenv("TARGET_DAILY_PROFIT", RiskConfig.target_daily_profit)),
-            target_daily_profit_usd=float(os.getenv("TARGET_DAILY_PROFIT_USD", "8.00")),
+            target_daily_profit_usd=float(os.getenv("TARGET_DAILY_PROFIT_USD", "4.00")),
             min_stake=float(os.getenv("MIN_STAKE", RiskConfig.min_stake)),
             max_stake=float(os.getenv("MAX_STAKE", RiskConfig.max_stake)),
             fixed_stake=float(os.getenv("FIXED_STAKE", "1.0")),
@@ -396,7 +396,7 @@ class Config:
                   timemachine_alpha_mode=os.getenv("TIMEMACHINE_ALPHA_MODE", "true").lower()
                   in ("true", "1", "yes"),
                   timemachine_replays=int(os.getenv("TIMEMACHINE_REPLAYS", "5000")),
-                  timemachine_rf_hurdle=float(os.getenv("TIMEMACHINE_RF_HURDLE", "0.550")),
+                  timemachine_rf_hurdle=float(os.getenv("TIMEMACHINE_RF_HURDLE", "0.700")),
                   timemachine_mult_min_ev=float(os.getenv("TIMEMACHINE_MULT_MIN_EV", "0.020")),
                   hybrid_isolated_risk=os.getenv("HYBRID_ISOLATED_RISK", "true").lower()
                   in ("true", "1", "yes"),

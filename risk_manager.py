@@ -247,26 +247,25 @@ class RiskManager:
                 self.realized_pnl_today <= -self.max_dd * self.day_start_equity)
 
     def daily_target_profit_hit(self) -> bool:
-        # Dynamic Stepped Trailing Profit Lock
-        target_usd = float(getattr(self.cfg, "target_daily_profit_usd", 8.0) or 8.0)
+        # Continuous +$2 Stepped Trailing Profit Lock starting from $4.00
+        # Peak >= $4.00 -> Floor = $2.50 (locks at least +$2.50 cash!)
+        # Peak >= $6.00 -> Floor = $4.50 (locks at least +$4.50 cash!)
+        # Peak >= $8.00 -> Floor = $6.50 (locks at least +$6.50 cash!)
+        # Peak >= $10.00 -> Floor = $8.50 (locks at least +$8.50 cash!)
+        # Peak >= $12.00 -> Floor = $10.50 (locks at least +$10.50 cash!)
+        # Peak >= $14.00+ -> Floor = max(floor, round(peak - 1.75, 2))
+        target_usd = float(getattr(self.cfg, "target_daily_profit_usd", 4.0) or 4.0)
         peak = self.peak_realized_pnl_today
         current = self.realized_pnl_today
 
-        # Tier 0 (Early Profit Shield): If peak reaches +$6.00+, lock at least +$3.50 cash floor
-        if peak >= 6.00:
-            floor = 3.50
-            # Tier 1 (Peak >= $8.00): Floor = $5.50 (locks at least $5.50, allows running toward $10.00)
-            if peak >= 8.00:
-                floor = 5.50
-            # Tier 2 (Peak >= $10.00): Floor = $7.50 (locks at least $7.50, allows running toward $12.00+)
-            if peak >= 10.00:
-                floor = 7.50
-            # Tier 3 (Peak >= $12.00+): Floor trails 75% of peak profit!
-            if peak >= 12.00:
-                floor = max(8.50, round(peak * 0.75, 2))
+        if peak >= 4.00:
+            step_level = int(peak // 2) * 2
+            floor = float(step_level) - 1.50
+            if peak >= 14.00:
+                floor = max(floor, round(peak - 1.75, 2))
 
             if current <= floor:
-                log.info("STEPPED PROFIT LOCK TRIGGERED: Peak was +$%.2f, current +$%.2f <= Floor +$%.2f -> Halting day!",
+                log.info("CONTINUOUS +$2 STEPPED PROFIT LOCK TRIGGERED: Peak was +$%.2f, current +$%.2f <= Floor +$%.2f -> Halting day to lock cash!",
                          peak, current, floor)
                 return True
 
