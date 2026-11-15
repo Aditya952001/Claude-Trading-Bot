@@ -136,6 +136,7 @@ class RiskManager:
         self.halted_until: float = 0.0
         self.profit_lock_halted_until: float = 0.0
         self.locked_profit_baseline: float = 0.0
+        self.circuit_breaker_used: bool = False
         self.last_close_ts: Dict[str, float] = {}
         self._load()
 
@@ -154,7 +155,7 @@ class RiskManager:
             s = json.loads(raw)
             for k in ("day", "day_start_equity", "realized_pnl_today", "peak_realized_pnl_today",
                       "trades_today", "consecutive_losses", "halted_until", "last_close_ts",
-                      "profit_lock_halted_until", "locked_profit_baseline"):
+                      "profit_lock_halted_until", "locked_profit_baseline", "circuit_breaker_used"):
                 if k in s:
                     setattr(self, k, s[k])
 
@@ -169,6 +170,7 @@ class RiskManager:
             "consecutive_losses": self.consecutive_losses, "halted_until": self.halted_until,
             "profit_lock_halted_until": self.profit_lock_halted_until,
             "locked_profit_baseline": self.locked_profit_baseline,
+            "circuit_breaker_used": self.circuit_breaker_used,
             "last_close_ts": self.last_close_ts,
         }))
 
@@ -197,6 +199,7 @@ class RiskManager:
             self.halted_until = 0.0
             self.profit_lock_halted_until = 0.0
             self.locked_profit_baseline = 0.0
+            self.circuit_breaker_used = False
             self.last_close_ts.clear()  # Daily clean slate at midnight IST: resets all symbol cooldowns
             log.info("New risk day %s, start equity %.2f | Symbol cooldowns reset", today, self.day_start_equity)
             self._save()
@@ -265,29 +268,40 @@ class RiskManager:
         current = self.realized_pnl_today
         now = self.clock()
 
-        # If currently in a 90-minute cooling period, remain halted until cooling ends
+        # 1. If currently inside the 90-minute cooling period, remain halted
         if self.profit_lock_halted_until > now:
             remaining_m = max(1, int((self.profit_lock_halted_until - now) / 60))
             log.info("PROFIT LOCK CIRCUIT BREAKER: In 90m cooling period (%dm remaining) protecting +$%.2f cash baseline",
                      remaining_m, self.locked_profit_baseline)
             return True
 
+        # 2. If the 90-minute cooling pause has ALREADY expired today, we are in the RESUMED SESSION!
+        # Do not re-arm another 90-minute cooldown on the same price!
+        # Allow trading as long as current profit stays above the final hard floor (e.g. +$5.00).
+        if self.circuit_breaker_used:
+            hard_floor = max(4.00, self.locked_profit_baseline - 1.50)
+            if current <= hard_floor:
+                log.info("FINAL STEPPED PROFIT LOCK TRIGGERED: Current profit +$%.2f <= Final Hard Floor +$%.2f -> Halting day permanently!",
+                         current, hard_floor)
+                return True
+            # In resumed session, above hard floor: allow trading!
+            return False
+
+        # 3. First-time Stepped Profit Lock trigger
         if peak >= 4.00:
             step_level = int(peak // 2) * 2
             floor = float(step_level) - 1.50
             if peak >= 14.00:
                 floor = max(floor, round(peak - 1.75, 2))
 
-            # Maintain hard baseline floor from prior locked sessions
-            floor = max(floor, self.locked_profit_baseline)
-
             if current <= floor:
-                # Trigger 90-minute circuit breaker cooling pause
+                # Trigger 90-minute circuit breaker cooling pause ONCE
                 cooldown_sec = 90 * 60  # 90 minutes
                 self.profit_lock_halted_until = now + cooldown_sec
                 self.locked_profit_baseline = max(self.locked_profit_baseline, floor)
+                self.circuit_breaker_used = True
                 self._save()
-                log.info("CONTINUOUS +$2 STEPPED PROFIT LOCK (90m SESSION RESET): Peak was +$%.2f, current +$%.2f <= Floor +$%.2f -> Pausing 90m! Cash baseline permanently locked at +$%.2f",
+                log.info("CONTINUOUS +$2 STEPPED PROFIT LOCK (SESSION RESET): Peak was +$%.2f, current +$%.2f <= Floor +$%.2f -> Pausing 90m! Cash baseline permanently locked at +$%.2f",
                          peak, current, floor, self.locked_profit_baseline)
                 return True
 
