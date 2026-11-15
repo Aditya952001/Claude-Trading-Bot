@@ -1002,15 +1002,16 @@ class TradingBot:
                 log.info("SNIPER VETO [%s %s]: Score %.2f < 4.5 in Dead Zone consolidation window",
                          symbol, sig.direction, abs(sig.score))
                 return
-            # 3. Restrict to proven Dead-Zone Goldmine assets
-            dz_allowed_shorts = {"CRASH150N", "JD25", "R_10"}
-            dz_allowed_any = {"STPRNG3", "STPRNG2", "1HZ90V"}
+            # 3. Directional discipline for spike hazard indices
             sym_up = symbol.upper()
-            if sym_up in dz_allowed_shorts and sig.direction != "short":
-                log.info("SNIPER VETO [%s %s]: Only SHORTS allowed on %s in Dead Zone", symbol, sig.direction, symbol)
+            if ("BOOM" in sym_up or "CRASH" in sym_up) and sig.direction != "short":
+                log.info("SNIPER VETO [%s %s]: Only SHORTS allowed on Boom/Crash in Dead Zone", symbol, sig.direction)
                 return
-            if sym_up not in dz_allowed_shorts and sym_up not in dz_allowed_any:
-                log.info("SNIPER VETO [%s %s]: Asset not permitted in Dead Zone consolidation window", symbol, sig.direction)
+            # 4. Elite Setup Authorization: Allow any tradable instrument if Time Machine >= 85% and Score >= 4.5
+            sig_conf = float(sig.confidence or 0.0)
+            if sig_conf < 0.85:
+                log.info("SNIPER VETO [%s %s]: Time Machine confidence %.1f%% < 85.0%% in Dead Zone",
+                         symbol, sig.direction, sig_conf * 100)
                 return
 
         balance = await self.client.get_balance()

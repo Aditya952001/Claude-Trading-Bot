@@ -443,10 +443,15 @@ class RiskManager:
             is_underperformer = is_net_loser and stats.get("trades", 0) >= 3 and stats.get("win_rate", 1.0) < 0.40
 
             if is_streak_loser or is_zero_wr_loser or is_underperformer:
-                cooldown_sec = 3 * 3600  # 3-hour cooldown
-                if last_loss_time > 0 and (now - last_loss_time < cooldown_sec):
+                cooldown_sec = 30 * 60  # Calibrated to 30 minutes (30 1m bars)!
+                # Elite Signal Override: If Time Machine win probability is >= 90% and Confluence Score >= 4.5,
+                # the fresh breakout momentum proves the chop regime has ended; authorize entry!
+                is_elite_setup = float(intent.confidence or 0.0) >= 0.90 and abs(float(intent.score or 0.0)) >= 4.5
+                if is_elite_setup:
+                    pass  # Elite A+ setup supercedes stale cooldown!
+                elif last_loss_time > 0 and (now - last_loss_time < cooldown_sec):
                     remaining_min = max(1, int((cooldown_sec - (now - last_loss_time)) / 60))
-                    veto.append(f"Fast 2-Strike Cooldown: {intent.symbol} in 3h cooldown ({remaining_min}m left, losses={stats.get('consecutive_losses')}, WR={stats['win_rate']*100:.0f}%, PnL=${stats['net_pnl']:.2f})")
+                    veto.append(f"Fast 2-Strike Cooldown: {intent.symbol} in cooldown ({remaining_min}m left, losses={stats.get('consecutive_losses')}, WR={stats['win_rate']*100:.0f}%, PnL=${stats['net_pnl']:.2f})")
                 elif last_loss_time == 0:
                     veto.append(f"Fast 2-Strike Pruner: {intent.symbol} benched after losses (WR {stats['win_rate']*100:.0f}%, PnL ${stats['net_pnl']:.2f})")
                     self.last_close_ts[intent.symbol] = now
