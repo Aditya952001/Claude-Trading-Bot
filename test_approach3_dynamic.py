@@ -103,13 +103,11 @@ def test_dynamic_timemachine_validation():
 
 
 def test_config_all_assets_allowed():
-    print("\n--- Test 4: Verify Config Allows All Asset Classes ---")
+    print("\n--- Test 4: Verify Synthetics-Only Policy for Rise/Fall ---")
     cfg = Config.from_env()
     assert "synthetic" in cfg.rf_allowed_assets
-    assert "forex" in cfg.rf_allowed_assets
-    assert "commodities" in cfg.rf_allowed_assets
-    assert "crypto" in cfg.rf_allowed_assets
-    print(f"✓ Test 4 passed: All asset classes enabled: {cfg.rf_allowed_assets}")
+    assert "forex" not in cfg.rf_allowed_assets  # Banned due to sub-80% broker payouts
+    print(f"✓ Test 4 passed: Pure Synthetics policy active: {cfg.rf_allowed_assets}")
 
 
 if __name__ == "__main__":

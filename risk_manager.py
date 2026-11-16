@@ -266,67 +266,22 @@ class RiskManager:
                 self.realized_pnl_today <= -self.max_dd * self.day_start_equity)
 
     def daily_target_profit_hit(self) -> bool:
-        # Option 1: Continuous +$2 Stepped Profit Lock with 90-Minute Circuit Breaker Session Reset
-        # Once profit peaks and pulls back to floor, pause 90 mins to let choppy market settle.
-        # After 90m, automatically resume with locked_profit_baseline permanently protecting cash!
-        target_usd = float(getattr(self.cfg, "target_daily_profit_usd", 4.0) or 4.0)
-        peak = self.peak_realized_pnl_today
-        current = self.realized_pnl_today
-        now = self.clock()
-
-        # 1. If currently inside the 90-minute cooling period, remain halted
-        if self.profit_lock_halted_until > now:
-            remaining_m = max(1, int((self.profit_lock_halted_until - now) / 60))
-            log.info("PROFIT LOCK CIRCUIT BREAKER: In 90m cooling period (%dm remaining) protecting +$%.2f cash baseline",
-                     remaining_m, self.locked_profit_baseline)
+        # Radical Simplification: Bank-and-Walk Daily Profit Target (+60% on $10 account)
+        # When realized profit reaches +$6.00 USD, bank the cash and halt for the day.
+        # Zero risk of giving back gains!
+        target_usd = float(getattr(self.cfg, "target_daily_profit_usd", 6.0) or 6.0)
+        if target_usd > 0 and self.realized_pnl_today >= target_usd:
+            log.info("DAILY PROFIT TARGET ACHIEVED (+%$.2f >= +$%.2f) -> Banking cash and halting trading for the day!",
+                     self.realized_pnl_today, target_usd)
             return True
-
-        # 2. If the 90-minute cooling pause has ALREADY expired today, we are in the RESUMED SESSION!
-        # Do not re-arm another 90-minute cooldown on the same price!
-        # Allow trading as long as current profit stays above the final hard floor (e.g. +$5.00).
-        if self.circuit_breaker_used:
-            hard_floor = max(4.00, self.locked_profit_baseline - 1.50)
-            if current <= hard_floor:
-                log.info("FINAL STEPPED PROFIT LOCK TRIGGERED: Current profit +$%.2f <= Final Hard Floor +$%.2f -> Halting day permanently!",
-                         current, hard_floor)
-                return True
-            # In resumed session, above hard floor: allow trading!
-            return False
-
-        # 3. First-time Stepped Profit Lock trigger
-        if peak >= 4.00:
-            step_level = int(peak // 2) * 2
-            floor = float(step_level) - 1.50
-            if peak >= 14.00:
-                floor = max(floor, round(peak - 1.75, 2))
-
-            if current <= floor:
-                # Trigger 90-minute circuit breaker cooling pause ONCE
-                cooldown_sec = 90 * 60  # 90 minutes
-                self.profit_lock_halted_until = now + cooldown_sec
-                self.locked_profit_baseline = max(self.locked_profit_baseline, floor)
-                self.circuit_breaker_used = True
-                self._save()
-                log.info("CONTINUOUS +$2 STEPPED PROFIT LOCK (SESSION RESET): Peak was +$%.2f, current +$%.2f <= Floor +$%.2f -> Pausing 90m! Cash baseline permanently locked at +$%.2f",
-                         peak, current, floor, self.locked_profit_baseline)
-                return True
-
-        # Percentage fallback
         return (self.cfg.target_daily_profit > 0 and
                 self.day_start_equity > 0 and
                 self.realized_pnl_today >= self.cfg.target_daily_profit * self.day_start_equity)
 
     def dynamic_max_trades(self) -> int:
-        # User requested removing the fixed 60-trade ceiling: allow continuous trading (up to 250 trades)
-        # while capital is protected by the Stepped Trailing Profit Lock and Daily Drawdown Limit
-        base_cap = self.cfg.max_trades_per_day if self.cfg.max_trades_per_day > 0 else 250
-        base_cap = max(250, base_cap)
-        current = self.realized_pnl_today
-
-        # In severe drawdown (beyond -$4.00), throttle to 40 trades to protect capital from churn
-        if current <= -4.00:
-            return 40
-        return base_cap
+        # Hard trade cap at 25 trades per day to eliminate 136-trade overtrading churn
+        cap = int(getattr(self.cfg, "max_trades_per_day", 25) or 25)
+        return max(15, min(cap, 30))
 
     def status(self) -> dict:
         return {"day": self.day, "day_start_equity": round(self.day_start_equity, 2),

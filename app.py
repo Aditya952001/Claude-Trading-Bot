@@ -952,7 +952,7 @@ except ImportError:
                             <div class="card-label">Live Open Positions</div>
                             <div class="card-val {'val-green' if len(d['open_trades']) > 0 else 'val-neutral'}">{len(d['open_trades'])}</div>
                             <div class="card-sub">
-                                <span class="stat-badge bg-blue">Max Limit: 3</span>
+                                <span class="stat-badge bg-blue">Max Limit: 2</span>
                                 <span>{'Live runner tracking' if d['open_trades'] else 'Scanning 47 pairs'}</span>
                             </div>
                         </div>

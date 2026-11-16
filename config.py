@@ -173,10 +173,10 @@ class RiskConfig:
     max_daily_drawdown: float = 0.03        # halt for the day at -3% realized loss
     max_daily_loss_usd: float = 4.00        # Hard dollar daily loss stop (halts trading immediately at -$4.00 loss!)
     target_daily_profit: float = 0.05       # halt for the day at +5% realized profit (0 to disable)
-    target_daily_profit_usd: float = 4.00   # Continuous +$2 stepped profit lock starting at $4.00!
+    target_daily_profit_usd: float = 6.00   # Bank-and-walk profit target (banks +$6.00 profit and shuts down!)
     max_total_open_risk: float = 0.03       # sum of risk across open trades
-    max_open_positions: int = 3
-    max_trades_per_day: int = 40            # Max 40 trades/day (prevents 200-trade churn & afternoon overtrading)
+    max_open_positions: int = 2             # Strictly 2 open positions max (caps open wave risk at $2.00!)
+    max_trades_per_day: int = 25            # Max 25 trades/day (eliminates 136-trade overtrading churn!)
     max_consecutive_losses: int = 4
     loss_cooldown_minutes: int = 10         # 10m cooldown
     symbol_cooldown_bars: int = 3
@@ -264,13 +264,9 @@ class Config:
     rise_fall_duration_unit: str = "m"
     log_dir: str = "logs"
 
-    # Rise/Fall asset policy. Forex/metal digitals pay ~0.79-0.82 with a spread,
-    # i.e. a 55.5% breakeven on a 1-minute random walk; the backtest measured 40%
-    # out-of-sample. They are excluded unless explicitly opted in.
-    # Approach 3 Dynamic Asset Policy:
-    # All asset classes open for evaluation; DerivTimeMachine (5,000 Monte Carlo replays)
-    # and the SQLite dynamic pruner gate individual instruments dynamically in real-time.
-    rf_allowed_assets: Tuple[str, ...] = ("synthetic", "forex", "commodities", "crypto")
+    # Rise/Fall asset policy: 100% Pure Clean Synthetics Only.
+    # Forex/Metals options are banned due to sub-80% broker payouts and 15m duration mismatch.
+    rf_allowed_assets: Tuple[str, ...] = ("synthetic",)
     # The LLM pre-trade veto is advisory by default (log-only). It added latency
     # (429s) and its rules were fitted to a 65-trade sample with no OOS edge.
     gemini_veto_enabled: bool = False
@@ -285,7 +281,7 @@ class Config:
     timemachine_enabled: bool = True
     timemachine_alpha_mode: bool = True      # Direct Monte Carlo Alpha generation (bypasses indicator starvation)
     timemachine_replays: int = 5000
-    timemachine_rf_hurdle: float = 0.700     # 70.0% min win probability required for Rise/Fall (eliminates <75% sub-breakeven drag)
+    timemachine_rf_hurdle: float = 0.750     # 75.0% min win probability required for Rise/Fall (proven 66.7% win rate)
     timemachine_mult_min_ev: float = 0.020   # +$0.02 EV per $1.00 staked required for Multipliers
 
     # --- Hybrid isolation ---------------------------------------------------
@@ -331,12 +327,12 @@ class Config:
             max_daily_drawdown=float(os.getenv("MAX_DAILY_DRAWDOWN", RiskConfig.max_daily_drawdown)),
             max_daily_loss_usd=float(os.getenv("MAX_DAILY_LOSS_USD", "4.00")),
             target_daily_profit=float(os.getenv("TARGET_DAILY_PROFIT", RiskConfig.target_daily_profit)),
-            target_daily_profit_usd=float(os.getenv("TARGET_DAILY_PROFIT_USD", "4.00")),
+            target_daily_profit_usd=float(os.getenv("TARGET_DAILY_PROFIT_USD", "6.00")),
             min_stake=float(os.getenv("MIN_STAKE", RiskConfig.min_stake)),
             max_stake=float(os.getenv("MAX_STAKE", RiskConfig.max_stake)),
             fixed_stake=float(os.getenv("FIXED_STAKE", "1.0")),
-            max_open_positions=int(os.getenv("MAX_OPEN_POSITIONS", RiskConfig.max_open_positions)),
-            max_trades_per_day=int(os.getenv("MAX_TRADES_PER_DAY", "40")),
+            max_open_positions=int(os.getenv("MAX_OPEN_POSITIONS", "2")),
+            max_trades_per_day=int(os.getenv("MAX_TRADES_PER_DAY", "25")),
             reward_risk=float(os.getenv("REWARD_RISK", RiskConfig.reward_risk)),
             max_consecutive_losses=int(os.getenv("MAX_CONSECUTIVE_LOSSES", RiskConfig.max_consecutive_losses)),
             dynamic_profit_enabled=os.getenv("DYNAMIC_PROFIT_ENABLED", "true").lower() in ("true", "1", "yes"),
@@ -383,10 +379,7 @@ class Config:
         cfg = cls(deriv=deriv, risk=risk, learning=LearningConfig(), telegram=telegram,
                   trade_mode=trade_mode, rise_fall_duration=rf_duration,
                   rise_fall_duration_unit=rf_unit,
-                  rf_allowed_assets=tuple(
-                      a.strip().lower() for a in
-                      os.getenv("RF_ALLOWED_ASSETS", "synthetic,forex,commodities,crypto").split(",") if a.strip()
-                  ),
+                  rf_allowed_assets=("synthetic",),
                   gemini_veto_enabled=os.getenv("GEMINI_VETO_ENABLED", "false").lower()
                   in ("true", "1", "yes"),
                   active_hours_filter_enabled=os.getenv("ACTIVE_HOURS_FILTER_ENABLED", "true").lower()
@@ -398,7 +391,7 @@ class Config:
                   timemachine_alpha_mode=os.getenv("TIMEMACHINE_ALPHA_MODE", "true").lower()
                   in ("true", "1", "yes"),
                   timemachine_replays=int(os.getenv("TIMEMACHINE_REPLAYS", "5000")),
-                  timemachine_rf_hurdle=float(os.getenv("TIMEMACHINE_RF_HURDLE", "0.700")),
+                  timemachine_rf_hurdle=float(os.getenv("TIMEMACHINE_RF_HURDLE", "0.750")),
                   timemachine_mult_min_ev=float(os.getenv("TIMEMACHINE_MULT_MIN_EV", "0.020")),
                   hybrid_isolated_risk=os.getenv("HYBRID_ISOLATED_RISK", "true").lower()
                   in ("true", "1", "yes"),

@@ -98,11 +98,10 @@ class TradingBot:
         # single-strategy modes keep the legacy shared ledger (and its
         # persisted `risk_state` counters) so an upgrade does not reset them.
         # Adaptive Slot Allocation:
-        # Adaptive Slot Allocation:
-        # Cap max concurrent open positions at 3 to eliminate wave risk and control drawdowns
+        # Cap max concurrent open positions at 2 to eliminate wave risk and control drawdowns
         is_demo = (cfg.deriv.environment is Environment.DEMO)
-        mult_slots = 3 if is_demo else 2
-        rf_slots = 3
+        mult_slots = 2
+        rf_slots = 2
         mult_risk_cfg = replace(cfg.risk, max_open_positions=mult_slots)
         rf_risk_cfg = replace(cfg.risk, max_open_positions=rf_slots)
 
@@ -306,10 +305,8 @@ class TradingBot:
         return errors, warnings
 
     def _rf_asset_allowed(self, sc: SymbolConfig) -> bool:
-        """Rise/Fall allowed across synthetics, forex, and commodities."""
-        allowed = set(a.lower() for a in (self.cfg.rf_allowed_assets or ()))
-        allowed.update(["synthetic", "forex", "commodities", "crypto"])
-        return sc.asset_class.value.lower() in allowed
+        """Rise/Fall allowed exclusively for Synthetics (88%-95%+ payouts). Forex binary options banned."""
+        return sc.asset_class == AssetClass.SYNTHETIC
 
     def _rf_session_allowed(self, sc: SymbolConfig) -> bool:
         """Restricts Forex and Commodities Rise/Fall entries to London & NY liquid hours (13:00 to 22:30 IST).
@@ -617,23 +614,8 @@ class TradingBot:
         await self._recover_open_trades()
         await self._sync_recent_broker_trades()
 
-        # Fresh Recovery Session for today's testing
-        fresh_session = os.getenv("FRESH_SESSION_TODAY", "true").lower() in ("true", "1", "yes")
-        if fresh_session:
-            log.info("🌟 FRESH RECOVERY SESSION ACTIVATED: Starting test session from balance $%.2f USD with -$4.00 loss limit & HTF trend alignment!", balance)
-            for name, book in self.risk_books.items():
-                book.day_start_equity = balance
-                book.realized_pnl_today = 0.0
-                book.peak_realized_pnl_today = 0.0
-                book.trades_today = 0
-                book.consecutive_losses = 0
-                book.halted_until = 0.0
-                book.profit_lock_halted_until = 0.0
-                book.locked_profit_baseline = 0.0
-                book.circuit_breaker_used = False
-                book.last_close_ts.clear()
-                book._save()
-        elif self.store and hasattr(self.store, "get_day_stats"):
+        # Reconcile risk manager with today's real database ledger so daily state survives restarts
+        if self.store and hasattr(self.store, "get_day_stats"):
             try:
                 today_stats = self.store.get_day_stats(0, "entry")
                 today_pnl = float(today_stats.get("pnl", 0.0) or 0.0)
@@ -1830,7 +1812,7 @@ class TradingBot:
                         if self.store and hasattr(self.store, "set_kv"):
                             self.store.set_kv("account_balance", f"{sync_bal:,.2f} USD")
                         fresh_session = os.getenv("FRESH_SESSION_TODAY", "true").lower() in ("true", "1", "yes")
-                        if not fresh_session and self.store and hasattr(self.store, "get_day_stats"):
+                        if self.store and hasattr(self.store, "get_day_stats"):
                             today_stats = self.store.get_day_stats(0, "entry")
                             today_pnl = float(today_stats.get("pnl", 0.0) or 0.0)
                             today_trades = int(today_stats.get("total_trades", 0) or 0)
