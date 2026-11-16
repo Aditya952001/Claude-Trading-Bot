@@ -257,6 +257,11 @@ class RiskManager:
         return os.path.exists(self.cfg.kill_switch_file)
 
     def daily_limit_hit(self) -> bool:
+        max_loss_usd = float(getattr(self.cfg, "max_daily_loss_usd", 4.0) or 4.0)
+        if max_loss_usd > 0 and self.realized_pnl_today <= -max_loss_usd:
+            log.warning("CIRCUIT BREAKER: Hard daily loss limit reached (-$%.2f <= -$%.2f) -> Halting all trading for the day!",
+                        abs(self.realized_pnl_today), max_loss_usd)
+            return True
         return (self.day_start_equity > 0 and
                 self.realized_pnl_today <= -self.max_dd * self.day_start_equity)
 
@@ -445,10 +450,10 @@ class RiskManager:
 
             if is_streak_loser or is_zero_wr_loser or is_underperformer:
                 cooldown_sec = 30 * 60  # Calibrated to 30 minutes (30 1m bars)!
-                # Elite Signal Override: If Time Machine win probability is >= 90% and Confluence Score >= 4.0,
-                # the fresh breakout momentum proves the chop regime has ended; authorize entry!
+                # Elite Signal Override: ONLY permitted if the symbol is NOT an active loss-maker!
+                # Symbols that are in net negative drawdown today MUST serve their full cooldown without bypass!
                 score_val = getattr(intent, "score", 4.0)
-                is_elite_setup = float(intent.confidence or 0.0) >= 0.90 and abs(float(score_val or 0.0)) >= 4.0
+                is_elite_setup = (not is_net_loser) and float(intent.confidence or 0.0) >= 0.90 and abs(float(score_val or 0.0)) >= 4.0
                 if is_elite_setup:
                     pass  # Elite A+ setup supercedes stale cooldown!
                 elif last_loss_time > 0 and (now - last_loss_time < cooldown_sec):

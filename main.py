@@ -924,6 +924,18 @@ class TradingBot:
                         # Enforce Boom & Crash Short-only rule on Direct Alpha signals
                         if ("BOOM" in symbol.upper() or "CRASH" in symbol.upper()) and alpha_sig.get("direction") == "long":
                             alpha_sig = None
+
+                        # Mandatory Higher-Timeframe (HTF) Trend Alignment Guard
+                        # Direct Alpha must confirm with macro trend (eliminates buying PUTs into recovering markets)
+                        if alpha_sig:
+                            d_dir = 1 if alpha_sig.get("direction") == "long" else -1
+                            close_p = float(last_ind.get("close", feed.last_price))
+                            htf_ema_val = float(last_ind.get("htf_ema", close_p))
+                            htf_slope_val = float(last_ind.get("htf_slope", 0.0))
+                            if (d_dir * (close_p - htf_ema_val) < 0) or (d_dir * htf_slope_val < 0):
+                                log.info("HTF TREND VETO [Alpha %s %s]: Fights macro trend (close %.4f vs HTF EMA %.4f, slope %+.5f) -> Rejected!",
+                                         symbol, alpha_sig.get("direction"), close_p, htf_ema_val, htf_slope_val)
+                                alpha_sig = None
                     if alpha_sig:
                         from strategy_engine import Signal
                         sig = Signal(
@@ -1196,6 +1208,12 @@ class TradingBot:
             if o.symbol in self._in_flight_orders:
                 log.info("DEDUP VETO [%s]: Order currently in-flight; skipping duplicate order", o.symbol)
                 continue
+            now_ts = time.time()
+            if hasattr(self, "_last_order_time") and (now_ts - self._last_order_time < 60.0):
+                log.info("PACING VETO [%s]: Entered another trade %.0fs ago (< 60s spacing) -> Skipping to prevent rapid churn",
+                         o.symbol, now_ts - self._last_order_time)
+                continue
+            self._last_order_time = now_ts
             self._in_flight_orders.add(o.symbol)
             try:
                 if o.contract_type == "multiplier":

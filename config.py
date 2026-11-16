@@ -171,6 +171,7 @@ class StrategyConfig:
 class RiskConfig:
     max_risk_per_trade: float = 0.01        # 1% of equity risked per trade
     max_daily_drawdown: float = 0.03        # halt for the day at -3% realized loss
+    max_daily_loss_usd: float = 4.00        # Hard dollar daily loss stop (halts trading immediately at -$4.00 loss!)
     target_daily_profit: float = 0.05       # halt for the day at +5% realized profit (0 to disable)
     target_daily_profit_usd: float = 4.00   # Continuous +$2 stepped profit lock starting at $4.00!
     max_total_open_risk: float = 0.03       # sum of risk across open trades
@@ -328,6 +329,7 @@ class Config:
         risk = RiskConfig(
             max_risk_per_trade=float(os.getenv("MAX_RISK_PER_TRADE", RiskConfig.max_risk_per_trade)),
             max_daily_drawdown=float(os.getenv("MAX_DAILY_DRAWDOWN", RiskConfig.max_daily_drawdown)),
+            max_daily_loss_usd=float(os.getenv("MAX_DAILY_LOSS_USD", "4.00")),
             target_daily_profit=float(os.getenv("TARGET_DAILY_PROFIT", RiskConfig.target_daily_profit)),
             target_daily_profit_usd=float(os.getenv("TARGET_DAILY_PROFIT_USD", "4.00")),
             min_stake=float(os.getenv("MIN_STAKE", RiskConfig.min_stake)),
