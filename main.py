@@ -27,7 +27,7 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Dict, Optional
 
-from config import Config, Environment, RiskConfig, SymbolConfig, TradeMode
+from config import AssetClass, Config, Environment, RiskConfig, SymbolConfig, TradeMode
 from deriv_client import CandleFeed, DerivAPIError, DerivClient
 from gemini_advisor import GeminiAdvisor
 from memory_and_learning import MemoryStore, SelfLearner
@@ -306,7 +306,7 @@ class TradingBot:
 
     def _rf_asset_allowed(self, sc: SymbolConfig) -> bool:
         """Rise/Fall allowed exclusively for Synthetics (88%-95%+ payouts). Forex binary options banned."""
-        return sc.asset_class == AssetClass.SYNTHETIC
+        return getattr(sc.asset_class, "value", str(sc.asset_class)).lower() == "synthetic"
 
     def _rf_session_allowed(self, sc: SymbolConfig) -> bool:
         """Restricts Forex and Commodities Rise/Fall entries to London & NY liquid hours (13:00 to 22:30 IST).
