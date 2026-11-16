@@ -914,8 +914,8 @@ class TradingBot:
         scan_type = self._scan_contract_type(symbol, sc)
         sig = self.strategy.evaluate(symbol, sc.asset_class.value, feed.frame(), params,
                                      contract_type=scan_type)
-        # Direct Time Machine Alpha Generator (generates statistical setups when indicators are flat)
-        if sig is None and getattr(self.cfg, "timemachine_alpha_mode", True):
+        # Direct Time Machine Alpha Generator (for Synthetics; Forex uses Dedicated 15m Mean-Reversion)
+        if sig is None and getattr(self.cfg, "timemachine_alpha_mode", True) and sc.asset_class.value not in ("forex", "commodities"):
             raw_frame = feed.frame()
             if len(raw_frame) >= 30:
                 try:
