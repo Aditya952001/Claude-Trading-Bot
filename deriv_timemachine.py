@@ -131,12 +131,12 @@ class DerivTimeMachine:
             atr = max(1e-12, float(indicators.get("atr", 1.0)))
             htf_norm = np.clip(htf_slope / atr, -1.0, 1.0)
             spread_norm = np.clip(ema_spread / atr, -1.0, 1.0)
-            # Intrinsic market drift vector per bar (scaled to realistic 1-bar drift)
-            mu_market = 0.0006 * (0.6 * htf_norm + 0.4 * spread_norm)
+            # Intrinsic market drift vector per bar (calibrated to realistic 1-bar drift: 1 bp)
+            mu_market = 0.0001 * (0.6 * htf_norm + 0.4 * spread_norm)
         elif len(pool) >= 10:
             closes = candles["close"].values
             ret_10 = (closes[-1] - closes[-10]) / (closes[-10] * 10.0)
-            mu_market = float(np.clip(ret_10 * 0.5, -0.0006, 0.0006))
+            mu_market = float(np.clip(ret_10 * 0.5, -0.0001, 0.0001))
 
         # Vectorized bootstrapping: draw (replays, duration_bars) random bar steps
         idx = self.rng.integers(0, n_pool, size=(self.replays, duration_bars))
@@ -244,11 +244,11 @@ class DerivTimeMachine:
             atr = max(1e-12, float(indicators.get("atr", 1.0)))
             htf_norm = np.clip(htf_slope / atr, -1.0, 1.0)
             spread_norm = np.clip(ema_spread / atr, -1.0, 1.0)
-            mu_market = 0.0006 * (0.6 * htf_norm + 0.4 * spread_norm)
+            mu_market = 0.0001 * (0.6 * htf_norm + 0.4 * spread_norm)
         elif pool is not None and len(pool) >= 10:
             closes = candles["close"].values
             ret_10 = (closes[-1] - closes[-10]) / (closes[-10] * 10.0)
-            mu_market = float(np.clip(ret_10 * 0.5, -0.0006, 0.0006))
+            mu_market = float(np.clip(ret_10 * 0.5, -0.0001, 0.0001))
 
         # Convert dollar stops to fractional price shifts:
         notional = max(1.0, float(stake * multiplier))
@@ -393,10 +393,10 @@ class DerivTimeMachine:
             atr = max(1e-12, float(indicators.get("atr", 1.0)))
             htf_norm = np.clip(htf_slope / atr, -1.0, 1.0)
             spread_norm = np.clip(ema_spread / atr, -1.0, 1.0)
-            mu_market = 0.0006 * (0.6 * htf_norm + 0.4 * spread_norm)
+            mu_market = 0.0001 * (0.6 * htf_norm + 0.4 * spread_norm)
         elif len(pool) >= 10:
             ret_10 = (closes[-1] - closes[-10]) / (closes[-10] * 10.0)
-            mu_market = float(np.clip(ret_10 * 0.5, -0.0006, 0.0006))
+            mu_market = float(np.clip(ret_10 * 0.5, -0.0001, 0.0001))
 
         idx = self.rng.integers(0, n_pool, size=(self.replays, duration_bars))
         close_ratios = pool[idx, 3]
@@ -412,10 +412,10 @@ class DerivTimeMachine:
             # Enforce Boom & Crash Short-only rule: Never buy tops on spike hazard indices
             if "BOOM" in symbol.upper() or "CRASH" in symbol.upper():
                 return None
-            # Exhaustion Rail
-            if rsi is not None and rsi > 66.0:
+            # Exhaustion Rail: Never buy overbought tops
+            if rsi is not None and rsi > 64.0:
                 return None
-            if pctb is not None and pctb > 0.82:
+            if pctb is not None and pctb > 0.80:
                 return None
             return {
                 "symbol": symbol,
@@ -431,10 +431,10 @@ class DerivTimeMachine:
 
         # 2. Evaluate PUT
         if prob_put >= min_win_prob and prob_put > prob_call + 0.03:
-            # Exhaustion Rail
-            if rsi is not None and rsi < 34.0:
+            # Exhaustion Rail: Never sell oversold bottoms
+            if rsi is not None and rsi < 36.0:
                 return None
-            if pctb is not None and pctb < 0.18:
+            if pctb is not None and pctb < 0.20:
                 return None
             return {
                 "symbol": symbol,

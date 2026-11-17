@@ -66,7 +66,7 @@ MIN_SCORE_FLOOR = 3.5   # Raised to 3.5 to demand >= 4/5 indicator confluence (e
 # Clean trending assets (R_10, stpRNG2/3/4, JD25/50/100, 1HZ90V, R_100, R_50) yielded +$13.68 profit with 55.4% WR.
 # These excluded instruments can still be traded on Multipliers with structural R-bracket stops.
 EXCLUDED_RF_SYMBOLS = frozenset({
-    "STPRNG", "1HZ30V", "STPRNG5", "1HZ75V", "1HZ100V", "CRASH600", "BOOM150N", "R_75"
+    "STPRNG", "1HZ30V", "STPRNG5", "1HZ75V", "1HZ100V", "CRASH600", "BOOM150N", "R_75", "JD10"
 })
 TOXIC_SYMBOLS = frozenset()
 EXCLUDED_MULT_SYMBOLS = frozenset()

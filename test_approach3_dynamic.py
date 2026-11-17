@@ -23,6 +23,7 @@ def test_no_hardcoded_blacklists():
     assert "1HZ75V" in EXCLUDED_RF_SYMBOLS
     assert "R_75" in EXCLUDED_RF_SYMBOLS
     assert "1HZ100V" in EXCLUDED_RF_SYMBOLS
+    assert "JD10" in EXCLUDED_RF_SYMBOLS
     assert rf_symbol_excluded("1HZ75V") is True
     assert rf_symbol_excluded("R_10") is False
 
