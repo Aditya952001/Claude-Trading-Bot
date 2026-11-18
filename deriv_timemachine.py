@@ -458,8 +458,9 @@ class DerivTimeMachine:
 
         # 1. Evaluate CALL
         if prob_call >= min_win_prob and prob_call > prob_put + 0.03:
-            # Enforce Boom & Crash Short-only rule: Never buy tops on spike hazard indices
-            if "BOOM" in symbol.upper() or "CRASH" in symbol.upper():
+            # Enforce Boom Short-only rule (Boom drops between upward spikes)
+            # Crash is ALLOWED to buy CALLs (Crash drifts upwards between downward spikes, 69.1% backtested WR)
+            if "BOOM" in symbol.upper():
                 return None
             # Exhaustion Rail: Never buy overbought tops
             if rsi is not None and rsi > 64.0:
@@ -480,6 +481,15 @@ class DerivTimeMachine:
 
         # 2. Evaluate PUT
         if prob_put >= min_win_prob and prob_put > prob_call + 0.03:
+            sym_up = symbol.upper()
+            # Enforce Crash Long-only rule: Never short Crash (it drifts upwards between crashes)
+            if "CRASH" in sym_up:
+                return None
+            # Empirical Quantitative Law: Synthetics Rise/Fall shorts have a 23.5% win rate (-$26.69 loss)
+            # due to violent upward mean-reversion drift on 1m bars. Only Boom drops naturally.
+            is_synthetic = not (sym_up.startswith("FRX") or sym_up.startswith("CRY"))
+            if is_synthetic and "BOOM" not in sym_up:
+                return None
             # Exhaustion Rail: Never sell oversold bottoms
             if rsi is not None and rsi < 36.0:
                 return None

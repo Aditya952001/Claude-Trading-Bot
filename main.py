@@ -617,7 +617,7 @@ class TradingBot:
         # Fresh Test Session for live testing requested by user
         fresh_test = os.getenv("FRESH_TEST_SESSION_TODAY", "true").lower() in ("true", "1", "yes")
         if fresh_test:
-            log.info("🌟 FRESH TEST SESSION ACTIVATED: Starting test from balance $%.2f USD with Crash Longs & Dynamic Expiry!", balance)
+            log.info("🌟 FRESH TEST SESSION ACTIVATED: Starting test from balance $%.2f USD with Long-Only Synthetics & Dynamic Expiry!", balance)
             for name, book in self.risk_books.items():
                 book.day_start_equity = balance
                 book.realized_pnl_today = 0.0
@@ -935,8 +935,20 @@ class TradingBot:
                         indicators=dict(last_ind)
                     )
                     if alpha_sig:
-                        # Enforce Boom Short-only rule on Direct Alpha signals (Crash trades both ways with 69.1% WR)
+                        # Enforce Boom Short-only rule on Direct Alpha signals
                         if "BOOM" in symbol.upper() and alpha_sig.get("direction") == "long":
+                            alpha_sig = None
+
+                        # Enforce Crash Long-only rule on Direct Alpha signals (Crash drifts upwards between crashes)
+                        if "CRASH" in symbol.upper() and alpha_sig.get("direction") == "short":
+                            alpha_sig = None
+
+                        # Quantitative Rule: Synthetics in Rise/Fall mode suffer 76.5% failure rate on SHORTS
+                        # (23.5% WR, -$26.69 loss) due to upward positive drift and aggressive 1-5m mean reversion.
+                        # Only Boom drops naturally. Synthetics must strictly be LONG-ONLY (CALLs) in Rise/Fall.
+                        sym_u = symbol.upper()
+                        is_synth = not (sym_u.startswith("FRX") or sym_u.startswith("CRY"))
+                        if scan_type == "rise_fall" and is_synth and alpha_sig.get("direction") == "short" and "BOOM" not in sym_u:
                             alpha_sig = None
 
                         # Mandatory Higher-Timeframe (HTF) Trend Alignment Guard
