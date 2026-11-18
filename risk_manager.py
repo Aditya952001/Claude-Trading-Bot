@@ -266,22 +266,54 @@ class RiskManager:
                 self.realized_pnl_today <= -self.max_dd * self.day_start_equity)
 
     def daily_target_profit_hit(self) -> bool:
-        # Radical Simplification: Bank-and-Walk Daily Profit Target (+60% on $10 account)
-        # When realized profit reaches +$6.00 USD, bank the cash and halt for the day.
-        # Zero risk of giving back gains!
-        target_usd = float(getattr(self.cfg, "target_daily_profit_usd", 6.0) or 6.0)
-        if target_usd > 0 and self.realized_pnl_today >= target_usd:
-            log.info("DAILY PROFIT TARGET ACHIEVED (+%$.2f >= +$%.2f) -> Banking cash and halting trading for the day!",
-                     self.realized_pnl_today, target_usd)
-            return True
+        # Smart Continuous Stepped Trailing Profit Lock
+        # Unlocks trading beyond fixed $6, ratcheting locked cash floors dynamically:
+        #   Peak >= $6.00  -> Floor = $4.50 (Guarantees +$4.50 cash, allows running to $8+)
+        #   Peak >= $8.00  -> Floor = $6.50 (Guarantees +$6.50 cash, allows running to $10+)
+        #   Peak >= $10.00 -> Floor = $8.50 (Guarantees +$8.50 cash, allows running to $12+)
+        #   Peak >= $12.00 -> Floor = $10.50 (Guarantees +$10.50 cash, allows running to $14+)
+        #   Peak >= $14.00+ -> Floor = max(10.50, round(peak * 0.80, 2)) (Trails 80% of peak indefinitely!)
+        peak = self.peak_realized_pnl_today
+        current = self.realized_pnl_today
+
+        if peak >= 6.00:
+            if peak >= 14.00:
+                floor = max(10.50, round(peak * 0.80, 2))
+            else:
+                step_level = int(peak // 2) * 2
+                floor = float(step_level) - 1.50
+
+            if current <= floor:
+                log.info("STEPPED PROFIT LOCK TRIGGERED: Peak was +$%.2f, current +$%.2f <= Floor +$%.2f -> Locking cash and halting day!",
+                         peak, current, floor)
+                return True
+
+        # Percentage fallback
         return (self.cfg.target_daily_profit > 0 and
                 self.day_start_equity > 0 and
                 self.realized_pnl_today >= self.cfg.target_daily_profit * self.day_start_equity)
 
     def dynamic_max_trades(self) -> int:
-        # Hard trade cap at 25 trades per day to eliminate 136-trade overtrading churn
-        cap = int(getattr(self.cfg, "max_trades_per_day", 25) or 25)
-        return max(15, min(cap, 30))
+        # Scales allowed daily trades dynamically with profit milestones:
+        # Base: 25 trades. As profit grows, allowance expands to allow runners to compound!
+        base_cap = int(getattr(self.cfg, "max_trades_per_day", 25) or 25)
+        peak = self.peak_realized_pnl_today
+        current = self.realized_pnl_today
+
+        # In drawdown: restrict to 15 trades to stop churn
+        if current <= -2.00:
+            return 15
+        if peak >= 50.00:
+            return base_cap + 100
+        elif peak >= 25.00:
+            return base_cap + 60
+        elif peak >= 14.00:
+            return base_cap + 35
+        elif peak >= 10.00:
+            return base_cap + 20
+        elif peak >= 6.00:
+            return base_cap + 10
+        return base_cap
 
     def status(self) -> dict:
         return {"day": self.day, "day_start_equity": round(self.day_start_equity, 2),
