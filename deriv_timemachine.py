@@ -198,6 +198,55 @@ class DerivTimeMachine:
             reason=reason
         )
 
+    def find_optimal_duration(
+        self,
+        symbol: str,
+        candles: pd.DataFrame,
+        entry_price: float,
+        direction: str,
+        candidate_durations: Tuple[int, ...] = (2, 3, 4, 5),
+        payout_rate: float = 0.88,
+        stake: float = 1.00,
+        indicators: Optional[dict] = None,
+        hurdle_override: Optional[float] = None
+    ) -> Tuple[int, TimeMachineVerdict]:
+        """
+        Dynamically evaluates forward path simulations across multiple expiry durations
+        (2m, 3m, 4m, 5m) simultaneously and selects the horizon that achieves the
+        MAXIMUM statistical win probability and Expected Value!
+
+        Eliminates the 'late-second tick reversal' problem on fixed 3-minute contracts.
+        """
+        best_dur = 3
+        best_verdict = None
+        max_prob = -1.0
+
+        for dur in candidate_durations:
+            v = self.validate_rise_fall(
+                symbol=symbol,
+                candles=candles,
+                entry_price=entry_price,
+                direction=direction,
+                duration_bars=dur,
+                payout_rate=payout_rate,
+                stake=stake,
+                indicators=indicators,
+                hurdle_override=hurdle_override
+            )
+            if v.win_probability > max_prob:
+                max_prob = v.win_probability
+                best_dur = dur
+                best_verdict = v
+
+        if best_verdict is None:
+            best_verdict = self.validate_rise_fall(
+                symbol=symbol, candles=candles, entry_price=entry_price,
+                direction=direction, duration_bars=3, payout_rate=payout_rate,
+                stake=stake, indicators=indicators, hurdle_override=hurdle_override
+            )
+
+        return best_dur, best_verdict
+
     def validate_multiplier(
         self,
         symbol: str,

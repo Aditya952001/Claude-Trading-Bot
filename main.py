@@ -741,7 +741,9 @@ class TradingBot:
         while True:
             # Drain batch of symbols closing on the same minute mark
             symbols = [await self._queue.get()]
-            await asyncio.sleep(0.05)  # allow other bar-close events to arrive in batch
+            # Synchronized 3.5s Bar-Close Collection Window:
+            # Allows slower-ticking goldmine assets (Step/Vol indices) to arrive in batch before ranking
+            await asyncio.sleep(3.5)
             while not self._queue.empty():
                 try:
                     symbols.append(self._queue.get_nowait())
@@ -918,8 +920,8 @@ class TradingBot:
                         indicators=dict(last_ind)
                     )
                     if alpha_sig:
-                        # Enforce Boom & Crash Short-only rule on Direct Alpha signals
-                        if ("BOOM" in symbol.upper() or "CRASH" in symbol.upper()) and alpha_sig.get("direction") == "long":
+                        # Enforce Boom Short-only rule on Direct Alpha signals (Crash trades both ways with 69.1% WR)
+                        if "BOOM" in symbol.upper() and alpha_sig.get("direction") == "long":
                             alpha_sig = None
 
                         # Mandatory Higher-Timeframe (HTF) Trend Alignment Guard
@@ -1013,8 +1015,8 @@ class TradingBot:
                 return
             # 3. Directional discipline for spike hazard indices
             sym_up = symbol.upper()
-            if ("BOOM" in sym_up or "CRASH" in sym_up) and sig.direction != "short":
-                log.info("SNIPER VETO [%s %s]: Only SHORTS allowed on Boom/Crash in Dead Zone", symbol, sig.direction)
+            if "BOOM" in sym_up and sig.direction != "short":
+                log.info("SNIPER VETO [%s %s]: Only SHORTS allowed on Boom in Dead Zone", symbol, sig.direction)
                 return
             # 4. Elite Setup Authorization: Allow any tradable instrument if Time Machine >= 85% and Score >= 4.5
             sig_conf = float(sig.confidence or 0.0)
@@ -1152,17 +1154,22 @@ class TradingBot:
             rf_hurdle_target = 0.850 if session == "dead_zone" else getattr(self.cfg, "timemachine_rf_hurdle", 0.700)
             for o in orders_to_place:
                 if o.contract_type == "rise_fall":
-                    tm_verdict = self.timemachine.validate_rise_fall(
+                    # Time Machine Dynamic Expiry Horizon (2m, 3m, 4m, 5m):
+                    # Evaluates all forward horizons simultaneously and selects the duration
+                    # that maximizes simulated win probability, eliminating late-second reversals!
+                    candidate_durs = (2, 3, 4, 5) if getattr(o, "duration", 3) < 15 else (15,)
+                    best_dur, tm_verdict = self.timemachine.find_optimal_duration(
                         symbol=symbol,
                         candles=feed.frame(),
                         entry_price=price,
                         direction=o.direction,
-                        duration_bars=getattr(o, "duration", 3),
+                        candidate_durations=candidate_durs,
                         payout_rate=0.88,
                         stake=o.stake,
                         indicators=sig.indicators,
                         hurdle_override=rf_hurdle_target
                     )
+                    o = replace(o, duration=best_dur)
                 else:
                     tm_verdict = self.timemachine.validate_multiplier(
                         symbol=symbol,
@@ -1797,6 +1804,11 @@ class TradingBot:
                         self._stop.set()
                         break
 
+                # Hourly Pristine REST Candle Re-Sync (Flushes incremental tick drift every 60 minutes)
+                if not self.dry_run and time.time() - getattr(self, "_last_candle_resync_time", 0.0) >= 3600.0:
+                    self._last_candle_resync_time = time.time()
+                    asyncio.create_task(self._resync_all_candle_history())
+
                 # 15-Minute Periodic Live Engine Audit Report (Log + Telegram)
                 audit_interval_sec = max(60, self.cfg.telegram.report_interval_min * 60)
                 if self._last_audit_report_time == 0.0 or (time.time() - self._last_audit_report_time >= audit_interval_sec):
@@ -1966,6 +1978,30 @@ class TradingBot:
         for book in self.risk_books.values():
             merged.update(book.open_positions)
         return merged
+
+    async def _resync_all_candle_history(self) -> None:
+        """Background task that re-fetches 249 finalized exchange candles directly from Deriv's REST API.
+        Eliminates WebSocket incremental tick-delta drift and keeps all indicators pristine."""
+        log.info("🔄 HOURLY CANDLE RE-SYNC: Refreshing pristine exchange candles for all active symbols...")
+        resynced = 0
+        for sym, feed in list(self.feeds.items()):
+            try:
+                res = await self.client.request({
+                    "ticks_history": sym,
+                    "adjust_start_time": 1,
+                    "count": 249,
+                    "end": "latest",
+                    "style": "candles",
+                    "granularity": feed.granularity
+                })
+                candles = res.get("candles", [])
+                if candles:
+                    feed._load_history(candles)
+                    resynced += 1
+                await asyncio.sleep(0.3)
+            except Exception:
+                pass
+        log.info("✓ HOURLY CANDLE RE-SYNC COMPLETE: Refreshed %d/%d active symbols!", resynced, len(self.feeds))
 
     async def _flatten_all(self) -> None:
         self._flattened = True

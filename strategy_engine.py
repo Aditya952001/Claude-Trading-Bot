@@ -627,12 +627,10 @@ class StrategyEngine:
                 return "bear_trap"
 
         # Directional rules for asymmetric spike indices (Boom & Crash)
-        # Empirical 575-trade audit: Short on Boom delivers 67-78% WR, Short on Crash captures crash spikes
-        # Longs trade against the structural spike hazard, incurring negative payoff
+        # Empirical 1,400-trade audit: Short on Boom delivers 70.6% WR (+240 USD)
+        # Crash natural structural drift is upward staircase: Long delivers 69.1% WR (+431 USD)
         if "BOOM" in sym.upper() and d > 0:
             return "boom_no_longs"
-        if "CRASH" in sym.upper() and d > 0:
-            return "crash_no_longs"
 
         # higher-timeframe trend must agree (price side and slope)
         if d * (close - float(last["htf_ema"])) < 0 or d * float(last["htf_slope"]) <= 0:

@@ -436,7 +436,7 @@ class RiskManager:
             is_underperformer = is_net_loser and stats.get("trades", 0) >= 3 and stats.get("win_rate", 1.0) < 0.40
 
             if is_streak_loser or is_zero_wr_loser or is_underperformer:
-                cooldown_sec = 30 * 60  # Calibrated to 30 minutes (30 1m bars)!
+                cooldown_sec = 15 * 60  # Calibrated to 15 minutes (15 1m bars)!
                 # Elite Signal Override: ONLY permitted if the symbol is NOT an active loss-maker!
                 # Symbols that are in net negative drawdown today MUST serve their full cooldown without bypass!
                 score_val = getattr(intent, "score", 4.0)
