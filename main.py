@@ -614,8 +614,23 @@ class TradingBot:
         await self._recover_open_trades()
         await self._sync_recent_broker_trades()
 
-        # Reconcile risk manager with today's real database ledger so daily state survives restarts
-        if self.store and hasattr(self.store, "get_day_stats"):
+        # Fresh Test Session for live testing requested by user
+        fresh_test = os.getenv("FRESH_TEST_SESSION_TODAY", "true").lower() in ("true", "1", "yes")
+        if fresh_test:
+            log.info("🌟 FRESH TEST SESSION ACTIVATED: Starting test from balance $%.2f USD with Crash Longs & Dynamic Expiry!", balance)
+            for name, book in self.risk_books.items():
+                book.day_start_equity = balance
+                book.realized_pnl_today = 0.0
+                book.peak_realized_pnl_today = 0.0
+                book.trades_today = 0
+                book.consecutive_losses = 0
+                book.halted_until = 0.0
+                book.profit_lock_halted_until = 0.0
+                book.locked_profit_baseline = 0.0
+                book.circuit_breaker_used = False
+                book.last_close_ts.clear()
+                book._save()
+        elif self.store and hasattr(self.store, "get_day_stats"):
             try:
                 today_stats = self.store.get_day_stats(0, "entry")
                 today_pnl = float(today_stats.get("pnl", 0.0) or 0.0)
@@ -1823,8 +1838,8 @@ class TradingBot:
                         sync_bal = await self.client.get_balance()
                         if self.store and hasattr(self.store, "set_kv"):
                             self.store.set_kv("account_balance", f"{sync_bal:,.2f} USD")
-                        fresh_session = os.getenv("FRESH_SESSION_TODAY", "true").lower() in ("true", "1", "yes")
-                        if self.store and hasattr(self.store, "get_day_stats"):
+                        fresh_test = os.getenv("FRESH_TEST_SESSION_TODAY", "true").lower() in ("true", "1", "yes")
+                        if not fresh_test and self.store and hasattr(self.store, "get_day_stats"):
                             today_stats = self.store.get_day_stats(0, "entry")
                             today_pnl = float(today_stats.get("pnl", 0.0) or 0.0)
                             today_trades = int(today_stats.get("total_trades", 0) or 0)
