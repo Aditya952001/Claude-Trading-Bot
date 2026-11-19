@@ -1219,7 +1219,6 @@ class TradingBot:
         # When strategy generates PUT (momentum bottom) -> Buy CALL to fade the oversold snapback!
         reverse_trading = os.getenv("REVERSE_SIGNAL_TRADING", "true").lower() in ("true", "1", "yes")
         if reverse_trading:
-            from dataclasses import replace
             reversed_orders = []
             for o in orders_to_place:
                 if o.contract_type == "rise_fall":
