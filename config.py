@@ -175,7 +175,7 @@ class RiskConfig:
     target_daily_profit: float = 0.05       # halt for the day at +5% realized profit (0 to disable)
     target_daily_profit_usd: float = 6.00   # Bank-and-walk profit target (banks +$6.00 profit and shuts down!)
     max_total_open_risk: float = 0.03       # sum of risk across open trades
-    max_open_positions: int = 2             # Strictly 2 open positions max (caps open wave risk at $2.00!)
+    max_open_positions: int = 5             # Max 5 open positions concurrent trade capacity
     max_trades_per_day: int = 25            # Max 25 trades/day (eliminates 136-trade overtrading churn!)
     max_consecutive_losses: int = 4
     loss_cooldown_minutes: int = 10         # 10m cooldown

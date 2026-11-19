@@ -100,8 +100,8 @@ class TradingBot:
         # Adaptive Slot Allocation:
         # Cap max concurrent open positions at 2 to eliminate wave risk and control drawdowns
         is_demo = (cfg.deriv.environment is Environment.DEMO)
-        mult_slots = 2
-        rf_slots = 2
+        mult_slots = 5
+        rf_slots = 5
         mult_risk_cfg = replace(cfg.risk, max_open_positions=mult_slots)
         rf_risk_cfg = replace(cfg.risk, max_open_positions=rf_slots)
 
@@ -935,22 +935,6 @@ class TradingBot:
                         indicators=dict(last_ind)
                     )
                     if alpha_sig:
-                        # Enforce Boom Short-only rule on Direct Alpha signals
-                        if "BOOM" in symbol.upper() and alpha_sig.get("direction") == "long":
-                            alpha_sig = None
-
-                        # Mandatory Higher-Timeframe (HTF) Trend Alignment Guard
-                        # Direct Alpha must confirm with macro trend (eliminates buying PUTs into recovering markets)
-                        if alpha_sig:
-                            d_dir = 1 if alpha_sig.get("direction") == "long" else -1
-                            close_p = float(last_ind.get("close", feed.last_price))
-                            htf_ema_val = float(last_ind.get("htf_ema", close_p))
-                            htf_slope_val = float(last_ind.get("htf_slope", 0.0))
-                            if (d_dir * (close_p - htf_ema_val) < 0) or (d_dir * htf_slope_val < 0):
-                                log.info("HTF TREND VETO [Alpha %s %s]: Fights macro trend (close %.4f vs HTF EMA %.4f, slope %+.5f) -> Rejected!",
-                                         symbol, alpha_sig.get("direction"), close_p, htf_ema_val, htf_slope_val)
-                                alpha_sig = None
-                    if alpha_sig:
                         from strategy_engine import Signal
                         sig = Signal(
                             symbol=symbol,
@@ -1015,30 +999,6 @@ class TradingBot:
         log.info("SIGNAL %s %s score=%.2f conf=%.2f regime=%s rsi=%.1f votes=%s",
                  symbol, sig.direction, sig.score, sig.confidence, sig.regime,
                  sig.indicators["rsi"], sig.components)
-
-        session = self.get_market_session()
-        if session == "dead_zone":
-            # Dead-Zone Sniper Mode: Strict quality gate
-            # 1. Single Position Cap: max 1 open position across portfolio (zero wave risk!)
-            if len(self.risk.open_positions) >= 1:
-                log.info("SNIPER VETO [%s]: Dead-Zone slot full (max 1 open position allowed during consolidation)", symbol)
-                return
-            # 2. Confluence Score Gate: Require near-perfect confluence (abs(score) >= 4.5 / 5.0)
-            if abs(sig.score) < 4.5:
-                log.info("SNIPER VETO [%s %s]: Score %.2f < 4.5 in Dead Zone consolidation window",
-                         symbol, sig.direction, abs(sig.score))
-                return
-            # 3. Directional discipline for spike hazard indices
-            sym_up = symbol.upper()
-            if "BOOM" in sym_up and sig.direction != "short":
-                log.info("SNIPER VETO [%s %s]: Only SHORTS allowed on Boom in Dead Zone", symbol, sig.direction)
-                return
-            # 4. Elite Setup Authorization: Allow any tradable instrument if Time Machine >= 85% and Score >= 4.5
-            sig_conf = float(sig.confidence or 0.0)
-            if sig_conf < 0.85:
-                log.info("SNIPER VETO [%s %s]: Time Machine confidence %.1f%% < 85.0%% in Dead Zone",
-                         symbol, sig.direction, sig_conf * 100)
-                return
 
         balance = await self.client.get_balance()
         if self.store and hasattr(self.store, "set_kv"):
@@ -1245,9 +1205,8 @@ class TradingBot:
                 log.info("DEDUP VETO [%s]: Order currently in-flight; skipping duplicate order", o.symbol)
                 continue
             now_ts = time.time()
-            if hasattr(self, "_last_order_time") and (now_ts - self._last_order_time < 60.0):
-                log.info("PACING VETO [%s]: Entered another trade %.0fs ago (< 60s spacing) -> Skipping to prevent rapid churn",
-                         o.symbol, now_ts - self._last_order_time)
+            if hasattr(self, "_last_order_time") and (now_ts - self._last_order_time < 3.0):
+                log.info("PACING VETO [%s]: Spacing out batch orders (< 3s spacing)", o.symbol)
                 continue
             self._last_order_time = now_ts
             self._in_flight_orders.add(o.symbol)

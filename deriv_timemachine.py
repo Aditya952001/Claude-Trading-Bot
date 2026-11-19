@@ -458,15 +458,6 @@ class DerivTimeMachine:
 
         # 1. Evaluate CALL
         if prob_call >= min_win_prob and prob_call > prob_put + 0.03:
-            # Enforce Boom Short-only rule (Boom drops between upward spikes)
-            # Crash is ALLOWED to buy CALLs (Crash drifts upwards between downward spikes, 69.1% backtested WR)
-            if "BOOM" in symbol.upper():
-                return None
-            # Exhaustion Rail: Never buy overbought tops
-            if rsi is not None and rsi > 64.0:
-                return None
-            if pctb is not None and pctb > 0.80:
-                return None
             return {
                 "symbol": symbol,
                 "direction": "long",
@@ -481,11 +472,6 @@ class DerivTimeMachine:
 
         # 2. Evaluate PUT
         if prob_put >= min_win_prob and prob_put > prob_call + 0.03:
-            # Exhaustion Rail: Never sell oversold bottoms
-            if rsi is not None and rsi < 36.0:
-                return None
-            if pctb is not None and pctb < 0.20:
-                return None
             return {
                 "symbol": symbol,
                 "direction": "short",

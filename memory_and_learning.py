@@ -387,6 +387,11 @@ class MemoryStore:
         # Indian Standard Time (IST, UTC+5:30): day boundary flips at 12:00 AM midnight IST
         day_expr = "date('now', '+330 minutes')" if offset == 0 else f"date('now', '+330 minutes', '-{offset} day')"
         time_col = "entry_time" if basis == "entry" else "COALESCE(exit_time, entry_time)"
+        min_epoch_clause = ""
+        if offset == 0:
+            min_epoch = float(os.getenv("DASHBOARD_RESET_EPOCH", "1795068480.0") or "1795068480.0")
+            if min_epoch > 0:
+                min_epoch_clause = f"AND {time_col} >= {min_epoch}"
         with self._lock:
             row = self._db.execute(
                 "SELECT COUNT(*) AS n, "
@@ -395,7 +400,8 @@ class MemoryStore:
                 "COALESCE(SUM(pnl), 0.0) AS pnl, "
                 f"{day_expr} AS day "
                 "FROM trades WHERE status='closed' AND pnl IS NOT NULL "
-                f"AND date({time_col}, 'unixepoch', '+330 minutes') = {day_expr}"
+                f"AND date({time_col}, 'unixepoch', '+330 minutes') = {day_expr} "
+                f"{min_epoch_clause}"
             ).fetchone()
         n = int(row["n"] or 0)
         wins = int(row["w"] or 0)

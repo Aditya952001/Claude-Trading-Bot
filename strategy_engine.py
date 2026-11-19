@@ -622,12 +622,8 @@ class StrategyEngine:
             elif d < 0 and close > float(prev["high"]):
                 return "bear_trap"
 
-        # Directional rules for asymmetric spike indices (Boom & Crash)
-        if "BOOM" in sym.upper() and d > 0:
-            return "boom_no_longs"
-
-        # higher-timeframe trend must agree (price side and slope)
-        if d * (close - float(last["htf_ema"])) < 0 or d * float(last["htf_slope"]) <= 0:
+        # higher-timeframe trend must agree for Multipliers (trend following)
+        if not rf and (d * (close - float(last["htf_ema"])) < 0 or d * float(last["htf_slope"]) <= 0):
             return "htf_trend"
 
         # base-timeframe structure

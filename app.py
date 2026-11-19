@@ -117,7 +117,10 @@ def get_dashboard_data():
     db_path = "data/bot_memory.sqlite3"
     IST = timezone(timedelta(hours=5, minutes=30))
     now_ist = datetime.now(timezone.utc).astimezone(IST)
-    today_start_epoch = now_ist.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc).timestamp()
+    midnight_ist_epoch = now_ist.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc).timestamp()
+    # Reset dashboard cutoff: Track Reverse Trading session (from 11:38 AM IST onwards, epoch 1795068480.0)
+    session_reset_epoch = float(os.getenv("DASHBOARD_RESET_EPOCH", "1795068480.0") or "1795068480.0")
+    today_start_epoch = max(midnight_ist_epoch, session_reset_epoch)
 
     data = {
         "ist_time": now_ist.strftime("%H:%M:%S IST"),
@@ -952,7 +955,7 @@ except ImportError:
                             <div class="card-label">Live Open Positions</div>
                             <div class="card-val {'val-green' if len(d['open_trades']) > 0 else 'val-neutral'}">{len(d['open_trades'])}</div>
                             <div class="card-sub">
-                                <span class="stat-badge bg-blue">Max Limit: 2</span>
+                                <span class="stat-badge bg-blue">Max Limit: 5</span>
                                 <span>{'Live runner tracking' if d['open_trades'] else 'Scanning 47 pairs'}</span>
                             </div>
                         </div>
