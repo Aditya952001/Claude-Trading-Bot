@@ -62,12 +62,8 @@ COMPONENTS = ("trend", "cross", "rsi", "bbands", "macd")
 MIN_SCORE_FLOOR = 3.5   # Raised to 3.5 to demand >= 4/5 indicator confluence (eliminates 40% WR low-conviction entries)
 
 # 4-Day Empirical Audit (Nov 10 to Nov 14 across 539 Deriv broker trades):
-# Excludes persistent multi-day wealth destroyers from fixed-expiry Rise/Fall binary options.
-# Clean trending assets (stpRNG2/3/4, JD25/50/100, 1HZ15V, 1HZ25V, 1HZ90V, R_100, R_50) yielded strong positive expectancy.
-# R_10 (0W/3L, -$3.00) and R_25 (1W/3L, -$2.12) are excluded due to choppy 1m tick noise.
-EXCLUDED_RF_SYMBOLS = frozenset({
-    "STPRNG", "1HZ30V", "STPRNG5", "1HZ75V", "1HZ100V", "CRASH600", "BOOM150N", "R_75", "JD10", "R_10", "R_25"
-})
+# Reverse Engineering Experiment: All symbols allowed to trade
+EXCLUDED_RF_SYMBOLS = frozenset()
 TOXIC_SYMBOLS = frozenset()
 EXCLUDED_MULT_SYMBOLS = frozenset()
 
@@ -627,19 +623,8 @@ class StrategyEngine:
                 return "bear_trap"
 
         # Directional rules for asymmetric spike indices (Boom & Crash)
-        # Empirical 1,400-trade audit: Short on Boom delivers 70.6% WR (+240 USD)
-        # Crash natural structural drift is upward staircase: Long delivers 69.1% WR (+431 USD)
         if "BOOM" in sym.upper() and d > 0:
             return "boom_no_longs"
-        if "CRASH" in sym.upper() and d < 0:
-            return "crash_no_shorts"
-
-        # Empirical Quantitative Rule: Synthetics in Rise/Fall mode suffer 76.5% failure rate on SHORTS
-        # (23.5% all-day WR, -$26.69 loss) due to upward positive drift and aggressive 1-5m mean reversion.
-        # Only Boom drops naturally. Synthetics must strictly be LONG-ONLY (CALLs) in Rise/Fall.
-        is_synth = not (sym.upper().startswith("FRX") or sym.upper().startswith("CRY"))
-        if rf and is_synth and d < 0 and "BOOM" not in sym.upper():
-            return "synth_no_shorts"
 
         # higher-timeframe trend must agree (price side and slope)
         if d * (close - float(last["htf_ema"])) < 0 or d * float(last["htf_slope"]) <= 0:
