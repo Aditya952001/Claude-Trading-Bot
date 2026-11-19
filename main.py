@@ -353,10 +353,8 @@ class TradingBot:
         return "sleep"
 
     def _is_active_trading_hour(self) -> bool:
-        """Returns True if within active market sessions; pauses during overnight dead zone (22:30 to 06:00 IST)."""
-        if not getattr(self.cfg, "active_hours_filter_enabled", True):
-            return True
-        return self.get_market_session() != "sleep"
+        """24/7 continuous reverse contrarian trading across day and full night sessions."""
+        return True
 
     async def _validate_symbols(self) -> None:
         """Keep only symbols that are actively open today and supported under the selected trade_mode."""
@@ -1007,6 +1005,20 @@ class TradingBot:
                 log.info("QUALITY VETO [%s]: CRASH600 requires extreme exhaustion (Score %.2f < 4.5 or Conf %.2f < 0.85)",
                          symbol, abs(sig.score), float(sig.confidence or 0.0))
                 return
+
+        # Quality Mode Gate: Bench stpRNG2 (empirical 28.6% WR, -$6.20 drag across 14 live trades)
+        if "STPRNG2" in symbol.upper():
+            log.info("QUALITY VETO [%s]: stpRNG2 benched due to low contrarian win rate (28.6%%)", symbol)
+            return
+
+        # Regime-Conditioned Adaptive Filter (Day & Night Protection):
+        # In runaway breakout trends (ADX >= 28), do NOT fade unless RSI is at an undeniable extreme (< 36 or > 64)
+        rsi_val = float(sig.indicators.get("rsi", 50.0))
+        adx_val = float(sig.indicators.get("adx", 0.0))
+        if adx_val >= 28.0 and (36.0 < rsi_val < 64.0):
+            log.info("REGIME VETO [%s %s]: Fights runaway trend (ADX %.1f >= 28 with moderate RSI %.1f) -> Rejected!",
+                     symbol, sig.direction, adx_val, rsi_val)
+            return
 
         balance = await self.client.get_balance()
         if self.store and hasattr(self.store, "set_kv"):

@@ -271,8 +271,8 @@ class Config:
     # (429s) and its rules were fitted to a 65-trade sample with no OOS edge.
     gemini_veto_enabled: bool = False
 
-    # Active Trading Hours (IST): 06:00 to 22:30 IST (captures Tokyo open + London/NY overlap, avoids 22:30-06:00 dead zone)
-    active_hours_filter_enabled: bool = True
+    # Active Trading Hours: 24/7 continuous trading across day and night sessions
+    active_hours_filter_enabled: bool = False
     active_hours_ist_start: int = 6   # 06:00 AM IST (Tokyo / Asian market open)
     active_hours_ist_end: int = 22    # 10:30 PM IST (London close & NY afternoon)
 
@@ -382,7 +382,7 @@ class Config:
                   rf_allowed_assets=("synthetic",),
                   gemini_veto_enabled=os.getenv("GEMINI_VETO_ENABLED", "false").lower()
                   in ("true", "1", "yes"),
-                  active_hours_filter_enabled=os.getenv("ACTIVE_HOURS_FILTER_ENABLED", "true").lower()
+                  active_hours_filter_enabled=os.getenv("ACTIVE_HOURS_FILTER_ENABLED", "false").lower()
                   in ("true", "1", "yes"),
                   active_hours_ist_start=int(os.getenv("ACTIVE_HOURS_IST_START", "6")),
                   active_hours_ist_end=int(os.getenv("ACTIVE_HOURS_IST_END", "22")),
