@@ -100,8 +100,8 @@ class TradingBot:
         # Adaptive Slot Allocation:
         # Cap max concurrent open positions at 2 to eliminate wave risk and control drawdowns
         is_demo = (cfg.deriv.environment is Environment.DEMO)
-        mult_slots = 5
-        rf_slots = 5
+        mult_slots = 2
+        rf_slots = 2
         mult_risk_cfg = replace(cfg.risk, max_open_positions=mult_slots)
         rf_risk_cfg = replace(cfg.risk, max_open_positions=rf_slots)
 
@@ -922,7 +922,8 @@ class TradingBot:
                     last_ind = ind_frame.iloc[-1]
                     rsi_val = float(last_ind.get("rsi", 50.0))
                     pctb_val = float(last_ind.get("bb_pctb", 0.5))
-                    min_alpha_prob = 0.700
+                    # Quality Mode: Require >= 75% Time Machine probability (85% on Crash600)
+                    min_alpha_prob = 0.850 if "CRASH600" in symbol.upper() else 0.750
                     alpha_sig = self.timemachine.generate_alpha_signal(
                         symbol=symbol,
                         candles=raw_frame,
@@ -998,6 +999,14 @@ class TradingBot:
         log.info("SIGNAL %s %s score=%.2f conf=%.2f regime=%s rsi=%.1f votes=%s",
                  symbol, sig.direction, sig.score, sig.confidence, sig.regime,
                  sig.indicators["rsi"], sig.components)
+
+        # Quality Mode Gate: CRASH600 requires extreme confluence (Score >= 4.5 / 5.0 and Confidence >= 85%)
+        # This replicates the exact +$4.03 win condition while blocking low-conviction noise trades!
+        if "CRASH600" in symbol.upper():
+            if abs(sig.score) < 4.5 or float(sig.confidence or 0.0) < 0.85:
+                log.info("QUALITY VETO [%s]: CRASH600 requires extreme exhaustion (Score %.2f < 4.5 or Conf %.2f < 0.85)",
+                         symbol, abs(sig.score), float(sig.confidence or 0.0))
+                return
 
         balance = await self.client.get_balance()
         if self.store and hasattr(self.store, "set_kv"):
@@ -1124,7 +1133,7 @@ class TradingBot:
         # Replays 5,000 forward paths from live candle return distributions before risking capital
         if getattr(self.cfg, "timemachine_enabled", True):
             tm_approved_orders = []
-            rf_hurdle_target = getattr(self.cfg, "timemachine_rf_hurdle", 0.700)
+            rf_hurdle_target = 0.850 if "CRASH600" in symbol.upper() else getattr(self.cfg, "timemachine_rf_hurdle", 0.750)
             for o in orders_to_place:
                 if o.contract_type == "rise_fall":
                     # Time Machine Dynamic Expiry Horizon (2m, 3m, 4m, 5m):
@@ -1203,8 +1212,9 @@ class TradingBot:
                 log.info("DEDUP VETO [%s]: Order currently in-flight; skipping duplicate order", o.symbol)
                 continue
             now_ts = time.time()
-            if hasattr(self, "_last_order_time") and (now_ts - self._last_order_time < 3.0):
-                log.info("PACING VETO [%s]: Spacing out batch orders (< 3s spacing)", o.symbol)
+            if hasattr(self, "_last_order_time") and (now_ts - self._last_order_time < 30.0):
+                log.info("PACING VETO [%s]: Spacing out trade entries (%.0fs < 30s spacing) to eliminate wave risk",
+                         o.symbol, now_ts - self._last_order_time)
                 continue
             self._last_order_time = now_ts
             self._in_flight_orders.add(o.symbol)
