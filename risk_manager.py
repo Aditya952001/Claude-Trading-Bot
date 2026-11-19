@@ -436,7 +436,7 @@ class RiskManager:
             is_underperformer = is_net_loser and stats.get("trades", 0) >= 3 and stats.get("win_rate", 1.0) < 0.40
 
             if is_streak_loser or is_zero_wr_loser or is_underperformer:
-                cooldown_sec = 15 * 60  # Calibrated to 15 minutes (15 1m bars)!
+                cooldown_sec = 2 * 60 if ctype == "rise_fall" else 15 * 60  # 2m for Rise/Fall reverse trading, 15m for Multiplier
                 # Elite Signal Override: ONLY permitted if the symbol is NOT an active loss-maker!
                 # Symbols that are in net negative drawdown today MUST serve their full cooldown without bypass!
                 score_val = getattr(intent, "score", 4.0)
@@ -444,11 +444,8 @@ class RiskManager:
                 if is_elite_setup:
                     pass  # Elite A+ setup supercedes stale cooldown!
                 elif last_loss_time > 0 and (now - last_loss_time < cooldown_sec):
-                    remaining_min = max(1, int((cooldown_sec - (now - last_loss_time)) / 60))
-                    veto.append(f"Fast 2-Strike Cooldown: {intent.symbol} in cooldown ({remaining_min}m left, losses={stats.get('consecutive_losses')}, WR={stats['win_rate']*100:.0f}%, PnL=${stats['net_pnl']:.2f})")
-                elif last_loss_time == 0:
-                    veto.append(f"Fast 2-Strike Pruner: {intent.symbol} benched after losses (WR {stats['win_rate']*100:.0f}%, PnL ${stats['net_pnl']:.2f})")
-                    self.last_close_ts[intent.symbol] = now
+                    remaining_sec = max(1, int(cooldown_sec - (now - last_loss_time)))
+                    veto.append(f"Fast 2-Strike Cooldown: {intent.symbol} in cooldown ({remaining_sec}s left, losses={stats.get('consecutive_losses')}, WR={stats['win_rate']*100:.0f}%, PnL=${stats['net_pnl']:.2f})")
 
         if ctype == "rise_fall" and self.cfg.rf_edge_guard and self.store \
                 and hasattr(self.store, "rf_edge_stats"):

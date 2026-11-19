@@ -922,8 +922,7 @@ class TradingBot:
                     last_ind = ind_frame.iloc[-1]
                     rsi_val = float(last_ind.get("rsi", 50.0))
                     pctb_val = float(last_ind.get("bb_pctb", 0.5))
-                    current_session = self.get_market_session()
-                    min_alpha_prob = 0.850 if current_session == "dead_zone" else 0.700
+                    min_alpha_prob = 0.700
                     alpha_sig = self.timemachine.generate_alpha_signal(
                         symbol=symbol,
                         candles=raw_frame,
@@ -1125,8 +1124,7 @@ class TradingBot:
         # Replays 5,000 forward paths from live candle return distributions before risking capital
         if getattr(self.cfg, "timemachine_enabled", True):
             tm_approved_orders = []
-            session = self.get_market_session()
-            rf_hurdle_target = 0.850 if session == "dead_zone" else getattr(self.cfg, "timemachine_rf_hurdle", 0.700)
+            rf_hurdle_target = getattr(self.cfg, "timemachine_rf_hurdle", 0.700)
             for o in orders_to_place:
                 if o.contract_type == "rise_fall":
                     # Time Machine Dynamic Expiry Horizon (2m, 3m, 4m, 5m):
