@@ -1227,7 +1227,6 @@ class TradingBot:
                     log.info("🔄 REVERSE SIGNAL ACTIVATED [%s]: Original Signal was %s (Win Prob %.1f%%) -> Executing %s to fade exhaustion!",
                              o.symbol, orig_dir.upper(), getattr(sig, "confidence", 0.70) * 100, rev_dir.upper())
                     o = replace(o, direction=rev_dir)
-                    o._orig_dir = orig_dir
                 reversed_orders.append(o)
             orders_to_place = reversed_orders
 
@@ -1269,8 +1268,7 @@ class TradingBot:
                 cid = int(buy["contract_id"])
                 rf_dur_str = f"{o.duration}{o.duration_unit}" if hasattr(o, "duration") and o.duration else "N/A"
                 rf_reason = getattr(sig, "duration_reason", "Dynamic")
-                orig_dir_str = getattr(o, "_orig_dir", o.direction).upper()
-                rev_tag = f" [REVERSED from {orig_dir_str}]" if hasattr(o, "_orig_dir") and o._orig_dir != o.direction else ""
+                rev_tag = " [CONTRARIAN REVERSED]" if reverse_trading and o.contract_type == "rise_fall" else ""
                 open_card = (
                     f"\n╔════════════════════════════════════════════════════════════════════════╗\n"
                     f"║  🚀 TRADE OPENED [{o.contract_type.upper()}]{rev_tag}\n"
