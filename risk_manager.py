@@ -403,6 +403,9 @@ class RiskManager:
             veto.append(f"max trades per day reached ({self.trades_today}/{self.dynamic_max_trades()})")
         if len(self.open_positions) >= self.max_positions:
             veto.append("max open positions reached")
+        same_dir = sum(1 for p in self.open_positions.values() if getattr(p, "direction", "") == intent.direction)
+        if same_dir >= 2:
+            veto.append(f"directional wave guard: max 2 {intent.direction.upper()} positions already open")
         ctype = getattr(intent, "contract_type", "multiplier")
         if any(p.symbol == intent.symbol and getattr(p, "contract_type", "multiplier") == ctype for p in self.open_positions.values()):
             veto.append(f"{ctype} position already open on symbol")

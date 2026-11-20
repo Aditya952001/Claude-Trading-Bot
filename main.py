@@ -1201,9 +1201,20 @@ class TradingBot:
             if o.symbol in self._in_flight_orders:
                 log.info("DEDUP VETO [%s]: Order currently in-flight; skipping duplicate order", o.symbol)
                 continue
+
+            # Directional Diversity Wave Guard:
+            # Never allow more than 2 open positions in the same direction across the portfolio!
+            # Eliminates clustered wave losses (e.g. 5 simultaneous shorts during an upward surge)
+            open_same_dir = sum(1 for t in self._active_trackers.values() if getattr(t, "direction", "") == o.direction and not t.selling)
+            if open_same_dir >= 2:
+                log.info("WAVE GUARD VETO [%s %s]: Max 2 %s positions already open; skipping correlated trade to protect capital",
+                         o.symbol, o.direction.upper(), o.direction.upper())
+                continue
+
             now_ts = time.time()
-            if hasattr(self, "_last_order_time") and (now_ts - self._last_order_time < 2.0):
-                log.info("PACING VETO [%s]: Spacing out rapid burst orders (< 2s spacing)", o.symbol)
+            if hasattr(self, "_last_order_time") and (now_ts - self._last_order_time < 35.0):
+                log.info("PACING VETO [%s]: Spacing out trade entries (%.0fs < 35s spacing) to eliminate clustered wave risk",
+                         o.symbol, now_ts - self._last_order_time)
                 continue
             self._last_order_time = now_ts
             self._in_flight_orders.add(o.symbol)
