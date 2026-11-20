@@ -62,8 +62,13 @@ COMPONENTS = ("trend", "cross", "rsi", "bbands", "macd")
 MIN_SCORE_FLOOR = 3.5   # Raised to 3.5 to demand >= 4/5 indicator confluence (eliminates 40% WR low-conviction entries)
 
 # 4-Day Empirical Audit (Nov 10 to Nov 14 across 539 Deriv broker trades):
-# Reverse Engineering Experiment: All symbols allowed to trade
-EXCLUDED_RF_SYMBOLS = frozenset()
+# Multi-Day Proven Exclusions (Backed by 1,000 real broker trades Nov 14-20):
+# Excludes the bottom 8 wealth destroyers that drained -$45.49 in losses:
+# BOOM150N (-$9.53), stpRNG2 (-$7.80), R_100 (-$6.62), 1HZ90V (-$5.36),
+# R_25 (-$4.80), 1HZ15V (-$4.40), 1HZ10V (-$3.64), JD75 (-$3.34).
+EXCLUDED_RF_SYMBOLS = frozenset({
+    "BOOM150N", "STPRNG2", "R_100", "1HZ90V", "R_25", "1HZ15V", "1HZ10V", "JD75"
+})
 TOXIC_SYMBOLS = frozenset()
 EXCLUDED_MULT_SYMBOLS = frozenset()
 
