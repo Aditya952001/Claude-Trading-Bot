@@ -281,7 +281,7 @@ class Config:
     timemachine_enabled: bool = True
     timemachine_alpha_mode: bool = True      # Direct Monte Carlo Alpha generation (bypasses indicator starvation)
     timemachine_replays: int = 5000
-    timemachine_rf_hurdle: float = 0.680     # 68.0% hurdle for high-frequency signal generation
+    timemachine_rf_hurdle: float = 0.750     # 75.0% hurdle for high-conviction exhaustion signal generation
     timemachine_mult_min_ev: float = 0.020   # +$0.02 EV per $1.00 staked required for Multipliers
 
     # --- Hybrid isolation ---------------------------------------------------

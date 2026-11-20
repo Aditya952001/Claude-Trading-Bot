@@ -615,7 +615,7 @@ class TradingBot:
         # Fresh Test Session for live testing requested by user
         fresh_test = os.getenv("FRESH_TEST_SESSION_TODAY", "true").lower() in ("true", "1", "yes")
         if fresh_test:
-            log.info("🌟 FRESH TEST SESSION ACTIVATED: Starting test from balance $%.2f USD with Two-Way Crash Engine, Asset-Matched Durations & Top-8 Champions!", balance)
+            log.info("🌟 FRESH TEST SESSION ACTIVATED: Starting test from balance $%.2f USD with Stable Mode (75% Hurdle, CRASH150N/JD10 Excluded)!", balance)
             for name, book in self.risk_books.items():
                 book.day_start_equity = balance
                 book.realized_pnl_today = 0.0
@@ -920,8 +920,8 @@ class TradingBot:
                     last_ind = ind_frame.iloc[-1]
                     rsi_val = float(last_ind.get("rsi", 50.0))
                     pctb_val = float(last_ind.get("bb_pctb", 0.5))
-                    # Inverted Rapid Fire Mode: 68% hurdle for high trade frequency
-                    min_alpha_prob = 0.680
+                    # Stable Mode: 75% hurdle for high-conviction exhaustion
+                    min_alpha_prob = 0.750
                     alpha_sig = self.timemachine.generate_alpha_signal(
                         symbol=symbol,
                         candles=raw_frame,
@@ -1123,7 +1123,7 @@ class TradingBot:
         # Replays 5,000 forward paths from live candle return distributions before risking capital
         if getattr(self.cfg, "timemachine_enabled", True):
             tm_approved_orders = []
-            rf_hurdle_target = getattr(self.cfg, "timemachine_rf_hurdle", 0.680)
+            rf_hurdle_target = getattr(self.cfg, "timemachine_rf_hurdle", 0.750)
             for o in orders_to_place:
                 if o.contract_type == "rise_fall":
                     # Time Machine Dynamic Expiry Horizon (2m, 3m, 4m, 5m):
