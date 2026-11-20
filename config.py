@@ -175,11 +175,11 @@ class RiskConfig:
     target_daily_profit: float = 0.05       # halt for the day at +5% realized profit (0 to disable)
     target_daily_profit_usd: float = 6.00   # Bank-and-walk profit target (banks +$6.00 profit and shuts down!)
     max_total_open_risk: float = 0.03       # sum of risk across open trades
-    max_open_positions: int = 2             # Quality Mode: Strictly 2 open positions max (caps open wave risk at $2.00!)
-    max_trades_per_day: int = 150           # Allows continuous compounding across profit milestones
+    max_open_positions: int = 5             # Inverted Rapid Fire: Max 5 open positions concurrent capacity
+    max_trades_per_day: int = 500           # High-volume capacity up to 500 trades/day
     max_consecutive_losses: int = 4
     loss_cooldown_minutes: int = 10         # 10m cooldown
-    symbol_cooldown_bars: int = 2           # 2 bars (120s) symbol cooldown to eliminate micro-tick churn
+    symbol_cooldown_bars: int = 1           # 1 bar (60s) symbol cooldown for rapid re-entry
     sl_atr_mult: float = 1.5                # stop distance = ATR * this
     reward_risk: float = 2.0                # take-profit = stop * this
     min_confidence: float = 0.60
@@ -281,7 +281,7 @@ class Config:
     timemachine_enabled: bool = True
     timemachine_alpha_mode: bool = True      # Direct Monte Carlo Alpha generation (bypasses indicator starvation)
     timemachine_replays: int = 5000
-    timemachine_rf_hurdle: float = 0.750     # 75.0% min win probability required for Rise/Fall (proven 66.7% win rate)
+    timemachine_rf_hurdle: float = 0.680     # 68.0% hurdle for high-frequency signal generation
     timemachine_mult_min_ev: float = 0.020   # +$0.02 EV per $1.00 staked required for Multipliers
 
     # --- Hybrid isolation ---------------------------------------------------

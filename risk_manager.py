@@ -294,25 +294,15 @@ class RiskManager:
                 self.realized_pnl_today >= self.cfg.target_daily_profit * self.day_start_equity)
 
     def dynamic_max_trades(self) -> int:
-        # Scales allowed daily trades dynamically with profit milestones:
-        # Base: 25 trades. As profit grows, allowance expands to allow runners to compound!
-        base_cap = int(getattr(self.cfg, "max_trades_per_day", 25) or 25)
+        # Rapid-Fire Mode: High-volume trading capacity up to 500+ trades
+        base_cap = int(getattr(self.cfg, "max_trades_per_day", 500) or 500)
         peak = self.peak_realized_pnl_today
-        current = self.realized_pnl_today
-
-        # In drawdown: restrict to 15 trades to stop churn
-        if current <= -2.00:
-            return 15
         if peak >= 50.00:
-            return base_cap + 100
+            return base_cap + 200
         elif peak >= 25.00:
-            return base_cap + 60
+            return base_cap + 100
         elif peak >= 14.00:
-            return base_cap + 35
-        elif peak >= 10.00:
-            return base_cap + 20
-        elif peak >= 6.00:
-            return base_cap + 10
+            return base_cap + 50
         return base_cap
 
     def status(self) -> dict:
