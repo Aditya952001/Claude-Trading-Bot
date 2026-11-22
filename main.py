@@ -615,7 +615,7 @@ class TradingBot:
         # Fresh Test Session for live testing requested by user
         fresh_test = os.getenv("FRESH_TEST_SESSION_TODAY", "true").lower() in ("true", "1", "yes")
         if fresh_test:
-            log.info("🌟 ENGINEERED LOSS-MAKER ACTIVATED: Starting 1-week test from balance $%.2f USD with 4 Loss Amplifiers (Buying Tops, Selling Bottoms, Counter-Drift Spikes, 5m Expiries)!", balance)
+            log.info("🌟 ULTRA-SHORT RAPID ENGINE ACTIVATED: Starting test from balance $%.2f USD with Dynamic 30s-1m Expiries & All Assets Unlocked!", balance)
             for name, book in self.risk_books.items():
                 book.day_start_equity = balance
                 book.realized_pnl_today = 0.0
@@ -1090,15 +1090,16 @@ class TradingBot:
                     rf_duration = max(15, rf_duration)
                 elif sc.asset_class.value == "commodities":
                     rf_duration = max(5, rf_duration)
-                rf_reason = getattr(sig, "duration_reason", "Dynamic Market Adaptive")
-                log.info("DYNAMIC EXPIRY [%s %s]: %d%s (%s)", symbol, sig.direction, rf_duration, self.cfg.rise_fall_duration_unit, rf_reason)
+                rf_duration_unit = getattr(sig, "duration_unit", self.cfg.rise_fall_duration_unit)
+                rf_reason = getattr(sig, "duration_reason", "Dynamic 30s-1m")
+                log.info("DYNAMIC EXPIRY [%s %s]: %d%s (%s)", symbol, sig.direction, rf_duration, rf_duration_unit, rf_reason)
                 rf_intent = TradeIntent(
                     symbol=symbol, asset_class=sc.asset_class.value, direction=sig.direction,
                     entry_price=price, atr=sig.atr, confidence=sig.confidence, regime=sig.regime,
                     multiplier=0, tick_age_sec=feed.tick_age_sec, granularity=sc.granularity,
                     contract_type="rise_fall",
                     duration=rf_duration,
-                    duration_unit=self.cfg.rise_fall_duration_unit,
+                    duration_unit=rf_duration_unit,
                     score=float(sig.score)
                 )
                 rf_decision = self._book_for("rise_fall").evaluate(rf_intent, balance, asset_weight=weight)

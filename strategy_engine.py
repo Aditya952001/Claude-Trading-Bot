@@ -185,8 +185,9 @@ class Signal:
     bar_time: pd.Timestamp
     indicators: Dict[str, float]
     components: Dict[str, int]
-    duration: int = 3                  # expiry in minutes (Rise/Fall only)
-    duration_reason: str = "Standard 3m default"
+    duration: int = 60                 # expiry in seconds or minutes (Rise/Fall only)
+    duration_reason: str = "Standard 60s default"
+    duration_unit: str = "s"           # 's' for seconds, 'm' for minutes
 
 
 # ----------------------------------------------------------------------------
@@ -557,46 +558,43 @@ class StrategyEngine:
         if float(last["atr_pctile"]) < T.atr_pctile_floor and not _SPIKE_RE.match(sym):
             return self._rej(symbol, "dead_market")      # Boom/Crash are exempt: tick drift is normal
 
-        # Engineered Loss-Making Architecture (Target: Maximize Losses for 1-Week Test):
-        # 1. Shorts Crash staircase climb (Crash ticks up 99% of seconds -> 75-80% loss rate)
-        # 2. Longs Boom downward drift (Boom drifts down between spikes -> 70-75% loss rate)
-        # 3. Buys overbought tops (RSI >= 58-64 & %B >= 0.75) and sells oversold bottoms (RSI <= 36-42 & %B <= 0.25)
-        # 4. Uses 5m duration to allow the mean-reversion pullback to completely reverse the trade
+        # Rapid-Fire Ultra-Short Duration Architecture (30s to 60s / 1m Expiries):
+        # Dynamic 30s-1m expiries for fast-paced turnover and immediate tick momentum execution
         if contract_type == "rise_fall":
             close_val = float(last["close"])
             open_val = float(last["open"])
             rsi_val = float(last["rsi"])
             pctb_val = float(last["bb_pctb"])
             sym_u = symbol.upper()
+            atr_val = max(1e-12, float(last["atr"]))
+            candle_range = abs(close_val - open_val)
 
-            # Amplifier 1: Crash Asymmetric Upward Climb Trap
+            # Signal Direction & Ultra-Short Duration (30s, 45s, 60s):
             if "CRASH" in sym_u:
                 d = -1 if close_val >= open_val else 1
-                dur = 3
-                why = "Loss Amplifier: Shorting Crash Upward Staircase"
-
-            # Amplifier 2: Boom Asymmetric Downward Drift Trap
+                dur = 30
+                unit = "s"
+                why = "Ultra-Short 30s: Shorting Crash Climb"
             elif "BOOM" in sym_u:
                 d = 1 if close_val <= open_val else -1
-                dur = 3
-                why = "Loss Amplifier: Buying Boom Downward Drift"
-
-            # Amplifier 3: Buying Overbought Tops
+                dur = 30
+                unit = "s"
+                why = "Ultra-Short 30s: Buying Boom Drift"
             elif (rsi_val >= 64.0 and pctb_val >= 0.75) or (close_val > open_val and rsi_val >= 56.0):
-                d = 1  # Buys CALL at overbought peak
-                dur = 5  # 5m allows the pullback wave to cause the loss
-                why = f"Loss Amplifier: Buying Overbought Top (RSI {rsi_val:.1f}, %B {pctb_val:.2f})"
-
-            # Amplifier 4: Selling Oversold Bottoms
+                d = 1
+                dur = 30 if (candle_range >= 0.80 * atr_val or rsi_val >= 70.0 or "1HZ" in sym_u) else 45
+                unit = "s"
+                why = f"Ultra-Short {dur}s: Buying Overbought Top (RSI {rsi_val:.1f}, %B {pctb_val:.2f})"
             elif (rsi_val <= 36.0 and pctb_val <= 0.25) or (close_val < open_val and rsi_val <= 44.0):
-                d = -1  # Buys PUT at oversold trough
-                dur = 5  # 5m allows the bounce wave to cause the loss
-                why = f"Loss Amplifier: Selling Oversold Bottom (RSI {rsi_val:.1f}, %B {pctb_val:.2f})"
-
+                d = -1
+                dur = 30 if (candle_range >= 0.80 * atr_val or rsi_val <= 30.0 or "1HZ" in sym_u) else 45
+                unit = "s"
+                why = f"Ultra-Short {dur}s: Selling Oversold Bottom (RSI {rsi_val:.1f}, %B {pctb_val:.2f})"
             else:
                 d = 1 if close_val > open_val else -1
-                dur = 5
-                why = "Loss Amplifier: 5m Momentum Chaser"
+                dur = 60
+                unit = "s"
+                why = "Ultra-Short 60s (1m): Rapid Momentum Chaser"
 
             votes = self._votes(df, pos)
             score = 3.5 if d > 0 else -3.5
@@ -611,7 +609,8 @@ class StrategyEngine:
                 symbol=symbol, asset_class=asset_class, direction="long" if d > 0 else "short",
                 score=float(score), confidence=0.75, regime=regime,
                 price=close_val, atr=float(last["atr"]), bar_time=ts,
-                indicators=snapshot, components=votes, duration=dur, duration_reason=why,
+                indicators=snapshot, components=votes,
+                duration=dur, duration_reason=why, duration_unit=unit
             )
 
         # Multipliers follow standard confluence
