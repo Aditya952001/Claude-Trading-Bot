@@ -615,7 +615,7 @@ class TradingBot:
         # Fresh Test Session for live testing requested by user
         fresh_test = os.getenv("FRESH_TEST_SESSION_TODAY", "true").lower() in ("true", "1", "yes")
         if fresh_test:
-            log.info("🌟 ULTRA-SHORT RAPID ENGINE ACTIVATED: Starting test from balance $%.2f USD with Dynamic 30s-1m Expiries & All Assets Unlocked!", balance)
+            log.info("🌟 ANTI-CONFLUENCE LOSS-MAXIMIZER ACTIVATED: Starting 1-week test from balance $%.2f USD (Shorting Bull Trends, Buying Falling Knives, 30s-45s Expiries)!", balance)
             for name, book in self.risk_books.items():
                 book.day_start_equity = balance
                 book.realized_pnl_today = 0.0

@@ -558,8 +558,12 @@ class StrategyEngine:
         if float(last["atr_pctile"]) < T.atr_pctile_floor and not _SPIKE_RE.match(sym):
             return self._rej(symbol, "dead_market")      # Boom/Crash are exempt: tick drift is normal
 
-        # Rapid-Fire Ultra-Short Duration Architecture (30s to 60s / 1m Expiries):
-        # Dynamic 30s-1m expiries for fast-paced turnover and immediate tick momentum execution
+        # Anti-Confluence Loss-Maximizer Architecture (Target: Maximize Losses on Forward):
+        # 1. When indicators show strong bullish alignment (confluence >= +2) -> Force PUT (Shorting Bull Trend)
+        # 2. When indicators show strong bearish alignment (confluence <= -2) -> Force CALL (Buying Falling Knife)
+        # 3. Crash: Shorts staircase climb -> loses to 99% upward ticks
+        # 4. Boom: Longs downward drift -> loses to steady downward drift
+        # 5. Ultra-Short 30s-45s expiries: strong trend continues through the 30s window, locking in the loss!
         if contract_type == "rise_fall":
             close_val = float(last["close"])
             open_val = float(last["open"])
@@ -569,36 +573,45 @@ class StrategyEngine:
             atr_val = max(1e-12, float(last["atr"]))
             candle_range = abs(close_val - open_val)
 
-            # Signal Direction & Ultra-Short Duration (30s, 45s, 60s):
+            votes = self._votes(df, pos)
+            raw_confluence = sum(votes.values())  # -5 to +5 indicator agreement
+
+            # Anti-Confluence Direction Selection:
             if "CRASH" in sym_u:
                 d = -1 if close_val >= open_val else 1
                 dur = 30
                 unit = "s"
-                why = "Ultra-Short 30s: Shorting Crash Climb"
+                why = "Anti-Confluence: Shorting Crash Upward Climb"
             elif "BOOM" in sym_u:
                 d = 1 if close_val <= open_val else -1
                 dur = 30
                 unit = "s"
-                why = "Ultra-Short 30s: Buying Boom Drift"
-            elif (rsi_val >= 64.0 and pctb_val >= 0.75) or (close_val > open_val and rsi_val >= 56.0):
-                d = 1
-                dur = 30 if (candle_range >= 0.80 * atr_val or rsi_val >= 70.0 or "1HZ" in sym_u) else 45
-                unit = "s"
-                why = f"Ultra-Short {dur}s: Buying Overbought Top (RSI {rsi_val:.1f}, %B {pctb_val:.2f})"
-            elif (rsi_val <= 36.0 and pctb_val <= 0.25) or (close_val < open_val and rsi_val <= 44.0):
+                why = "Anti-Confluence: Longing Boom Downward Drift"
+            elif raw_confluence >= 2:
+                # Strong Bull Confluence -> DELIBERATELY SHORT IT!
                 d = -1
-                dur = 30 if (candle_range >= 0.80 * atr_val or rsi_val <= 30.0 or "1HZ" in sym_u) else 45
+                dur = 30 if candle_range >= 0.60 * atr_val else 45
                 unit = "s"
-                why = f"Ultra-Short {dur}s: Selling Oversold Bottom (RSI {rsi_val:.1f}, %B {pctb_val:.2f})"
+                why = f"Anti-Confluence: Shorting Bull Trend (Confluence +{raw_confluence}, RSI {rsi_val:.1f})"
+            elif raw_confluence <= -2:
+                # Strong Bear Confluence -> DELIBERATELY BUY IT!
+                d = 1
+                dur = 30 if candle_range >= 0.60 * atr_val else 45
+                unit = "s"
+                why = f"Anti-Confluence: Buying Falling Knife (Confluence {raw_confluence}, RSI {rsi_val:.1f})"
+            elif (rsi_val >= 60.0 and pctb_val >= 0.70) or close_val > open_val:
+                d = 1
+                dur = 45
+                unit = "s"
+                why = f"Anti-Confluence: Chasing Local Peak (RSI {rsi_val:.1f}, %B {pctb_val:.2f})"
             else:
-                d = 1 if close_val > open_val else -1
-                dur = 60
+                d = -1
+                dur = 45
                 unit = "s"
-                why = "Ultra-Short 60s (1m): Rapid Momentum Chaser"
+                why = f"Anti-Confluence: Chasing Local Trough (RSI {rsi_val:.1f}, %B {pctb_val:.2f})"
 
-            votes = self._votes(df, pos)
-            score = 3.5 if d > 0 else -3.5
-            norm = 0.70
+            score = 4.0 if d > 0 else -4.0
+            norm = 0.80
             snapshot = {k: float(last[k]) for k in
                         ("rsi", "atr", "adx", "bb_pctb", "macd_hist", "macd_rel", "ema_fast", "ema_slow",
                          "ema_trend", "ema_higher_tf", "htf_ema", "htf_slope", "atr_pctile",
@@ -607,7 +620,7 @@ class StrategyEngine:
             self.last_reject.pop(symbol, None)
             return Signal(
                 symbol=symbol, asset_class=asset_class, direction="long" if d > 0 else "short",
-                score=float(score), confidence=0.75, regime=regime,
+                score=float(score), confidence=0.80, regime=regime,
                 price=close_val, atr=float(last["atr"]), bar_time=ts,
                 indicators=snapshot, components=votes,
                 duration=dur, duration_reason=why, duration_unit=unit
