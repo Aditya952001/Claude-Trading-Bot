@@ -100,8 +100,8 @@ class TradingBot:
         # Adaptive Slot Allocation:
         # Cap max concurrent open positions at 2 to eliminate wave risk and control drawdowns
         is_demo = (cfg.deriv.environment is Environment.DEMO)
-        mult_slots = 5
-        rf_slots = 5
+        mult_slots = 3
+        rf_slots = 3
         mult_risk_cfg = replace(cfg.risk, max_open_positions=mult_slots)
         rf_risk_cfg = replace(cfg.risk, max_open_positions=rf_slots)
 
@@ -615,7 +615,7 @@ class TradingBot:
         # Fresh Test Session for live testing requested by user
         fresh_test = os.getenv("FRESH_TEST_SESSION_TODAY", "true").lower() in ("true", "1", "yes")
         if fresh_test:
-            log.info("🌟 DIRECT FORWARD STRATEGY ACTIVATED: Starting 1-week test from balance $%.2f USD with Direct Signals (NO FLIPPING), All Assets Unlocked, and Profit/Loss Locks Disabled!", balance)
+            log.info("🌟 PURE STRATEGY ENGINE ACTIVATED: Starting test from balance $%.2f USD with Pure Strategy Code (TimeMachine & Gemini Disabled, Fixed Max Open 3)!", balance)
             for name, book in self.risk_books.items():
                 book.day_start_equity = balance
                 book.realized_pnl_today = 0.0
@@ -1124,27 +1124,8 @@ class TradingBot:
         if not orders_to_place:
             return
 
-        # AI Sanity Filter: Gemini Pre-Trade Veto (runs once for the confluent signal)
-        # Advisory by default: its rules were derived from a 65-trade sample with
-        # no out-of-sample edge, and the 429/timeout latency occasionally cost a
-        # valid entry. With GEMINI_VETO_ENABLED=false its opinion is logged only.
-        ind_5m = {"close": sig.indicators.get("close"), "ema50": sig.indicators.get("ema_higher_tf")}
-        ai_reason = "Approved"
-        try:
-            ai_approved, ai_reason = await self.gemini.veto_signal(
-                symbol=symbol, direction=sig.direction, score=sig.score,
-                ind_1m=sig.indicators, ind_5m=ind_5m
-            )
-            if not ai_approved:
-                if self.cfg.gemini_veto_enabled:
-                    log.info("GEMINI AI VETO [%s %s]: %s -> Trade rejected!", symbol, sig.direction, ai_reason)
-                    return
-                log.info("GEMINI AI ADVISORY [%s %s]: %s (veto disabled; continuing)",
-                         symbol, sig.direction, ai_reason)
-            else:
-                log.info("GEMINI AI APPROVED [%s %s]: %s", symbol, sig.direction, ai_reason)
-        except Exception as exc:
-            log.warning("Gemini veto check notice (%s); failing open to allow validated trade", exc)
+        # Gemini AI & Time Machine disabled as requested by user -> Pure Strategy Engine Execution
+        ai_reason = "Pure Strategy Engine (Gemini/TimeMachine disabled)"
 
         # Monte Carlo Pre-Trade Odds Validator (Adapted from day-trader-skill Time Machine)
         # Replays 5,000 forward paths from live candle return distributions before risking capital

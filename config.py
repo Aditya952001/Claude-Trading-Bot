@@ -175,7 +175,7 @@ class RiskConfig:
     target_daily_profit: float = 0.0        # 0 to disable daily profit target
     target_daily_profit_usd: float = 0.0    # 0 to disable daily profit lock (unconstrained trading)
     max_total_open_risk: float = 0.03       # sum of risk across open trades
-    max_open_positions: int = 5             # Inverted Rapid Fire: Max 5 open positions concurrent capacity
+    max_open_positions: int = 3             # Fixed Max 3 open positions concurrent capacity
     max_trades_per_day: int = 500           # High-volume capacity up to 500 trades/day
     max_consecutive_losses: int = 4
     loss_cooldown_minutes: int = 10         # 10m cooldown
@@ -276,10 +276,9 @@ class Config:
     active_hours_ist_start: int = 6   # 06:00 AM IST (Tokyo / Asian market open)
     active_hours_ist_end: int = 22    # 10:30 PM IST (London close & NY afternoon)
 
-    # Time Machine Monte Carlo Validator (Adapted from day-trader-skill)
-    # Replays 5,000 forward paths from live candle return distributions before placing orders
-    timemachine_enabled: bool = True
-    timemachine_alpha_mode: bool = True      # Direct Monte Carlo Alpha generation (bypasses indicator starvation)
+    # Time Machine Monte Carlo Validator (Disabled as requested to execute pure strategy signals)
+    timemachine_enabled: bool = False
+    timemachine_alpha_mode: bool = False
     timemachine_replays: int = 5000
     timemachine_rf_hurdle: float = 0.750     # 75.0% hurdle for high-conviction exhaustion signal generation
     timemachine_mult_min_ev: float = 0.020   # +$0.02 EV per $1.00 staked required for Multipliers
@@ -386,9 +385,9 @@ class Config:
                   in ("true", "1", "yes"),
                   active_hours_ist_start=int(os.getenv("ACTIVE_HOURS_IST_START", "6")),
                   active_hours_ist_end=int(os.getenv("ACTIVE_HOURS_IST_END", "22")),
-                  timemachine_enabled=os.getenv("TIMEMACHINE_ENABLED", "true").lower()
+                  timemachine_enabled=os.getenv("TIMEMACHINE_ENABLED", "false").lower()
                   in ("true", "1", "yes"),
-                  timemachine_alpha_mode=os.getenv("TIMEMACHINE_ALPHA_MODE", "true").lower()
+                  timemachine_alpha_mode=os.getenv("TIMEMACHINE_ALPHA_MODE", "false").lower()
                   in ("true", "1", "yes"),
                   timemachine_replays=int(os.getenv("TIMEMACHINE_REPLAYS", "5000")),
                   timemachine_rf_hurdle=float(os.getenv("TIMEMACHINE_RF_HURDLE", "0.750")),
