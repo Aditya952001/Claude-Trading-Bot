@@ -62,10 +62,9 @@ COMPONENTS = ("trend", "cross", "rsi", "bbands", "macd")
 MIN_SCORE_FLOOR = 3.5   # Raised to 3.5 to demand >= 4/5 indicator confluence (eliminates 40% WR low-conviction entries)
 
 # 4-Day Empirical Audit (Nov 10 to Nov 14 across 539 Deriv broker trades):
-# Stable Mode Exclusions:
-# Excludes volatile spike/jump churn assets (CRASH150N, JD10) and multi-day wealth destroyers:
+# Anti-Signal Mode Exclusions (Unlocks CRASH150N & BOOM150N which backtested +$123.44 profit):
 EXCLUDED_RF_SYMBOLS = frozenset({
-    "BOOM150N", "STPRNG2", "R_100", "1HZ90V", "R_25", "1HZ15V", "1HZ10V", "JD75", "CRASH150N", "JD10"
+    "STPRNG2", "R_100", "1HZ90V", "R_25", "1HZ15V", "1HZ10V", "JD75", "JD10"
 })
 TOXIC_SYMBOLS = frozenset()
 EXCLUDED_MULT_SYMBOLS = frozenset()

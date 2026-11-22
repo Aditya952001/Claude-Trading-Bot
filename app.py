@@ -292,10 +292,25 @@ def get_dashboard_data():
 
     return data
 
+def keep_alive_heartbeat():
+    """Pings the web service every 8 minutes to prevent Render free tier from hibernating overnight."""
+    app_url = os.environ.get("RENDER_EXTERNAL_URL", "https://claude-trading-bot-kc7x.onrender.com")
+    time.sleep(30)
+    while True:
+        try:
+            req = urllib.request.Request(f"{app_url}/?api=status", headers={"User-Agent": "RenderKeepAlive/1.0"})
+            with urllib.request.urlopen(req, timeout=15) as res:
+                _ = res.read(100)
+            log.debug("Keep-alive heartbeat sent to %s", app_url)
+        except Exception as exc:
+            log.debug("Keep-alive heartbeat notice: %s", exc)
+        time.sleep(480) # 8 minutes
+
 # Start bot initially with supervisor watchdog (single launcher)
 if __name__ == "__main__":
     start_bot_process(active_mode)
     threading.Thread(target=bot_supervisor, daemon=True).start()
+    threading.Thread(target=keep_alive_heartbeat, daemon=True).start()
 
 # Web Server (Listens on Render $PORT or standard 7860/10000)
 port = int(os.environ.get("PORT", 7860))
