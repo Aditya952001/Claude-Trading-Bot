@@ -1238,6 +1238,7 @@ class TradingBot:
                 log.info("DEDUP VETO [%s]: Order currently in-flight; skipping duplicate order", o.symbol)
                 continue
 
+            now_ts = time.time()
             self._last_order_time = now_ts
             self._in_flight_orders.add(o.symbol)
             try:
