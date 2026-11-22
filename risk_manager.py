@@ -223,7 +223,7 @@ class RiskManager:
             self.last_close_ts[pos.symbol] = self.clock()
         if pnl < 0:
             self.consecutive_losses += 1
-            if self.consecutive_losses >= self.cfg.max_consecutive_losses:
+            if self.book != "rise_fall" and self.consecutive_losses >= self.cfg.max_consecutive_losses:
                 self.halted_until = self.clock() + self.cfg.loss_cooldown_minutes * 60
                 log.warning("%d consecutive losses -> trading halted for %d min",
                             self.consecutive_losses, self.cfg.loss_cooldown_minutes)
@@ -390,7 +390,7 @@ class RiskManager:
         if self.daily_target_profit_hit():
             veto.append(f"daily profit target hit (+{self.realized_pnl_today:.2f} of "
                         f"+{self.cfg.target_daily_profit * self.day_start_equity:.2f})")
-        if self.halted_until > now:
+        if self.book != "rise_fall" and self.halted_until > now:
             veto.append(f"loss-streak cooldown until {datetime.fromtimestamp(self.halted_until, tz=timezone.utc):%H:%M}Z")
         elif self.halted_until > 0:
             self.halted_until = 0.0
@@ -401,14 +401,11 @@ class RiskManager:
             veto.append(f"max trades per day reached ({self.trades_today}/{self.dynamic_max_trades()})")
         if len(self.open_positions) >= self.max_positions:
             veto.append("max open positions reached")
-        same_dir = sum(1 for p in self.open_positions.values() if getattr(p, "direction", "") == intent.direction)
-        if same_dir >= 3:
-            veto.append(f"directional wave guard: max 3 {intent.direction.upper()} positions already open")
         ctype = getattr(intent, "contract_type", "multiplier")
         if any(p.symbol == intent.symbol and getattr(p, "contract_type", "multiplier") == ctype for p in self.open_positions.values()):
             veto.append(f"{ctype} position already open on symbol")
-        cooldown = self.cfg.symbol_cooldown_bars * intent.granularity
-        if now - self.last_close_ts.get(intent.symbol, 0) < cooldown:
+        cooldown = self.cfg.symbol_cooldown_bars * intent.granularity if ctype != "rise_fall" else 0
+        if cooldown > 0 and now - self.last_close_ts.get(intent.symbol, 0) < cooldown:
             veto.append("symbol cooldown after last close")
 
         # ---- AI Dynamic Asset Filter & Pruner (Net-Loss-Only Fast 2-Strike Protection) ----

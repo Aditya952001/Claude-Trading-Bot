@@ -176,10 +176,10 @@ class RiskConfig:
     target_daily_profit_usd: float = 0.0    # 0 to disable daily profit lock (unconstrained trading)
     max_total_open_risk: float = 0.03       # sum of risk across open trades
     max_open_positions: int = 3             # Fixed Max 3 open positions concurrent capacity
-    max_trades_per_day: int = 500           # High-volume capacity up to 500 trades/day
-    max_consecutive_losses: int = 4
-    loss_cooldown_minutes: int = 10         # 10m cooldown
-    symbol_cooldown_bars: int = 1           # 1 bar (60s) symbol cooldown for rapid re-entry
+    max_trades_per_day: int = 1000          # Unconstrained rapid volume up to 1,000 trades/day
+    max_consecutive_losses: int = 999       # Disabled: Never halt on consecutive losses
+    loss_cooldown_minutes: int = 0          # Disabled: 0m cooldown
+    symbol_cooldown_bars: int = 0           # 0 cooldown: Immediate re-entry allowed
     sl_atr_mult: float = 1.5                # stop distance = ATR * this
     reward_risk: float = 2.0                # take-profit = stop * this
     min_confidence: float = 0.60
