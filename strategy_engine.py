@@ -570,8 +570,22 @@ class StrategyEngine:
             votes = self._votes(df, pos)
             score = 3.5 if d > 0 else -3.5
             norm = 0.70
-            dur = 2 if "CRASH" in sym else 3
-            why = "Rapid-Fire Momentum Chaser (Target: Rapid Loss-Maker)"
+            # Dynamic Expiry between 1m, 2m, and 3m:
+            # 1m: Fast 1s Volatilities (1HZ*V) or large momentum burst (range >= 0.8 * ATR or extreme RSI)
+            # 2m: Crash/Boom spike indices (CRASH*, BOOM*) or medium momentum
+            # 3m: Step Indices (stpRNG*) and continuous Volatility indices (R_*)
+            atr_val = max(1e-12, float(last["atr"]))
+            candle_range = abs(close_val - open_val)
+            if "1HZ" in sym or candle_range >= 0.80 * atr_val or rsi_val >= 70.0 or rsi_val <= 30.0:
+                dur = 1
+                why = f"Dynamic 1m: Fast Momentum Burst (Range {candle_range/atr_val:.2f} ATR, RSI {rsi_val:.1f})"
+            elif "CRASH" in sym or "BOOM" in sym or candle_range >= 0.45 * atr_val:
+                dur = 2
+                why = f"Dynamic 2m: Asymmetric Spike Drift (Range {candle_range/atr_val:.2f} ATR)"
+            else:
+                dur = 3
+                why = f"Dynamic 3m: Standard Momentum Step (RSI {rsi_val:.1f})"
+
             snapshot = {k: float(last[k]) for k in
                         ("rsi", "atr", "adx", "bb_pctb", "macd_hist", "macd_rel", "ema_fast", "ema_slow",
                          "ema_trend", "ema_higher_tf", "htf_ema", "htf_slope", "atr_pctile",
