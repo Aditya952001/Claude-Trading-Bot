@@ -292,8 +292,8 @@ class RiskManager:
                 self.realized_pnl_today >= self.cfg.target_daily_profit * self.day_start_equity)
 
     def dynamic_max_trades(self) -> int:
-        # Rapid-Fire Mode: High-volume trading capacity up to 500+ trades
-        base_cap = int(getattr(self.cfg, "max_trades_per_day", 500) or 500)
+        # High-volume trading capacity up to 5,000 trades/day
+        base_cap = int(getattr(self.cfg, "max_trades_per_day", 5000) or 5000)
         peak = self.peak_realized_pnl_today
         if peak >= 50.00:
             return base_cap + 200
