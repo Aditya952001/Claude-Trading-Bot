@@ -615,7 +615,7 @@ class TradingBot:
         # Fresh Test Session for live testing requested by user
         fresh_test = os.getenv("FRESH_TEST_SESSION_TODAY", "true").lower() in ("true", "1", "yes")
         if fresh_test:
-            log.info("🌟 UNCONSTRAINED RAPID-FIRE FORWARD ENGINE ACTIVATED: Starting test from balance $%.2f USD with Zero Halting (All Cooldowns, Wave Guards & Halts Disabled)!", balance)
+            log.info("🌟 ENGINEERED LOSS-MAKER ACTIVATED: Starting 1-week test from balance $%.2f USD with 4 Loss Amplifiers (Buying Tops, Selling Bottoms, Counter-Drift Spikes, 5m Expiries)!", balance)
             for name, book in self.risk_books.items():
                 book.day_start_equity = balance
                 book.realized_pnl_today = 0.0

@@ -557,35 +557,50 @@ class StrategyEngine:
         if float(last["atr_pctile"]) < T.atr_pctile_floor and not _SPIKE_RE.match(sym):
             return self._rej(symbol, "dead_market")      # Boom/Crash are exempt: tick drift is normal
 
-        # Rapid-Fire Forward Momentum Chaser (Target: Rapid Loss-Maker for 1-Week Test):
-        # Systematically buys overbought tops on green candles & sells oversold bottoms on red candles
+        # Engineered Loss-Making Architecture (Target: Maximize Losses for 1-Week Test):
+        # 1. Shorts Crash staircase climb (Crash ticks up 99% of seconds -> 75-80% loss rate)
+        # 2. Longs Boom downward drift (Boom drifts down between spikes -> 70-75% loss rate)
+        # 3. Buys overbought tops (RSI >= 58-64 & %B >= 0.75) and sells oversold bottoms (RSI <= 36-42 & %B <= 0.25)
+        # 4. Uses 5m duration to allow the mean-reversion pullback to completely reverse the trade
         if contract_type == "rise_fall":
             close_val = float(last["close"])
             open_val = float(last["open"])
             rsi_val = float(last["rsi"])
-            if close_val > open_val or rsi_val >= 50.0:
-                d = 1  # Chases green candle -> buys CALL at peak
+            pctb_val = float(last["bb_pctb"])
+            sym_u = symbol.upper()
+
+            # Amplifier 1: Crash Asymmetric Upward Climb Trap
+            if "CRASH" in sym_u:
+                d = -1 if close_val >= open_val else 1
+                dur = 3
+                why = "Loss Amplifier: Shorting Crash Upward Staircase"
+
+            # Amplifier 2: Boom Asymmetric Downward Drift Trap
+            elif "BOOM" in sym_u:
+                d = 1 if close_val <= open_val else -1
+                dur = 3
+                why = "Loss Amplifier: Buying Boom Downward Drift"
+
+            # Amplifier 3: Buying Overbought Tops
+            elif (rsi_val >= 64.0 and pctb_val >= 0.75) or (close_val > open_val and rsi_val >= 56.0):
+                d = 1  # Buys CALL at overbought peak
+                dur = 5  # 5m allows the pullback wave to cause the loss
+                why = f"Loss Amplifier: Buying Overbought Top (RSI {rsi_val:.1f}, %B {pctb_val:.2f})"
+
+            # Amplifier 4: Selling Oversold Bottoms
+            elif (rsi_val <= 36.0 and pctb_val <= 0.25) or (close_val < open_val and rsi_val <= 44.0):
+                d = -1  # Buys PUT at oversold trough
+                dur = 5  # 5m allows the bounce wave to cause the loss
+                why = f"Loss Amplifier: Selling Oversold Bottom (RSI {rsi_val:.1f}, %B {pctb_val:.2f})"
+
             else:
-                d = -1  # Chases red candle -> buys PUT at trough
+                d = 1 if close_val > open_val else -1
+                dur = 5
+                why = "Loss Amplifier: 5m Momentum Chaser"
+
             votes = self._votes(df, pos)
             score = 3.5 if d > 0 else -3.5
             norm = 0.70
-            # Dynamic Expiry between 1m, 2m, and 3m:
-            # 1m: Fast 1s Volatilities (1HZ*V) or large momentum burst (range >= 0.8 * ATR or extreme RSI)
-            # 2m: Crash/Boom spike indices (CRASH*, BOOM*) or medium momentum
-            # 3m: Step Indices (stpRNG*) and continuous Volatility indices (R_*)
-            atr_val = max(1e-12, float(last["atr"]))
-            candle_range = abs(close_val - open_val)
-            if "1HZ" in sym or candle_range >= 0.80 * atr_val or rsi_val >= 70.0 or rsi_val <= 30.0:
-                dur = 1
-                why = f"Dynamic 1m: Fast Momentum Burst (Range {candle_range/atr_val:.2f} ATR, RSI {rsi_val:.1f})"
-            elif "CRASH" in sym or "BOOM" in sym or candle_range >= 0.45 * atr_val:
-                dur = 2
-                why = f"Dynamic 2m: Asymmetric Spike Drift (Range {candle_range/atr_val:.2f} ATR)"
-            else:
-                dur = 3
-                why = f"Dynamic 3m: Standard Momentum Step (RSI {rsi_val:.1f})"
-
             snapshot = {k: float(last[k]) for k in
                         ("rsi", "atr", "adx", "bb_pctb", "macd_hist", "macd_rel", "ema_fast", "ema_slow",
                          "ema_trend", "ema_higher_tf", "htf_ema", "htf_slope", "atr_pctile",
