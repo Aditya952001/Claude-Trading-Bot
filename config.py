@@ -170,10 +170,10 @@ class StrategyConfig:
 @dataclass(frozen=True)
 class RiskConfig:
     max_risk_per_trade: float = 0.01        # 1% of equity risked per trade
-    max_daily_drawdown: float = 0.03        # halt for the day at -3% realized loss
-    max_daily_loss_usd: float = 4.00        # Hard dollar daily loss stop (halts trading immediately at -$4.00 loss!)
-    target_daily_profit: float = 0.05       # halt for the day at +5% realized profit (0 to disable)
-    target_daily_profit_usd: float = 6.00   # Bank-and-walk profit target (banks +$6.00 profit and shuts down!)
+    max_daily_drawdown: float = 0.0         # 0 to disable daily drawdown halt
+    max_daily_loss_usd: float = 0.0         # 0 to disable daily loss stop (unconstrained trading)
+    target_daily_profit: float = 0.0        # 0 to disable daily profit target
+    target_daily_profit_usd: float = 0.0    # 0 to disable daily profit lock (unconstrained trading)
     max_total_open_risk: float = 0.03       # sum of risk across open trades
     max_open_positions: int = 5             # Inverted Rapid Fire: Max 5 open positions concurrent capacity
     max_trades_per_day: int = 500           # High-volume capacity up to 500 trades/day

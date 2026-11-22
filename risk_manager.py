@@ -257,26 +257,24 @@ class RiskManager:
         return os.path.exists(self.cfg.kill_switch_file)
 
     def daily_limit_hit(self) -> bool:
-        max_loss_usd = float(getattr(self.cfg, "max_daily_loss_usd", 4.0) or 4.0)
+        max_loss_usd = float(getattr(self.cfg, "max_daily_loss_usd", 0.0) or 0.0)
         if max_loss_usd > 0 and self.realized_pnl_today <= -max_loss_usd:
             log.warning("CIRCUIT BREAKER: Hard daily loss limit reached (-$%.2f <= -$%.2f) -> Halting all trading for the day!",
                         abs(self.realized_pnl_today), max_loss_usd)
             return True
-        return (self.day_start_equity > 0 and
-                self.realized_pnl_today <= -self.max_dd * self.day_start_equity)
+        if self.max_dd > 0 and self.day_start_equity > 0:
+            return self.realized_pnl_today <= -self.max_dd * self.day_start_equity
+        return False
 
     def daily_target_profit_hit(self) -> bool:
-        # Smart Continuous Stepped Trailing Profit Lock
-        # Unlocks trading beyond fixed $6, ratcheting locked cash floors dynamically:
-        #   Peak >= $6.00  -> Floor = $4.50 (Guarantees +$4.50 cash, allows running to $8+)
-        #   Peak >= $8.00  -> Floor = $6.50 (Guarantees +$6.50 cash, allows running to $10+)
-        #   Peak >= $10.00 -> Floor = $8.50 (Guarantees +$8.50 cash, allows running to $12+)
-        #   Peak >= $12.00 -> Floor = $10.50 (Guarantees +$10.50 cash, allows running to $14+)
-        #   Peak >= $14.00+ -> Floor = max(10.50, round(peak * 0.80, 2)) (Trails 80% of peak indefinitely!)
+        target_profit_usd = float(getattr(self.cfg, "target_daily_profit_usd", 0.0) or 0.0)
+        if target_profit_usd <= 0 and self.cfg.target_daily_profit <= 0:
+            return False  # Profit lock disabled as requested
+
         peak = self.peak_realized_pnl_today
         current = self.realized_pnl_today
 
-        if peak >= 6.00:
+        if target_profit_usd > 0 and peak >= target_profit_usd:
             if peak >= 14.00:
                 floor = max(10.50, round(peak * 0.80, 2))
             else:

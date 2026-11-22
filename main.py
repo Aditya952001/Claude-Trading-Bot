@@ -615,7 +615,7 @@ class TradingBot:
         # Fresh Test Session for live testing requested by user
         fresh_test = os.getenv("FRESH_TEST_SESSION_TODAY", "true").lower() in ("true", "1", "yes")
         if fresh_test:
-            log.info("🌟 FRESH TEST SESSION ACTIVATED: Starting test from balance $%.2f USD with Inverted Anti-Signal Engine (63.2%% Backtested WR) & Keep-Alive 24/7!", balance)
+            log.info("🌟 DIRECT FORWARD STRATEGY ACTIVATED: Starting 1-week test from balance $%.2f USD with Direct Signals (NO FLIPPING), All Assets Unlocked, and Profit/Loss Locks Disabled!", balance)
             for name, book in self.risk_books.items():
                 book.day_start_equity = balance
                 book.realized_pnl_today = 0.0
@@ -1197,10 +1197,9 @@ class TradingBot:
             if not orders_to_place:
                 return
 
-        # REVERSE SIGNAL TRADING WITH TWO-WAY DYNAMIC CRASH LOGIC & ASSET-MATCHED DURATIONS:
-        # Fades exhaustion on Synthetics, but rides Crash 75% Win Rate Staircase Climbs as CALLs
-        # and captures 400% Crash Drops as 2m PUTs!
-        reverse_trading = os.getenv("REVERSE_SIGNAL_TRADING", "true").lower() in ("true", "1", "yes")
+        # DIRECT STRATEGY SIGNAL EXECUTION:
+        # Follows signals directly (CALL -> CALL, PUT -> PUT) without flipping
+        reverse_trading = os.getenv("REVERSE_SIGNAL_TRADING", "false").lower() in ("true", "1", "yes")
         if reverse_trading:
             reversed_orders = []
             for o in orders_to_place:
@@ -1291,7 +1290,7 @@ class TradingBot:
                 cid = int(buy["contract_id"])
                 rf_dur_str = f"{o.duration}{o.duration_unit}" if hasattr(o, "duration") and o.duration else "N/A"
                 rf_reason = getattr(sig, "duration_reason", "Dynamic")
-                rev_tag = " [CONTRARIAN REVERSED]" if reverse_trading and o.contract_type == "rise_fall" else ""
+                rev_tag = " [CONTRARIAN REVERSED]" if reverse_trading and o.contract_type == "rise_fall" else " [DIRECT SIGNAL]"
                 open_card = (
                     f"\n╔════════════════════════════════════════════════════════════════════════╗\n"
                     f"║  🚀 TRADE OPENED [{o.contract_type.upper()}]{rev_tag}\n"
