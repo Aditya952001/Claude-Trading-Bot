@@ -557,7 +557,35 @@ class StrategyEngine:
         if float(last["atr_pctile"]) < T.atr_pctile_floor and not _SPIKE_RE.match(sym):
             return self._rej(symbol, "dead_market")      # Boom/Crash are exempt: tick drift is normal
 
-        # confluence score on the NORMALISED scale, so learned weights cannot make it unreachable
+        # Rapid-Fire Forward Momentum Chaser (Target: Rapid Loss-Maker for 1-Week Test):
+        # Systematically buys overbought tops on green candles & sells oversold bottoms on red candles
+        if contract_type == "rise_fall":
+            close_val = float(last["close"])
+            open_val = float(last["open"])
+            rsi_val = float(last["rsi"])
+            if close_val > open_val or rsi_val >= 50.0:
+                d = 1  # Chases green candle -> buys CALL at peak
+            else:
+                d = -1  # Chases red candle -> buys PUT at trough
+            votes = self._votes(df, pos)
+            score = 3.5 if d > 0 else -3.5
+            norm = 0.70
+            dur = 2 if "CRASH" in sym else 3
+            why = "Rapid-Fire Momentum Chaser (Target: Rapid Loss-Maker)"
+            snapshot = {k: float(last[k]) for k in
+                        ("rsi", "atr", "adx", "bb_pctb", "macd_hist", "macd_rel", "ema_fast", "ema_slow",
+                         "ema_trend", "ema_higher_tf", "htf_ema", "htf_slope", "atr_pctile",
+                         "ext_trend_z", "body_ratio", "clv")}
+            snapshot["close"] = close_val
+            self.last_reject.pop(symbol, None)
+            return Signal(
+                symbol=symbol, asset_class=asset_class, direction="long" if d > 0 else "short",
+                score=float(score), confidence=0.75, regime=regime,
+                price=close_val, atr=float(last["atr"]), bar_time=ts,
+                indicators=snapshot, components=votes, duration=dur, duration_reason=why,
+            )
+
+        # Multipliers follow standard confluence
         votes = self._votes(df, pos)
         w = params.component_weights
         score = sum(w.get(k, 1.0) * v for k, v in votes.items())

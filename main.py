@@ -615,7 +615,7 @@ class TradingBot:
         # Fresh Test Session for live testing requested by user
         fresh_test = os.getenv("FRESH_TEST_SESSION_TODAY", "true").lower() in ("true", "1", "yes")
         if fresh_test:
-            log.info("🌟 PURE STRATEGY ENGINE ACTIVATED: Starting test from balance $%.2f USD with Pure Strategy Code (TimeMachine & Gemini Disabled, Fixed Max Open 3)!", balance)
+            log.info("🌟 RAPID-FIRE FORWARD ENGINE ACTIVATED: Starting test from balance $%.2f USD with Rapid-Fire Forward Momentum Chaser (Target: Consistent Loss-Maker for 1-Week Test)!", balance)
             for name, book in self.risk_books.items():
                 book.day_start_equity = balance
                 book.realized_pnl_today = 0.0
@@ -1242,15 +1242,14 @@ class TradingBot:
             # Never allow more than 2 open positions in the same direction across the portfolio!
             # Eliminates clustered wave losses (e.g. 5 simultaneous shorts during an upward surge)
             open_same_dir = sum(1 for t in self._active_trackers.values() if getattr(t, "direction", "") == o.direction and not t.selling)
-            if open_same_dir >= 2:
-                log.info("WAVE GUARD VETO [%s %s]: Max 2 %s positions already open; skipping correlated trade to protect capital",
+            if open_same_dir >= 3:
+                log.info("WAVE GUARD VETO [%s %s]: Max 3 %s positions already open",
                          o.symbol, o.direction.upper(), o.direction.upper())
                 continue
 
             now_ts = time.time()
-            if hasattr(self, "_last_order_time") and (now_ts - self._last_order_time < 35.0):
-                log.info("PACING VETO [%s]: Spacing out trade entries (%.0fs < 35s spacing) to eliminate clustered wave risk",
-                         o.symbol, now_ts - self._last_order_time)
+            if hasattr(self, "_last_order_time") and (now_ts - self._last_order_time < 2.0):
+                log.info("PACING VETO [%s]: Spacing out rapid burst orders (< 2s spacing)", o.symbol)
                 continue
             self._last_order_time = now_ts
             self._in_flight_orders.add(o.symbol)

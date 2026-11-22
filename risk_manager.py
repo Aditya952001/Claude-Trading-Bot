@@ -402,8 +402,8 @@ class RiskManager:
         if len(self.open_positions) >= self.max_positions:
             veto.append("max open positions reached")
         same_dir = sum(1 for p in self.open_positions.values() if getattr(p, "direction", "") == intent.direction)
-        if same_dir >= 2:
-            veto.append(f"directional wave guard: max 2 {intent.direction.upper()} positions already open")
+        if same_dir >= 3:
+            veto.append(f"directional wave guard: max 3 {intent.direction.upper()} positions already open")
         ctype = getattr(intent, "contract_type", "multiplier")
         if any(p.symbol == intent.symbol and getattr(p, "contract_type", "multiplier") == ctype for p in self.open_positions.values()):
             veto.append(f"{ctype} position already open on symbol")
@@ -413,7 +413,7 @@ class RiskManager:
 
         # ---- AI Dynamic Asset Filter & Pruner (Net-Loss-Only Fast 2-Strike Protection) ----
         # Dynamically evaluates symbol performance in the live SQLite journal across both books
-        if self.store and hasattr(self.store, "get_symbol_stats"):
+        if ctype != "rise_fall" and self.store and hasattr(self.store, "get_symbol_stats"):
             stats = self.store.get_symbol_stats(intent.symbol, limit=15)
             last_loss_time = self.last_close_ts.get(intent.symbol, 0)
             net_pnl = float(stats.get("net_pnl", 0.0) or 0.0)
