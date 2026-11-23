@@ -521,10 +521,19 @@ class TradingBot:
                 cid = c.get("contract_id")
                 if not cid or cid in known_cids:
                     continue
-                known_cids.add(cid)
-                sym = c.get("underlying_symbol", "")
+                p_time = float(c.get("purchase_time", time.time()))
+                exp_time = float(c.get("expiry_time", 0.0))
                 ctype_raw = c.get("contract_type", "")
                 ctype = "rise_fall" if ctype_raw in ("CALL", "PUT") else "multiplier"
+
+                # Reject stale broker contracts that expired hours ago:
+                if (ctype == "rise_fall" and (now_ts - p_time > 600.0 or (exp_time > 0 and now_ts >= exp_time))):
+                    log.info("Ignoring expired stale broker contract %s on %s (purchased %.0fm ago)",
+                             cid, c.get("underlying_symbol"), (now_ts - p_time) / 60.0)
+                    continue
+
+                known_cids.add(cid)
+                sym = c.get("underlying_symbol", "")
                 direction = "long" if "UP" in ctype_raw or ctype_raw == "CALL" else "short"
                 stake = float(c.get("buy_price", 1.0))
 
