@@ -259,8 +259,8 @@ def get_dashboard_data():
             data["mult_pnl"] = round(float(row['mult_pnl'] or 0.0), 2)
             data["mult_wr"] = round((mult_wins / mult_total * 100.0), 1) if mult_total > 0 else 0.0
 
-        # 2. Open Trades query (live contracts)
-        q_open = "SELECT * FROM trades WHERE status = 'open' OR pnl IS NULL ORDER BY id DESC LIMIT 10"
+        # 2. Open Trades query (live contracts - ignores stale rows older than 10m)
+        q_open = "SELECT * FROM trades WHERE (status = 'open' OR pnl IS NULL) AND entry_time >= (strftime('%s', 'now') - 600) ORDER BY id DESC LIMIT 10"
         open_rows = cur.execute(q_open).fetchall()
         open_list = []
         for r in open_rows:

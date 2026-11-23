@@ -579,9 +579,9 @@ class StrategyEngine:
             # Anti-Confluence Direction Selection:
             if "CRASH" in sym_u:
                 d = -1 if close_val >= open_val else 1
-                dur = 30
+                dur = 120 if "600" in sym_u else 30
                 unit = "s"
-                why = "Anti-Confluence: Shorting Crash Upward Climb"
+                why = f"Anti-Confluence: Shorting Crash Upward Climb ({dur}s)"
             elif "BOOM" in sym_u:
                 d = 1 if close_val <= open_val else -1
                 dur = 30

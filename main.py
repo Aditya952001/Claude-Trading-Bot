@@ -474,10 +474,26 @@ class TradingBot:
         reconciling both local store and live broker portfolio.
         """
         known_cids = set()
+        now_ts = time.time()
         for t in self.store.open_trades():
             cid = t["contract_id"]
-            known_cids.add(cid)
+            en_t = float(t.get("entry_time") or 0.0)
             ctype = t.get("contract_type", "multiplier") or "multiplier"
+
+            # Auto-purge stale orphaned contracts that expired on broker hours ago:
+            # Rise/Fall contracts older than 10m (or Multipliers older than 2h) are closed!
+            if (ctype == "rise_fall" and (now_ts - en_t > 600.0)) or (ctype == "multiplier" and (now_ts - en_t > 7200.0)):
+                log.info("Closing stale orphaned trade %s (%s, age %.0fm) from SQLite memory store",
+                         cid, t.get("symbol"), (now_ts - en_t) / 60.0)
+                self.store.log_close_trade(
+                    contract_id=cid,
+                    exit_price=float(t.get("entry_price") or 0.0),
+                    pnl=0.0,
+                    exit_time=en_t + 180.0
+                )
+                continue
+
+            known_cids.add(cid)
             self._book_for(ctype).open_positions[cid] = OpenPosition(
                 cid, t["symbol"], t["risk_amount"], t["stake"], ctype)
             if self.cfg.trade_mode is TradeMode.HYBRID:
@@ -1347,7 +1363,7 @@ class TradingBot:
                 poc_res = await self.client._request({"proposal_open_contract": 1, "contract_id": cid})
                 await self._on_contract_update(cid, poc_res)
                 poc = poc_res.get("proposal_open_contract", {})
-                if poc.get("is_sold"):
+                if poc.get("is_sold") or poc.get("is_expired") or (str(poc.get("status", "")).lower() in ("won", "lost", "sold")):
                     break
             except Exception as exc:
                 log.debug("Poll contract %s: %s", cid, exc)
@@ -1439,8 +1455,9 @@ class TradingBot:
             if cid in self._active_trackers:
                 self._active_trackers[cid].entry_price = float(entry)
 
-        # Active trade live real-time AI profit & loss evaluation on every tick
-        if not poc.get("is_sold"):
+        # Check if contract has settled/expired or sold
+        is_settled = bool(poc.get("is_sold")) or bool(poc.get("is_expired")) or (str(poc.get("status", "")).lower() in ("won", "lost", "sold"))
+        if not is_settled:
             profit = float(poc.get("profit", 0.0))
             tracker = self._active_trackers.get(cid)
             if tracker and not tracker.selling:
