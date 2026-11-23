@@ -581,35 +581,50 @@ class TradingBot:
         """Reconciles closed contracts from Deriv profit table with pagination.
         Ensures 100% of today's trades and PnL survive container restarts."""
         try:
-            all_txs = []
-            offset = 0
             ist = timezone(timedelta(hours=5, minutes=30))
             now_ist = datetime.now(timezone.utc).astimezone(ist)
-            today_start = now_ist.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc).timestamp()
+            today_start = int(now_ist.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc).timestamp())
 
+            current_date_to = None
+            total_synced = 0
             while True:
-                res = await self.client.request({
+                req = {
                     "profit_table": 1,
                     "description": 1,
                     "limit": 100,
-                    "offset": offset,
-                    "sort": "DESC"
-                })
+                    "sort": "DESC",
+                    "date_from": today_start,
+                }
+                if current_date_to is not None:
+                    req["date_to"] = current_date_to
+
+                try:
+                    res = await self.client.request(req)
+                except Exception as req_exc:
+                    log.warning("Broker trade sync batch notice: %s", req_exc)
+                    break
+
                 txs = res.get("profit_table", {}).get("transactions", [])
                 if not txs:
                     break
-                all_txs.extend(txs)
-                # If oldest transaction in this batch was purchased before today's start, we have fetched all of today!
-                if float(txs[-1].get("purchase_time", 0)) < today_start:
-                    break
-                if len(txs) < 100:
-                    break
-                offset += len(txs)
 
-            if all_txs:
-                count = self.store.sync_broker_transactions(all_txs)
-                log.info("Broker trade sync: Reconciled %d closed contracts from Deriv profit table (Total fetched: %d)",
-                         count, len(all_txs))
+                # Save each batch immediately into SQLite so progress is never lost
+                ins = self.store.sync_broker_transactions(txs)
+                total_synced += ins
+
+                oldest_time = int(txs[-1].get("purchase_time", 0))
+                if oldest_time <= today_start or len(txs) < 100:
+                    break
+
+                # On periodic syncs, if no new trades were inserted in this batch, we are already caught up
+                if ins == 0 and total_synced > 0:
+                    break
+
+                current_date_to = oldest_time - 1
+                await asyncio.sleep(0.35)
+
+            if total_synced > 0:
+                log.info("Broker trade sync: Reconciled %d closed contracts from Deriv profit table for today", total_synced)
         except Exception as exc:
             log.warning("Broker trade sync skipped: %s", exc)
 
@@ -637,8 +652,8 @@ class TradingBot:
         await self._recover_open_trades()
         await self._sync_recent_broker_trades()
 
-        # Fresh Test Session for live testing requested by user
-        fresh_test = os.getenv("FRESH_TEST_SESSION_TODAY", "true").lower() in ("true", "1", "yes")
+        # Reconcile full day risk ledger from broker database (full day record preserved)
+        fresh_test = os.getenv("FRESH_TEST_SESSION_TODAY", "false").lower() in ("true", "1", "yes")
         if fresh_test:
             log.info("🌟 ANTI-CONFLUENCE LOSS-MAXIMIZER ACTIVATED: Starting 1-week test from balance $%.2f USD (Shorting Bull Trends, Buying Falling Knives, 30s-45s Expiries)!", balance)
             for name, book in self.risk_books.items():
@@ -1873,7 +1888,7 @@ class TradingBot:
                         sync_bal = await self.client.get_balance()
                         if self.store and hasattr(self.store, "set_kv"):
                             self.store.set_kv("account_balance", f"{sync_bal:,.2f} USD")
-                        fresh_test = os.getenv("FRESH_TEST_SESSION_TODAY", "true").lower() in ("true", "1", "yes")
+                        fresh_test = os.getenv("FRESH_TEST_SESSION_TODAY", "false").lower() in ("true", "1", "yes")
                         if not fresh_test and self.store and hasattr(self.store, "get_day_stats"):
                             today_stats = self.store.get_day_stats(0, "entry")
                             today_pnl = float(today_stats.get("pnl", 0.0) or 0.0)

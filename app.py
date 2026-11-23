@@ -118,9 +118,9 @@ def get_dashboard_data():
     IST = timezone(timedelta(hours=5, minutes=30))
     now_ist = datetime.now(timezone.utc).astimezone(IST)
     midnight_ist_epoch = now_ist.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc).timestamp()
-    # Reset dashboard cutoff: Track Reverse Trading session (from 11:38 AM IST onwards, epoch 1795068480.0)
-    session_reset_epoch = float(os.getenv("DASHBOARD_RESET_EPOCH", "1795068480.0") or "1795068480.0")
-    today_start_epoch = max(midnight_ist_epoch, session_reset_epoch)
+    # Full day IST tracking: from 00:00:00 IST midnight of today onwards (full day record preserved)
+    session_reset_epoch = float(os.getenv("DASHBOARD_RESET_EPOCH", "0.0") or "0.0")
+    today_start_epoch = max(midnight_ist_epoch, session_reset_epoch) if session_reset_epoch > midnight_ist_epoch else midnight_ist_epoch
 
     data = {
         "ist_time": now_ist.strftime("%H:%M:%S IST"),

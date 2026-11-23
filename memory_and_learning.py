@@ -390,7 +390,7 @@ class MemoryStore:
         time_col = "entry_time" if basis == "entry" else "COALESCE(exit_time, entry_time)"
         min_epoch_clause = ""
         if offset == 0:
-            min_epoch = float(os.getenv("DASHBOARD_RESET_EPOCH", "1795068480.0") or "1795068480.0")
+            min_epoch = float(os.getenv("DASHBOARD_RESET_EPOCH", "0.0") or "0.0")
             if min_epoch > 0:
                 min_epoch_clause = f"AND {time_col} >= {min_epoch}"
         with self._lock:
