@@ -584,24 +584,21 @@ class StrategyEngine:
             raw_confluence = sum(votes.values())  # -5 to +5 indicator agreement
 
             # High-Expectancy Mean Reversion Rule:
-            # When candle is overbought or at/above local mean (RSI >= 48.0 or %B >= 0.50), take 60s PUT
-            if rsi_val >= 48.0 or pctb_val >= 0.50 or close_val >= open_val:
+            # 1. When candle is overbought or at/above local mean (RSI >= 48.0 or %B >= 0.50), take 60s PUT
+            if rsi_val >= 48.0 or pctb_val >= 0.50 or (close_val >= open_val and rsi_val >= 42.0):
                 d = -1
                 dur = 60
                 unit = "s"
                 why = f"High-Payout Mean Reversion: Shorting Overbought Exhaustion (RSI {rsi_val:.1f}, %B {pctb_val:.2f}, 60s)"
+            elif rsi_val <= 38.0 and pctb_val <= 0.25 and raw_confluence >= 1:
+                # 2. Deeply oversold with bullish confluence -> take 60s CALL bounce
+                d = 1
+                dur = 60
+                unit = "s"
+                why = f"Oversold Bounce: Buying Local Trough (RSI {rsi_val:.1f}, %B {pctb_val:.2f}, 60s)"
             else:
-                # If deeply oversold (RSI <= 38 and %B <= 0.25) with bullish confluence, take 60s CALL bounce
-                if rsi_val <= 38.0 and pctb_val <= 0.25 and raw_confluence >= 1:
-                    d = 1
-                    dur = 60
-                    unit = "s"
-                    why = f"Oversold Bounce: Buying Local Trough (RSI {rsi_val:.1f}, %B {pctb_val:.2f}, 60s)"
-                else:
-                    d = -1
-                    dur = 60
-                    unit = "s"
-                    why = f"Structural Reversion: Fading Upper Drift (RSI {rsi_val:.1f}, 60s)"
+                # Strict discipline: NEVER short an oversold market (RSI < 42)! Wait for high-probability exhaustion!
+                return self._rej(symbol, f"no_reversion_setup (RSI {rsi_val:.1f}, %B {pctb_val:.2f})")
 
             score = 4.0 if d > 0 else -4.0
             norm = 0.80
