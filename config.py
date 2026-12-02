@@ -307,7 +307,10 @@ class Config:
     # --- Multi-Strategy Framework (10-Day Continuous Audit Optimized) ---
     multi_strategy_enabled: bool = True
     multi_strategy_sunday_pause: bool = True
-    multi_strategy_open_bell_pause: bool = True   # Pause 15:00-16:00 IST open bell chop
+    multi_strategy_open_bell_pause: bool = True
+    hybrid_signal_priority: str = "multiplier"   # Pause 15:00-16:00 IST open bell chop
+    hybrid_rf_symbols: Tuple[str, ...] = field(default_factory=tuple)
+    hybrid_mult_symbols: Tuple[str, ...] = field(default_factory=tuple)
 
     @classmethod
     def from_env(cls) -> "Config":

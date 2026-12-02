@@ -113,6 +113,9 @@ CREATE TABLE IF NOT EXISTS loss_post_mortems (
 class MemoryStore:
     def __init__(self, db_path: str):
         self._lock = threading.RLock()
+        db_dir = os.path.dirname(os.path.abspath(db_path))
+        if db_dir:
+            os.makedirs(db_dir, exist_ok=True)
         self._db = sqlite3.connect(db_path, timeout=30.0, check_same_thread=False)
         self._db.row_factory = sqlite3.Row
         try:
