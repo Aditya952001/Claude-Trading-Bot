@@ -401,7 +401,10 @@ class Config:
                   hybrid_rf_symbols=tuple(
                       s.strip() for s in os.getenv("HYBRID_RF_SYMBOLS", "").split(",") if s.strip()),
                   hybrid_mult_symbols=tuple(
-                      s.strip() for s in os.getenv("HYBRID_MULT_SYMBOLS", "").split(",") if s.strip()))
+                      s.strip() for s in os.getenv("HYBRID_MULT_SYMBOLS", "").split(",") if s.strip()),
+                  multi_strategy_enabled=os.getenv("MULTI_STRATEGY_ENABLED", "true").lower() in ("true", "1", "yes"),
+                  multi_strategy_sunday_pause=os.getenv("MULTI_STRATEGY_SUNDAY_PAUSE", "true").lower() in ("true", "1", "yes"),
+                  multi_strategy_open_bell_pause=os.getenv("MULTI_STRATEGY_OPEN_BELL_PAUSE", "true").lower() in ("true", "1", "yes"))
         cfg.validate()
         return cfg
 
