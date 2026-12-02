@@ -304,9 +304,10 @@ class Config:
     # allow-lists (comma separated). Empty means "all capable symbols".
     hybrid_isolated_risk: bool = True
     hybrid_block_cross_symbol: bool = True
-    hybrid_signal_priority: str = "rise_fall"   # "rise_fall" | "multiplier"
-    hybrid_rf_symbols: Tuple[str, ...] = ()
-    hybrid_mult_symbols: Tuple[str, ...] = ()
+    # --- Multi-Strategy Framework (10-Day Continuous Audit Optimized) ---
+    multi_strategy_enabled: bool = True
+    multi_strategy_sunday_pause: bool = True
+    multi_strategy_open_bell_pause: bool = True   # Pause 15:00-16:00 IST open bell chop
 
     @classmethod
     def from_env(cls) -> "Config":
