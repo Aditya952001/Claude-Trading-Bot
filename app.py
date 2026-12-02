@@ -308,9 +308,11 @@ def keep_alive_heartbeat():
 
 # Start bot initially with supervisor watchdog (single launcher)
 if __name__ == "__main__":
-    start_bot_process(active_mode)
-    threading.Thread(target=bot_supervisor, daemon=True).start()
-    threading.Thread(target=keep_alive_heartbeat, daemon=True).start()
+    # Do not auto-start bot on import when run under gunicorn or external web servers
+    if os.environ.get("WERKZEUG_RUN_MAIN") == "true" or not os.environ.get("GUNICORN_WORKER"):
+        start_bot_process(active_mode)
+        threading.Thread(target=bot_supervisor, daemon=True).start()
+        threading.Thread(target=keep_alive_heartbeat, daemon=True).start()
 
 # Web Server (Listens on Render $PORT or standard 7860/10000)
 port = int(os.environ.get("PORT", 7860))
