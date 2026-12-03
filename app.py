@@ -344,9 +344,10 @@ try:
         refresh_btn.click(fn=lambda: f"🟢 Active [{active_mode.upper()}] | Refreshed: {time.strftime('%H:%M:%S')}", outputs=[status_text])
 
     if __name__ == "__main__":
-        demo.queue().launch(server_name="0.0.0.0", server_port=port, prevent_thread_lock=True)
+        demo.queue().launch(server_name="0.0.0.0", server_port=port)
 
-    # Always keep the fallback http server available for API status checks
+except ImportError:
+    # Fallback HTTP server when Gradio is not installed (e.g. Render)
     from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
     class StatusHandler(BaseHTTPRequestHandler):
