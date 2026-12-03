@@ -62,6 +62,7 @@ class ActiveTradeTracker:
     entry_indicators: dict = field(default_factory=dict)
     pre_trade_veto: str = ""
     exit_plan: Optional[BracketExitPlan] = None
+    risk_amount: float = 0.20
 
 
 def setup_logging(log_dir: str, level: str) -> None:
@@ -1329,6 +1330,7 @@ class TradingBot:
                     entry_indicators=dict(sig.indicators),
                     pre_trade_veto=ai_reason,
                     exit_plan=exit_plan,
+                    risk_amount=o.risk_amount,
                 )
                 self.store.log_open_trade(
                     contract_id=cid, symbol=o.symbol, asset_class=sc.asset_class.value,
@@ -1411,8 +1413,16 @@ class TradingBot:
             tracker.recent_profits.pop(0)
 
         # -------------------------------------------------------------
-        # 1. GREEN SHIELD: Activate zero-loss lock if trade hits green_shield_trigger_usd (+$0.150)
+        # 1. ATR-SCALED R-MULTIPLE TRAILING LOCK (0.8R trigger -> 70% peak lock)
         # -------------------------------------------------------------
+        r_unit = max(0.05, float(getattr(tracker, "risk_amount", 0.20) or 0.20))
+        if rc.dynamic_profit_enabled and tracker.peak_profit >= 0.8 * r_unit and current_profit > 0:
+            floor = round(tracker.peak_profit * 0.70, 2)
+            if current_profit <= floor:
+                return True, (f"ATR-R TRAIL LOCK: Secured ${current_profit:+.2f} "
+                              f"(Floor ${floor:.2f} hit, peak was ${tracker.peak_profit:+.2f}, 1R=${r_unit:.2f})"), "profit"
+
+        # 2. GREEN SHIELD (Fallback floor when peak >= green_shield_trigger_usd)
         if tracker.peak_profit >= rc.green_shield_trigger_usd:
             tracker.green_shield_active = True
 
@@ -2092,8 +2102,8 @@ class TradingBot:
 
 async def _amain(args) -> None:
     cfg = Config.from_env()
-    # Permanently enforce RISE_FALL mode: Multipliers are disabled
-    cfg = replace(cfg, trade_mode=TradeMode.RISE_FALL)
+    if getattr(args, "mode", None):
+        cfg = replace(cfg, trade_mode=TradeMode(args.mode.lower()))
     setup_logging(cfg.log_dir, args.log_level)
     bot = TradingBot(cfg, dry_run=args.dry_run)
     if args.preflight:

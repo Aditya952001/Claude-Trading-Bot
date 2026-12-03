@@ -23,7 +23,7 @@ except ImportError:
 
 # Global state
 bot_process = None
-active_mode = "rise_fall"
+active_mode = os.environ.get("TRADE_MODE", "multiplier").strip().lower()
 _bot_lock = threading.Lock()
 
 def start_bot_process(mode=None):
@@ -67,9 +67,8 @@ def start_bot_process(mode=None):
                 except Exception:
                     pass
 
-        active_mode = "rise_fall"
         os.environ["BOT_LOG_STDOUT_REDIRECTED"] = "1"
-        cmd = [sys.executable, "main.py", "--mode", "rise_fall", "--force-lock"]
+        cmd = [sys.executable, "main.py", "--mode", active_mode, "--force-lock"]
         os.makedirs("logs", exist_ok=True)
         log_file = open("logs/bot.log", "a")
         bot_process = subprocess.Popen(cmd, stdout=log_file, stderr=subprocess.STDOUT)

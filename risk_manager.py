@@ -541,15 +541,13 @@ class RiskManager:
             stake = max_stake
         stake = math.floor(stake * 100) / 100
 
-        # Provide sufficient breathing room to survive tick/spread noise:
-        # A 10-cent stop on 80x-100x multiplier chokes on 0.1% noise.
-        # Ensure stop loss is at least 40% of stake (e.g. $0.40 on $1 stake),
-        # allowing 0.4%-0.7% price room, capped at 70% of stake.
-        effective_loss_fraction = max(loss_fraction, 0.40)
-        effective_loss_fraction = min(effective_loss_fraction, 0.70)
+        # Allow ATR-scaled stop distance (1.5 * ATR) to govern stop loss & take profit,
+        # clamped between 10% and 50% of stake so low-ATR setups still scale proportionally.
+        effective_loss_fraction = max(loss_fraction, 0.10)
+        effective_loss_fraction = min(effective_loss_fraction, 0.50)
         risk_amount = round(stake * effective_loss_fraction, 2)
-        if risk_amount < 0.20 and stake >= 1.00:
-            risk_amount = 0.40
+        if risk_amount < 0.10 and stake >= 1.00:
+            risk_amount = 0.10
 
         if stake < self.cfg.min_stake:
             # Rounding UP to min stake would exceed the risk budget -> refuse.

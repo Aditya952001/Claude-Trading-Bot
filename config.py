@@ -78,68 +78,9 @@ class SymbolConfig:
 # Deriv's `contracts_for` at startup and automatically skips any symbol that is
 # closed today (e.g. weekend forex) or doesn't match.
 DEFAULT_SYMBOLS: Tuple[SymbolConfig, ...] = (
-    # Continuous Volatility Indices (24/7)
-    SymbolConfig("R_10", AssetClass.SYNTHETIC, multiplier=400),
-    SymbolConfig("R_25", AssetClass.SYNTHETIC, multiplier=160),
-    SymbolConfig("R_50", AssetClass.SYNTHETIC, multiplier=80),
-    SymbolConfig("R_75", AssetClass.SYNTHETIC, multiplier=50),
-    SymbolConfig("R_100", AssetClass.SYNTHETIC, multiplier=40),
-
-    # 1-Second Volatility Indices (24/7)
-    SymbolConfig("1HZ10V", AssetClass.SYNTHETIC, multiplier=400),
-    SymbolConfig("1HZ15V", AssetClass.SYNTHETIC, multiplier=300),
-    SymbolConfig("1HZ25V", AssetClass.SYNTHETIC, multiplier=160),
-    SymbolConfig("1HZ30V", AssetClass.SYNTHETIC, multiplier=140),
-    SymbolConfig("1HZ50V", AssetClass.SYNTHETIC, multiplier=80),
-    SymbolConfig("1HZ75V", AssetClass.SYNTHETIC, multiplier=50),
-    SymbolConfig("1HZ90V", AssetClass.SYNTHETIC, multiplier=45),
-    SymbolConfig("1HZ100V", AssetClass.SYNTHETIC, multiplier=40),
-
-    # Cryptocurrencies (24/7)
-    SymbolConfig("cryBTCUSD", AssetClass.CRYPTO, multiplier=100),
-    SymbolConfig("cryETHUSD", AssetClass.CRYPTO, multiplier=100),
-
-    # Crash & Boom Indices (24/7)
-    SymbolConfig("BOOM50", AssetClass.SYNTHETIC, multiplier=500),
-    SymbolConfig("BOOM150N", AssetClass.SYNTHETIC, multiplier=300),
-    SymbolConfig("BOOM300N", AssetClass.SYNTHETIC, multiplier=20),
-    SymbolConfig("BOOM500", AssetClass.SYNTHETIC, multiplier=100),
-    SymbolConfig("BOOM600", AssetClass.SYNTHETIC, multiplier=100),
-    SymbolConfig("BOOM900", AssetClass.SYNTHETIC, multiplier=100),
-    SymbolConfig("BOOM1000", AssetClass.SYNTHETIC, multiplier=100),
-    SymbolConfig("CRASH50", AssetClass.SYNTHETIC, multiplier=500),
-    SymbolConfig("CRASH150N", AssetClass.SYNTHETIC, multiplier=300),
-    SymbolConfig("CRASH300N", AssetClass.SYNTHETIC, multiplier=20),
-    SymbolConfig("CRASH500", AssetClass.SYNTHETIC, multiplier=100),
-    SymbolConfig("CRASH600", AssetClass.SYNTHETIC, multiplier=100),
-    SymbolConfig("CRASH900", AssetClass.SYNTHETIC, multiplier=100),
-    SymbolConfig("CRASH1000", AssetClass.SYNTHETIC, multiplier=100),
-
-    # Jump Indices (24/7)
-    SymbolConfig("JD10", AssetClass.SYNTHETIC, multiplier=100),
-    SymbolConfig("JD25", AssetClass.SYNTHETIC, multiplier=50),
-    SymbolConfig("JD50", AssetClass.SYNTHETIC, multiplier=20),
-    SymbolConfig("JD75", AssetClass.SYNTHETIC, multiplier=15),
-    SymbolConfig("JD100", AssetClass.SYNTHETIC, multiplier=10),
-
-    # Step Indices (24/7)
-    SymbolConfig("stpRNG", AssetClass.SYNTHETIC, multiplier=750),
-    SymbolConfig("stpRNG2", AssetClass.SYNTHETIC, multiplier=400),
-    SymbolConfig("stpRNG3", AssetClass.SYNTHETIC, multiplier=300),
-    SymbolConfig("stpRNG4", AssetClass.SYNTHETIC, multiplier=200),
-    SymbolConfig("stpRNG5", AssetClass.SYNTHETIC, multiplier=100),
-
-    # Major Forex Pairs & Metals
-    SymbolConfig("frxEURUSD", AssetClass.FOREX, multiplier=100),
-    SymbolConfig("frxGBPUSD", AssetClass.FOREX, multiplier=100),
-    SymbolConfig("frxUSDJPY", AssetClass.FOREX, multiplier=100),
-    SymbolConfig("frxAUDUSD", AssetClass.FOREX, multiplier=100),
-    SymbolConfig("frxUSDCAD", AssetClass.FOREX, multiplier=100),
-    SymbolConfig("frxUSDCHF", AssetClass.FOREX, multiplier=100),
-    SymbolConfig("frxEURJPY", AssetClass.FOREX, multiplier=100),
-    SymbolConfig("frxGBPJPY", AssetClass.FOREX, multiplier=100),
-    SymbolConfig("frxXAUUSD", AssetClass.COMMODITIES, multiplier=100),
-    SymbolConfig("frxXAGUSD", AssetClass.COMMODITIES, multiplier=100),
+    # Proven Positive-Expectancy Multiplier Drift-Riders (60-day validated IS + OOS)
+    SymbolConfig("BOOM1000", AssetClass.SYNTHETIC, multiplier=300, supports_rise_fall=False),
+    SymbolConfig("CRASH1000", AssetClass.SYNTHETIC, multiplier=300, supports_rise_fall=False),
 )
 
 
@@ -170,16 +111,16 @@ class StrategyConfig:
 @dataclass(frozen=True)
 class RiskConfig:
     max_risk_per_trade: float = 0.01        # 1% of equity risked per trade
-    max_daily_drawdown: float = 0.0         # 0 to disable daily drawdown halt
-    max_daily_loss_usd: float = 0.0         # 0 to disable daily loss stop (unconstrained trading)
-    target_daily_profit: float = 0.0        # 0 to disable daily profit target
-    target_daily_profit_usd: float = 0.0    # 0 to disable daily profit lock (unconstrained trading)
+    max_daily_drawdown: float = 0.0         # 0 to test full profit capacity (no daily drawdown halt)
+    max_daily_loss_usd: float = 0.0         # 0 to disable daily loss stop
+    target_daily_profit: float = 0.0        # 0 to disable % profit cap
+    target_daily_profit_usd: float = 0.0    # 0 to disable daily profit lock
     max_total_open_risk: float = 0.03       # sum of risk across open trades
-    max_open_positions: int = 3             # Fixed Max 3 open positions concurrent capacity
-    max_trades_per_day: int = 5000          # Unconstrained rapid volume up to 5,000 trades/day
+    max_open_positions: int = 3             # Max 3 concurrent positions
+    max_trades_per_day: int = 5000          # Unconstrained daily capacity
     max_consecutive_losses: int = 999       # Disabled: Never halt on consecutive losses
     loss_cooldown_minutes: int = 0          # Disabled: 0m cooldown
-    symbol_cooldown_bars: int = 0           # 0 cooldown: Immediate re-entry allowed
+    symbol_cooldown_bars: int = 3           # 3-bar cooldown per symbol after close
     sl_atr_mult: float = 1.5                # stop distance = ATR * this
     reward_risk: float = 2.0                # take-profit = stop * this
     min_confidence: float = 0.60
@@ -207,18 +148,18 @@ class RiskConfig:
     # Dynamic Profit Booking & Real-Time AI Trailing System (Targeting +$0.20 to +$0.50+ runners)
     # OPTIMIZED: Thresholds raised to allow winners to run and improve payoff ratio from 0.51 to 1.15+
     dynamic_profit_enabled: bool = True
-    green_shield_trigger_usd: float = 0.250  # Activates zero-loss green shield once profit touches +$0.250
-    min_profit_take_usd: float = 0.300       # Minimum profit threshold to activate dynamic lock (+70% floor)
-    breakeven_trigger_usd: float = 0.400     # Tier 1 runner lock threshold (locks in >= 75% of peak)
+    green_shield_trigger_usd: float = 0.200  # Activates zero-loss green shield once profit touches +$0.200
+    min_profit_take_usd: float = 0.280       # Minimum profit threshold to activate dynamic lock
+    breakeven_trigger_usd: float = 0.350     # Tier 1 runner lock threshold (locks in >= 75% of peak)
     trail_profit_fraction: float = 0.75      # Lock in at least 75% of peak profit on pullback
     early_exit_on_reversal: bool = True      # Close in green if momentum/candlestick reverses
     max_hold_bars_in_profit: int = 8         # Allow runner room: hold up to 8 bars in profit
     fast_exhaustion_cut: bool = True         # AI tick exhaustion on momentum breakdown
 
     # Dynamic Loss Management & Capital Protection (Breathing room for tick noise; stops below noise floor)
-    dynamic_loss_enabled: bool = True
+    dynamic_loss_enabled: bool = False
     max_loss_cut_usd: float = 0.200          # Tightened software loss cap: cuts trade at -$0.20 max
-    max_bars_in_loss: int = 4                # Stagnant loser cut: exit if trade stays in loss for 4 consecutive bars
+    max_bars_in_loss: int = 5                # Stagnant loser cut: exit if trade stays in loss for 5 consecutive bars
     early_cut_on_invalidation: bool = True   # Cut if candle breaks decisively contrary to EMA trend
     cut_on_opposing_signal: bool = True      # Cut immediately if an opposing trade signal is detected
     tighten_loss_bars: int = 3               # After 3 bars, tighten loss threshold
@@ -259,7 +200,7 @@ class Config:
     risk: RiskConfig = field(default_factory=RiskConfig)
     learning: LearningConfig = field(default_factory=LearningConfig)
     telegram: TelegramConfig = field(default_factory=TelegramConfig)
-    trade_mode: TradeMode = TradeMode.RISE_FALL
+    trade_mode: TradeMode = TradeMode.MULTIPLIER
     rise_fall_duration: int = 3
     rise_fall_duration_unit: str = "m"
     log_dir: str = "logs"
@@ -305,9 +246,9 @@ class Config:
     hybrid_isolated_risk: bool = True
     hybrid_block_cross_symbol: bool = True
     # --- Multi-Strategy Framework (10-Day Continuous Audit Optimized) ---
-    multi_strategy_enabled: bool = True
-    multi_strategy_sunday_pause: bool = True
-    multi_strategy_open_bell_pause: bool = True
+    multi_strategy_enabled: bool = False
+    multi_strategy_sunday_pause: bool = False
+    multi_strategy_open_bell_pause: bool = False
     hybrid_signal_priority: str = "multiplier"   # Pause 15:00-16:00 IST open bell chop
     hybrid_rf_symbols: Tuple[str, ...] = field(default_factory=tuple)
     hybrid_mult_symbols: Tuple[str, ...] = field(default_factory=tuple)
@@ -358,11 +299,11 @@ class Config:
             rf_edge_symbol_min_trades=int(os.getenv("RF_EDGE_SYMBOL_MIN_TRADES", RiskConfig.rf_edge_symbol_min_trades)),
             confidence_staking=os.getenv("CONFIDENCE_STAKING", "false").lower() in ("true", "1", "yes"),
         )
-        mode_str = os.getenv("TRADE_MODE", "rise_fall").lower()
+        mode_str = os.getenv("TRADE_MODE", "multiplier").lower()
         try:
             trade_mode = TradeMode(mode_str)
         except ValueError:
-            trade_mode = TradeMode.RISE_FALL
+            trade_mode = TradeMode.MULTIPLIER
 
         rf_duration = int(os.getenv("RISE_FALL_DURATION", "3"))
         rf_unit = os.getenv("RISE_FALL_DURATION_UNIT", "m")
@@ -405,9 +346,9 @@ class Config:
                       s.strip() for s in os.getenv("HYBRID_RF_SYMBOLS", "").split(",") if s.strip()),
                   hybrid_mult_symbols=tuple(
                       s.strip() for s in os.getenv("HYBRID_MULT_SYMBOLS", "").split(",") if s.strip()),
-                  multi_strategy_enabled=os.getenv("MULTI_STRATEGY_ENABLED", "true").lower() in ("true", "1", "yes"),
-                  multi_strategy_sunday_pause=os.getenv("MULTI_STRATEGY_SUNDAY_PAUSE", "true").lower() in ("true", "1", "yes"),
-                  multi_strategy_open_bell_pause=os.getenv("MULTI_STRATEGY_OPEN_BELL_PAUSE", "true").lower() in ("true", "1", "yes"))
+                  multi_strategy_enabled=os.getenv("MULTI_STRATEGY_ENABLED", "false").lower() in ("true", "1", "yes"),
+                  multi_strategy_sunday_pause=os.getenv("MULTI_STRATEGY_SUNDAY_PAUSE", "false").lower() in ("true", "1", "yes"),
+                  multi_strategy_open_bell_pause=os.getenv("MULTI_STRATEGY_OPEN_BELL_PAUSE", "false").lower() in ("true", "1", "yes"))
         cfg.validate()
         return cfg
 

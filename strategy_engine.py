@@ -567,64 +567,7 @@ class StrategyEngine:
         if float(last["atr_pctile"]) < T.atr_pctile_floor and not _SPIKE_RE.match(sym):
             return self._rej(symbol, "dead_market")      # Boom/Crash are exempt: tick drift is normal
 
-        # Multi-Strategy Framework (Optimized across 10-Day Continuous Audit - 20,329 Trades):
-        # 1. Reverse Universe (CRASH, BOOM, JD100, Step Indices): Inverts base signal (CALL <-> PUT) to capture asymmetric edge.
-        # 2. Forward Universe (JD25, 1HZ50V, JD10, stpRNG3): Pure overbought mean-reversion core.
-        if contract_type == "rise_fall":
-            close_val = float(last["close"])
-            open_val = float(last["open"])
-            rsi_val = float(last["rsi"])
-            pctb_val = float(last["bb_pctb"])
-            sym_u = symbol.upper()
-            atr_val = max(1e-12, float(last["atr"]))
-            candle_range = abs(close_val - open_val)
-
-            votes = self._votes(df, pos)
-            raw_confluence = sum(votes.values())
-
-            # Base signal decision
-            if rsi_val >= 48.0 or pctb_val >= 0.50 or (close_val >= open_val and rsi_val >= 42.0):
-                base_d = -1  # PUT
-                why_base = f"Overbought Exhaustion (RSI {rsi_val:.1f}, %B {pctb_val:.2f})"
-            elif rsi_val <= 38.0 and pctb_val <= 0.25 and raw_confluence >= 1:
-                base_d = 1   # CALL
-                why_base = f"Oversold Bounce (RSI {rsi_val:.1f}, %B {pctb_val:.2f})"
-            else:
-                return self._rej(symbol, f"no_reversion_setup (RSI {rsi_val:.1f})")
-
-            # Multi-Strategy Asset Routing
-            rev_universe = {'CRASH150N', 'JD100', 'BOOM150N', 'CRASH600', 'STPRNG5', 'STPRNG', 'STPRNG4', 'STPRNG2', 'JD50'}
-
-            if sym_u in rev_universe:
-                # Reverse routing: Invert signal
-                d = -base_d
-                dur = 120 if '600' in sym_u else 60
-                unit = "s"
-                why = f"Multi-Strategy [REVERSE]: Fading signal on {sym_u} ({why_base}, {dur}s)"
-            else:
-                # Forward routing: Direct signal
-                d = base_d
-                dur = 60
-                unit = "s"
-                why = f"Multi-Strategy [FORWARD]: Direct signal on {sym_u} ({why_base}, 60s)"
-
-            score = 4.0 if d > 0 else -4.0
-            norm = 0.80
-            snapshot = {k: float(last[k]) for k in
-                        ("rsi", "atr", "adx", "bb_pctb", "macd_hist", "macd_rel", "ema_fast", "ema_slow",
-                         "ema_trend", "ema_higher_tf", "htf_ema", "htf_slope", "atr_pctile",
-                         "ext_trend_z", "body_ratio", "clv")}
-            snapshot["close"] = close_val
-            self.last_reject.pop(symbol, None)
-            return Signal(
-                symbol=symbol, asset_class=asset_class, direction="long" if d > 0 else "short",
-                score=float(score), confidence=0.80, regime=regime,
-                price=close_val, atr=float(last["atr"]), bar_time=ts,
-                indicators=snapshot, components=votes,
-                duration=dur, duration_reason=why, duration_unit=unit
-            )
-
-        # Multipliers follow standard confluence
+        # Standard 5-component confluence across all contract types (eliminates 75%-bar coin-flip churn)
         votes = self._votes(df, pos)
         w = params.component_weights
         score = sum(w.get(k, 1.0) * v for k, v in votes.items())
@@ -637,6 +580,13 @@ class StrategyEngine:
             d = -1
         else:
             return self._rej(symbol, "score")
+
+        # Structural Drift-Only Guard on Boom/Crash:
+        # Never trade against the structural tick drift (only SHORT BOOM, only LONG CRASH).
+        if sym.startswith("BOOM") and d > 0:
+            return self._rej(symbol, "boom_counter_drift")
+        if sym.startswith("CRASH") and d < 0:
+            return self._rej(symbol, "crash_counter_drift")
 
         fail = self._gates(d, last, prev, adx, sym, params, contract_type)
         if fail:
