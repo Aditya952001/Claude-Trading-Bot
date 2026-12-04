@@ -287,7 +287,7 @@ class Config:
             early_exit_on_reversal=os.getenv("EARLY_EXIT_ON_REVERSAL", "true").lower() in ("true", "1", "yes"),
             max_hold_bars_in_profit=int(os.getenv("MAX_HOLD_BARS_IN_PROFIT", RiskConfig.max_hold_bars_in_profit)),
             fast_exhaustion_cut=os.getenv("FAST_EXHAUSTION_CUT", "true").lower() in ("true", "1", "yes"),
-            dynamic_loss_enabled=os.getenv("DYNAMIC_LOSS_ENABLED", "true").lower() in ("true", "1", "yes"),
+            dynamic_loss_enabled=os.getenv("DYNAMIC_LOSS_ENABLED", str(RiskConfig.dynamic_loss_enabled).lower()).lower() in ("true", "1", "yes"),
             max_loss_cut_usd=float(os.getenv("MAX_LOSS_CUT_USD", RiskConfig.max_loss_cut_usd)),
             max_bars_in_loss=int(os.getenv("MAX_BARS_IN_LOSS", RiskConfig.max_bars_in_loss)),
             early_cut_on_invalidation=os.getenv("EARLY_CUT_ON_INVALIDATION", "true").lower() in ("true", "1", "yes"),
