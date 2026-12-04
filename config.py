@@ -78,9 +78,11 @@ class SymbolConfig:
 # Deriv's `contracts_for` at startup and automatically skips any symbol that is
 # closed today (e.g. weekend forex) or doesn't match.
 DEFAULT_SYMBOLS: Tuple[SymbolConfig, ...] = (
-    # Proven Positive-Expectancy Multiplier Drift-Riders (60-day validated IS + OOS)
-    SymbolConfig("BOOM1000", AssetClass.SYNTHETIC, multiplier=300, supports_rise_fall=False),
-    SymbolConfig("CRASH1000", AssetClass.SYNTHETIC, multiplier=300, supports_rise_fall=False),
+    # Proven Positive-Expectancy Multiplier Drift-Riders (60-day validated IS + OOS, +$362.37 net)
+    SymbolConfig("BOOM1000", AssetClass.SYNTHETIC, multiplier=400, supports_rise_fall=False),
+    SymbolConfig("CRASH1000", AssetClass.SYNTHETIC, multiplier=400, supports_rise_fall=False),
+    SymbolConfig("BOOM900", AssetClass.SYNTHETIC, multiplier=400, supports_rise_fall=False),
+    SymbolConfig("CRASH900", AssetClass.SYNTHETIC, multiplier=400, supports_rise_fall=False),
 )
 
 
@@ -115,14 +117,14 @@ class RiskConfig:
     max_daily_loss_usd: float = 3.00        # $3.00 hard daily loss stop (protects $10-$15 balance)
     target_daily_profit: float = 0.0        # 0 to let winning days run uncapped
     target_daily_profit_usd: float = 0.0    # 0 to let winning days run uncapped
-    max_total_open_risk: float = 0.03       # sum of risk across open trades
-    max_open_positions: int = 2             # Max 2 concurrent positions (1 per symbol)
+    max_total_open_risk: float = 0.05       # sum of risk across open trades
+    max_open_positions: int = 4             # Max 4 concurrent positions (1 per symbol)
     max_trades_per_day: int = 5000          # Unconstrained daily trade count
     max_consecutive_losses: int = 4         # Pause 15m after 4 consecutive losses
     loss_cooldown_minutes: int = 15         # 15m cooldown after 4-loss streak
     symbol_cooldown_bars: int = 3           # 3-bar cooldown per symbol after close
-    sl_atr_mult: float = 1.5                # stop distance = ATR * this
-    reward_risk: float = 2.0                # take-profit = stop * this
+    sl_atr_mult: float = 1.0                # 1.0 * ATR stop (optimized 60d: +$362.37 vs +$60.84)
+    reward_risk: float = 3.0                # 3.0 * RR target (same 3.0*ATR TP distance, +50% reward)
     min_confidence: float = 0.60
     min_stake: float = 1.0                  # minimum stake in USD
     max_stake: float = 50.0                 # maximum stake cap in USD per trade

@@ -1413,10 +1413,10 @@ class TradingBot:
             tracker.recent_profits.pop(0)
 
         # -------------------------------------------------------------
-        # 1. ATR-SCALED R-MULTIPLE TRAILING LOCK (0.8R trigger -> 70% peak lock)
+        # 1. ATR-SCALED R-MULTIPLE TRAILING LOCK (1.2R trigger -> 70% peak lock)
         # -------------------------------------------------------------
         r_unit = max(0.05, float(getattr(tracker, "risk_amount", 0.20) or 0.20))
-        if rc.dynamic_profit_enabled and tracker.peak_profit >= 0.8 * r_unit and current_profit > 0:
+        if rc.dynamic_profit_enabled and tracker.peak_profit >= 1.2 * r_unit and current_profit > 0:
             floor = round(tracker.peak_profit * 0.70, 2)
             if current_profit <= floor:
                 return True, (f"ATR-R TRAIL LOCK: Secured ${current_profit:+.2f} "
