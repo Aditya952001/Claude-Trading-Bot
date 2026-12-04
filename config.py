@@ -111,15 +111,15 @@ class StrategyConfig:
 @dataclass(frozen=True)
 class RiskConfig:
     max_risk_per_trade: float = 0.01        # 1% of equity risked per trade
-    max_daily_drawdown: float = 0.0         # 0 to test full profit capacity (no daily drawdown halt)
-    max_daily_loss_usd: float = 0.0         # 0 to disable daily loss stop
-    target_daily_profit: float = 0.0        # 0 to disable % profit cap
-    target_daily_profit_usd: float = 0.0    # 0 to disable daily profit lock
+    max_daily_drawdown: float = 0.0         # 0 to use fixed USD daily loss stop below
+    max_daily_loss_usd: float = 3.00        # $3.00 hard daily loss stop (protects $10-$15 balance)
+    target_daily_profit: float = 0.0        # 0 to let winning days run uncapped
+    target_daily_profit_usd: float = 0.0    # 0 to let winning days run uncapped
     max_total_open_risk: float = 0.03       # sum of risk across open trades
-    max_open_positions: int = 3             # Max 3 concurrent positions
-    max_trades_per_day: int = 5000          # Unconstrained daily capacity
-    max_consecutive_losses: int = 999       # Disabled: Never halt on consecutive losses
-    loss_cooldown_minutes: int = 0          # Disabled: 0m cooldown
+    max_open_positions: int = 2             # Max 2 concurrent positions (1 per symbol)
+    max_trades_per_day: int = 5000          # Unconstrained daily trade count
+    max_consecutive_losses: int = 4         # Pause 15m after 4 consecutive losses
+    loss_cooldown_minutes: int = 15         # 15m cooldown after 4-loss streak
     symbol_cooldown_bars: int = 3           # 3-bar cooldown per symbol after close
     sl_atr_mult: float = 1.5                # stop distance = ATR * this
     reward_risk: float = 2.0                # take-profit = stop * this
