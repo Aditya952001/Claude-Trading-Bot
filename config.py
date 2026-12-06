@@ -78,11 +78,14 @@ class SymbolConfig:
 # Deriv's `contracts_for` at startup and automatically skips any symbol that is
 # closed today (e.g. weekend forex) or doesn't match.
 DEFAULT_SYMBOLS: Tuple[SymbolConfig, ...] = (
-    # Proven Positive-Expectancy Multiplier Drift-Riders (60-day validated IS + OOS, +$362.37 net)
+    # Multiplier Drift-Riders (Synthetics 24/7)
     SymbolConfig("BOOM1000", AssetClass.SYNTHETIC, multiplier=400, supports_rise_fall=False),
     SymbolConfig("CRASH1000", AssetClass.SYNTHETIC, multiplier=400, supports_rise_fall=False),
     SymbolConfig("BOOM900", AssetClass.SYNTHETIC, multiplier=400, supports_rise_fall=False),
     SymbolConfig("CRASH900", AssetClass.SYNTHETIC, multiplier=400, supports_rise_fall=False),
+    # Forex & Gold (Weekdays only — 5m candles; skipped automatically when weekend market is closed)
+    SymbolConfig("frxXAUUSD", AssetClass.COMMODITIES, multiplier=300, granularity=300, supports_rise_fall=False),
+    SymbolConfig("frxEURUSD", AssetClass.FOREX, multiplier=500, granularity=300, supports_rise_fall=False),
 )
 
 

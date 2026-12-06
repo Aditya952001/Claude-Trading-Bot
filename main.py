@@ -885,13 +885,14 @@ class TradingBot:
                             except Exception as exc:
                                 log.debug("Indicator check error for loss cut: %s", exc)
 
-                    # Structural Multiplier Hold Cap (60-minute window)
-                    # 4-day empirical audit proves winning trades require 45 minutes on average to reach +$0.20 to +$0.50 targets.
-                    # Bounding at 60 bars (1 hour) allows full runner development while preventing multi-hour capital lock.
-                    if tracker.bars_held >= 60 and profit < 0.150:
+                    # Boom/Crash: cap exposure at 12 bars (12m) to avoid prolonged Poisson spike risk.
+                    # Other assets keep the 60-bar structural window.
+                    is_boom_crash = symbol.startswith(("BOOM", "CRASH"))
+                    max_hold_bars = 12 if is_boom_crash else 60
+                    if tracker.bars_held >= max_hold_bars and (is_boom_crash or profit < 0.150):
                         tracker.selling = True
                         tracker.exit_reason = f"Max hold time reached ({tracker.bars_held} bars, PnL ${profit:+.2f})"
-                        log.info("STRUCTURAL MULTIPLIER EXIT [%s #%s]: Held for %d bars without reaching target (PnL $%.2f) -> Closing to free slot!",
+                        log.info("STRUCTURAL MULTIPLIER EXIT [%s #%s]: Held for %d bars (PnL $%.2f) -> Closing to limit spike exposure!",
                                  symbol, cid, tracker.bars_held, profit)
                         try:
                             await self.client.sell_contract(cid)
@@ -1411,6 +1412,19 @@ class TradingBot:
         tracker.recent_profits.append(current_profit)
         if len(tracker.recent_profits) > 8:
             tracker.recent_profits.pop(0)
+
+        # -------------------------------------------------------------
+        # 0. BOOM/CRASH EARLY PROFIT HARVEST ($0.25 cap + tight $0.18 peak guard)
+        # -------------------------------------------------------------
+        if rc.dynamic_profit_enabled and tracker.symbol.startswith(("BOOM", "CRASH")):
+            if current_profit >= 0.250:
+                return True, (f"BOOM/CRASH EARLY HARVEST: Secured ${current_profit:+.2f} "
+                              f"(>= $0.25 target before spike)"), "profit"
+            if tracker.peak_profit >= 0.180 and current_profit >= 0.100:
+                tight_floor = round(tracker.peak_profit * 0.80, 2)
+                if current_profit <= tight_floor:
+                    return True, (f"BOOM/CRASH TIGHT LOCK: Secured ${current_profit:+.2f} "
+                                  f"(80% of peak ${tracker.peak_profit:+.2f})"), "profit"
 
         # -------------------------------------------------------------
         # 1. ATR-SCALED R-MULTIPLE TRAILING LOCK (1.2R trigger -> 70% peak lock)
