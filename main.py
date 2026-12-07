@@ -1445,10 +1445,10 @@ class TradingBot:
             tracker = self._active_trackers.get(cid)
             if tracker and not tracker.selling:
                 if tracker.contract_type == "accumulator":
-                    ticks_now = int(poc.get("tick_count") or 0)
+                    ticks_now = int(poc.get("tick_passed") or 0)
                     if (ticks_now >= 15 and profit > 0) or profit >= 0.55:
                         tracker.selling = True
-                        log.info("ACCU PROFIT HARVEST [%s #%s]: ticks=%d profit=$%+.2f -> Closing cleanly!",
+                        log.info("ACCU PROFIT HARVEST [%s #%s]: tick_passed=%d profit=$%+.2f -> Closing cleanly!",
                                  tracker.symbol, cid, ticks_now, profit)
                         try:
                             await self.client.sell_contract(cid)
