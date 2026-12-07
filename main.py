@@ -244,6 +244,35 @@ class TradingBot:
             return "rise_fall"
         return "multiplier"
 
+    def _reconcile_books_from_store(self, balance: float, verbose: bool = False) -> None:
+        """Reconcile every isolated risk book strictly from its own contract_type stats today."""
+        if not (self.store and hasattr(self.store, "get_day_stats")):
+            return
+        try:
+            seen_books = set()
+            multi_book = len(self.risk_books) > 1
+            for name, book in self.risk_books.items():
+                if id(book) in seen_books:
+                    continue
+                seen_books.add(id(book))
+                try:
+                    b_stats = self.store.get_day_stats(0, "entry", contract_type=name if multi_book else None)
+                except TypeError:
+                    b_stats = self.store.get_day_stats(0, "entry")
+                b_pnl = float(b_stats.get("pnl", 0.0) or 0.0)
+                b_trades = int(b_stats.get("total_trades", 0) or 0)
+                book.realized_pnl_today = b_pnl
+                book.peak_realized_pnl_today = max(book.peak_realized_pnl_today, b_pnl)
+                book.trades_today = b_trades
+                book.reconcile_equity(balance)
+                book._save()
+                if verbose:
+                    log.info("Book [%s] reconciled: PnL %+.2f USD (%d trades, halted=%s)",
+                             name.upper(), book.realized_pnl_today, book.trades_today, book.daily_limit_hit())
+        except Exception as exc:
+            if verbose:
+                log.warning("Risk ledger reconciliation skipped: %s", exc)
+
     def _cross_strategy_holder(self, symbol: str, contract_type: str) -> Optional[RiskManager]:
         """Return another book if cross-symbol blocking is enabled and holds this symbol."""
         if not self.cfg.hybrid_block_cross_symbol:
@@ -836,27 +865,7 @@ class TradingBot:
                 book.last_close_ts.clear()
                 book._save()
         elif self.store and hasattr(self.store, "get_day_stats"):
-            try:
-                seen_books = set()
-                for name, book in self.risk_books.items():
-                    if id(book) in seen_books:
-                        continue
-                    seen_books.add(id(book))
-                    try:
-                        b_stats = self.store.get_day_stats(0, "entry", contract_type=name if len(self.risk_books) > 1 else None)
-                    except TypeError:
-                        b_stats = self.store.get_day_stats(0, "entry")
-                    b_pnl = float(b_stats.get("pnl", 0.0) or 0.0)
-                    b_trades = int(b_stats.get("total_trades", 0) or 0)
-                    book.realized_pnl_today = b_pnl
-                    book.peak_realized_pnl_today = max(book.peak_realized_pnl_today, b_pnl)
-                    book.trades_today = b_trades
-                    book.reconcile_equity(balance)
-                    book._save()
-                    log.info("Book [%s] reconciled: PnL %+.2f USD (%d trades, halted=%s)",
-                             name.upper(), book.realized_pnl_today, book.trades_today, book.daily_limit_hit())
-            except Exception as exc:
-                log.warning("Risk ledger reconciliation skipped: %s", exc)
+            self._reconcile_books_from_store(balance, verbose=True)
 
         for cid, tracker in list(self._active_trackers.items()):
             await self._track_contract(cid)
@@ -1880,17 +1889,7 @@ class TradingBot:
                             self.store.set_kv("account_balance", f"{sync_bal:,.2f} USD")
                         fresh_test = os.getenv("FRESH_TEST_SESSION_TODAY", "false").lower() in ("true", "1", "yes")
                         if not fresh_test and self.store and hasattr(self.store, "get_day_stats"):
-                            today_stats = self.store.get_day_stats(0, "entry")
-                            today_pnl = float(today_stats.get("pnl", 0.0) or 0.0)
-                            today_trades = int(today_stats.get("total_trades", 0) or 0)
-                            for name, book in self.risk_books.items():
-                                if today_pnl != 0.0:
-                                    book.realized_pnl_today = today_pnl
-                                    book.peak_realized_pnl_today = max(book.peak_realized_pnl_today, today_pnl)
-                                if today_trades > 0:
-                                    book.trades_today = today_trades
-                                book.reconcile_equity(sync_bal)
-                                book._save()
+                            self._reconcile_books_from_store(sync_bal, verbose=False)
                     except Exception:
                         pass
 

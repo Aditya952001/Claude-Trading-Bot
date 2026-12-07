@@ -385,8 +385,8 @@ class RiskManager:
         if self.kill_switch_active():
             veto.append("kill switch file present")
         if self.daily_limit_hit():
-            veto.append(f"daily loss limit hit ({self.realized_pnl_today:.2f} of "
-                        f"-{self.max_dd * self.day_start_equity:.2f})")
+            lim = float(getattr(self.cfg, "max_daily_loss_usd", 0.0) or 0.0) or (self.max_dd * self.day_start_equity)
+            veto.append(f"daily loss limit hit ({self.realized_pnl_today:.2f} of -{lim:.2f})")
         if self.daily_target_profit_hit():
             veto.append(f"daily profit target hit (+{self.realized_pnl_today:.2f} of "
                         f"+{self.cfg.target_daily_profit * self.day_start_equity:.2f})")
