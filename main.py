@@ -677,8 +677,21 @@ class TradingBot:
                     continue
                 p_time = float(c.get("purchase_time", time.time()))
                 exp_time = float(c.get("expiry_time", 0.0))
-                ctype_raw = c.get("contract_type", "")
-                ctype = "rise_fall" if ctype_raw in ("CALL", "PUT") else "multiplier"
+                ctype_raw = str(c.get("contract_type", "")).lower()
+                if "turbo" in ctype_raw:
+                    ctype = "turbos"
+                elif "vanilla" in ctype_raw:
+                    ctype = "vanilla"
+                elif "onetouch" in ctype_raw or "notouch" in ctype_raw:
+                    ctype = "touch_notouch"
+                elif "higher" in ctype_raw or "lower" in ctype_raw:
+                    ctype = "higher_lower"
+                elif "accu" in ctype_raw:
+                    ctype = "accumulator"
+                elif "call" in ctype_raw or "put" in ctype_raw:
+                    ctype = "rise_fall"
+                else:
+                    ctype = "multiplier"
 
                 # Reject stale broker contracts that expired hours ago:
                 if (ctype == "rise_fall" and (now_ts - p_time > 600.0 or (exp_time > 0 and now_ts >= exp_time))):
@@ -824,19 +837,24 @@ class TradingBot:
                 book._save()
         elif self.store and hasattr(self.store, "get_day_stats"):
             try:
-                today_stats = self.store.get_day_stats(0, "entry")
-                today_pnl = float(today_stats.get("pnl", 0.0) or 0.0)
-                today_trades = int(today_stats.get("total_trades", 0) or 0)
+                seen_books = set()
                 for name, book in self.risk_books.items():
-                    if today_pnl != 0.0:
-                        book.realized_pnl_today = today_pnl
-                        book.peak_realized_pnl_today = max(book.peak_realized_pnl_today, today_pnl)
-                    if today_trades > 0:
-                        book.trades_today = today_trades
+                    if id(book) in seen_books:
+                        continue
+                    seen_books.add(id(book))
+                    try:
+                        b_stats = self.store.get_day_stats(0, "entry", contract_type=name if len(self.risk_books) > 1 else None)
+                    except TypeError:
+                        b_stats = self.store.get_day_stats(0, "entry")
+                    b_pnl = float(b_stats.get("pnl", 0.0) or 0.0)
+                    b_trades = int(b_stats.get("total_trades", 0) or 0)
+                    book.realized_pnl_today = b_pnl
+                    book.peak_realized_pnl_today = max(book.peak_realized_pnl_today, b_pnl)
+                    book.trades_today = b_trades
                     book.reconcile_equity(balance)
                     book._save()
-                log.info("Risk reconciled from database: Realized PnL %+.2f USD (Peak: %+.2f USD, %d trades)",
-                         self.risk.realized_pnl_today, self.risk.peak_realized_pnl_today, self.risk.trades_today)
+                    log.info("Book [%s] reconciled: PnL %+.2f USD (%d trades, halted=%s)",
+                             name.upper(), book.realized_pnl_today, book.trades_today, book.daily_limit_hit())
             except Exception as exc:
                 log.warning("Risk ledger reconciliation skipped: %s", exc)
 

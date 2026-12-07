@@ -393,23 +393,10 @@ class MemoryStore:
                 break
         return streak
 
-    def get_day_stats(self, offset: int = 0, basis: str = "entry") -> dict:
-        """Closed-trade aggregate for one UTC day.
-
-        offset=0 -> today, 1 -> yesterday.
-
-        basis="entry"    -> trades TAKEN that day (what "today's 4 trades" means
-                            to a human and to the journal's trade list).
-        basis="settled"  -> trades whose money SETTLED that day. This can differ
-                            when a position is opened late and settles after
-                            midnight, or when the bot was down overnight.
-
-        Returns zeros for an empty day; it never substitutes an older sample (the
-        previous implementation reported every trade since id 278 as "today"
-        when the day had no trades).
-        """
+    def get_day_stats(self, offset: int = 0, basis: str = "entry",
+                      contract_type: Optional[str] = None) -> dict:
+        """Closed-trade aggregate for one day, optionally scoped to one book."""
         offset = max(0, int(offset))
-        # Indian Standard Time (IST, UTC+5:30): day boundary flips at 12:00 AM midnight IST
         day_expr = "date('now', '+330 minutes')" if offset == 0 else f"date('now', '+330 minutes', '-{offset} day')"
         time_col = "entry_time" if basis == "entry" else "COALESCE(exit_time, entry_time)"
         min_epoch_clause = ""
@@ -417,6 +404,14 @@ class MemoryStore:
             min_epoch = float(os.getenv("DASHBOARD_RESET_EPOCH", "0.0") or "0.0")
             if min_epoch > 0:
                 min_epoch_clause = f"AND {time_col} >= {min_epoch}"
+        clauses = [
+            "status='closed'", "pnl IS NOT NULL",
+            f"date({time_col}, 'unixepoch', '+330 minutes') = {day_expr}",
+        ]
+        args: list = []
+        if contract_type:
+            clauses.append("contract_type=?")
+            args.append(contract_type)
         with self._lock:
             row = self._db.execute(
                 "SELECT COUNT(*) AS n, "
@@ -424,9 +419,8 @@ class MemoryStore:
                 "COALESCE(SUM(pnl < 0), 0) AS l, "
                 "COALESCE(SUM(pnl), 0.0) AS pnl, "
                 f"{day_expr} AS day "
-                "FROM trades WHERE status='closed' AND pnl IS NOT NULL "
-                f"AND date({time_col}, 'unixepoch', '+330 minutes') = {day_expr} "
-                f"{min_epoch_clause}"
+                f"FROM trades WHERE {' AND '.join(clauses)} {min_epoch_clause}",
+                tuple(args),
             ).fetchone()
         n = int(row["n"] or 0)
         wins = int(row["w"] or 0)
