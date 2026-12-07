@@ -63,6 +63,7 @@ class ActiveTradeTracker:
     pre_trade_veto: str = ""
     exit_plan: Optional[BracketExitPlan] = None
     risk_amount: float = 0.20
+    target_ticks: int = 15
 
 
 def setup_logging(log_dir: str, level: str) -> None:
@@ -101,14 +102,16 @@ class TradingBot:
         # Adaptive Slot Allocation:
         # Cap max concurrent open positions at 2 to eliminate wave risk and control drawdowns
         is_demo = (cfg.deriv.environment is Environment.DEMO)
-        mult_slots = 3
-        rf_slots = 3
+        unbounded = (is_demo and cfg.trade_mode is TradeMode.ARENA)
+        mult_slots = 200 if unbounded else 3
+        rf_slots = 200 if unbounded else 3
+        book_slots = 200 if unbounded else 2
         mult_risk_cfg = replace(cfg.risk, max_open_positions=mult_slots)
         rf_risk_cfg = replace(cfg.risk, max_open_positions=rf_slots)
         book_risk_cfg = replace(
             cfg.risk,
-            max_open_positions=2,
-            max_daily_loss_usd=float(getattr(cfg, "per_book_daily_loss_usd", 3.00) or 3.00),
+            max_open_positions=book_slots,
+            max_daily_loss_usd=0.0 if unbounded else float(getattr(cfg, "per_book_daily_loss_usd", 3.00) or 3.00),
         )
 
         if cfg.trade_mode is TradeMode.ARENA:
@@ -116,6 +119,7 @@ class TradingBot:
                 b: RiskManager(
                     mult_risk_cfg if b == "multiplier" else (rf_risk_cfg if b == "rise_fall" else book_risk_cfg),
                     store=self.store, rf_asset_classes=cfg.rf_allowed_assets, book=b,
+                    unbounded_demo=unbounded,
                 )
                 for b in getattr(cfg, "active_books", ALL_BOOK_TYPES)
             }
@@ -482,7 +486,12 @@ class TradingBot:
                 rf_dur_ok = has_rf and (sc.asset_class != AssetClass.FOREX or any("m" in str(c.get("min_contract_duration", "")) for c in rf_contracts))
                 rf_ok = has_rf and rf_dur_ok and (mode is TradeMode.ARENA or self._rf_asset_allowed(sc))
                 rf_reason = "" if rf_ok else ("unsupported" if not has_rf else "policy_excluded")
-                rf_dur_lbl = f"{max(15, self.cfg.rise_fall_duration)}m" if sc.asset_class == AssetClass.FOREX else f"{self.cfg.rise_fall_duration}{self.cfg.rise_fall_duration_unit}"
+                rf_dur_lbl = (
+                    "Dyn 2-15m" if mode is TradeMode.ARENA and sc.asset_class != AssetClass.FOREX
+                    else (f"Dyn 15m+" if mode is TradeMode.ARENA and sc.asset_class == AssetClass.FOREX
+                          else (f"{max(15, self.cfg.rise_fall_duration)}m" if sc.asset_class == AssetClass.FOREX
+                                else f"{self.cfg.rise_fall_duration}{self.cfg.rise_fall_duration_unit}"))
+                )
                 self._arena_capabilities["rise_fall"][sc.symbol] = _cap_rec(
                     sc.symbol, sc.asset_class.value, rf_ok, rf_reason, f"{rf_dur_lbl} CALL/PUT" if rf_ok else ""
                 )
@@ -518,7 +527,7 @@ class TradingBot:
                         has_turbos = True
                         self._pair_meta[("turbos", sc.symbol)] = {"ppp": ppp_val, "fee": fee, "dist": dist}
                         self._arena_capabilities["turbos"][sc.symbol] = _cap_rec(
-                            sc.symbol, sc.asset_class.value, True, "", f"30m • {ppp_val}/pt • ${fee:.3f} fee"
+                            sc.symbol, sc.asset_class.value, True, "", f"Dyn 5-30m • {ppp_val}/pt • ${fee:.3f} fee"
                         )
                     except Exception as exc:
                         self._arena_capabilities["turbos"][sc.symbol] = _cap_rec(
@@ -555,7 +564,7 @@ class TradingBot:
                         has_vanilla = True
                         self._pair_meta[("vanilla", sc.symbol)] = {"barrier": bar_str}
                         self._arena_capabilities["vanilla"][sc.symbol] = _cap_rec(
-                            sc.symbol, sc.asset_class.value, True, "", f"60m ATM ({bar_str})"
+                            sc.symbol, sc.asset_class.value, True, "", f"Dyn 5-15m ATM ({bar_str})"
                         )
                     except Exception as exc:
                         self._arena_capabilities["vanilla"][sc.symbol] = _cap_rec(
@@ -1142,7 +1151,7 @@ class TradingBot:
                 continue
             if book_type == "rise_fall" and not unrestricted and (not self._rf_asset_allowed(sc) or rf_symbol_excluded(symbol)):
                 continue
-            if book_type == "rise_fall" and not self._rf_session_allowed(sc):
+            if book_type == "rise_fall" and not unrestricted and not self._rf_session_allowed(sc):
                 continue
             if not self._leg_enabled(book_type, symbol):
                 continue
@@ -1176,13 +1185,18 @@ class TradingBot:
                                 log.warning("sell_contract #%s failed: %s", cid, exc)
                                 tracker.selling = False
 
-            dur = b_sig.duration or (self.cfg.rise_fall_duration if book_type == "rise_fall" else 30)
+            dur = int(b_sig.duration or (self.cfg.rise_fall_duration if book_type == "rise_fall" else 30))
             dur_unit = b_sig.duration_unit or ("m" if book_type != "accumulator" else "t")
             if book_type == "rise_fall":
-                dur = self.cfg.rise_fall_duration if sc.asset_class != AssetClass.FOREX else max(15, self.cfg.rise_fall_duration)
-                if sc.asset_class == AssetClass.COMMODITIES:
+                dur_unit = b_sig.duration_unit or self.cfg.rise_fall_duration_unit
+                if sc.asset_class == AssetClass.FOREX:
+                    dur = max(15, dur)
+                    dur_unit = "m"
+                elif sc.asset_class == AssetClass.COMMODITIES:
                     dur = max(5, dur)
-                dur_unit = self.cfg.rise_fall_duration_unit
+                    dur_unit = "m"
+                elif not b_sig.duration:
+                    dur = self.cfg.rise_fall_duration
 
             intent = TradeIntent(
                 symbol=symbol, asset_class=sc.asset_class.value, direction=b_sig.direction,
@@ -1223,7 +1237,9 @@ class TradingBot:
                          o.contract_type.upper(), o.symbol, o.direction, o.stake, o.duration, o.duration_unit)
             return
 
-        for o, sig, entry_spot in pending_pairs:
+        for idx, (o, sig, entry_spot) in enumerate(pending_pairs):
+            if idx > 0:
+                await asyncio.sleep(0.25)
             pair_key = (o.contract_type, o.symbol)
             if pair_key in self._in_flight_orders:
                 continue
@@ -1245,6 +1261,7 @@ class TradingBot:
                         stake=o.stake, multiplier=o.multiplier,
                     )
 
+                target_ticks = int(getattr(o, "duration", 15) or 15) if o.contract_type == "accumulator" else 15
                 self._book_for(o.contract_type).register_open(cid, o.symbol, o.risk_amount, o.stake, contract_type=o.contract_type)
                 self._active_trackers[cid] = ActiveTradeTracker(
                     contract_id=cid, symbol=o.symbol, direction=o.direction,
@@ -1254,6 +1271,7 @@ class TradingBot:
                     pre_trade_veto=ai_reason,
                     exit_plan=exit_plan,
                     risk_amount=o.risk_amount,
+                    target_ticks=target_ticks,
                 )
                 self.store.log_open_trade(
                     contract_id=cid, symbol=o.symbol, asset_class=sc.asset_class.value,
@@ -1303,11 +1321,23 @@ class TradingBot:
             )
         if ct == "vanilla":
             meta = self._pair_meta.get(("vanilla", o.symbol), {})
-            return await self.client.buy_vanilla(
-                symbol=o.symbol, direction=o.direction, stake=o.stake,
-                duration=o.duration, duration_unit=o.duration_unit,
-                barrier=meta.get("barrier", "+0.00"),
-            )
+            bar_str = meta.get("barrier", "+0.00")
+            try:
+                return await self.client.buy_vanilla(
+                    symbol=o.symbol, direction=o.direction, stake=o.stake,
+                    duration=o.duration, duration_unit=o.duration_unit,
+                    barrier=bar_str,
+                )
+            except DerivAPIError as exc:
+                if "Barriers available are" in str(exc):
+                    b_choices = [x.strip().rstrip(".") for x in str(exc).split("are")[-1].split(",")]
+                    fallback_bar = b_choices[len(b_choices) // 2]
+                    return await self.client.buy_vanilla(
+                        symbol=o.symbol, direction=o.direction, stake=o.stake,
+                        duration=o.duration, duration_unit=o.duration_unit,
+                        barrier=fallback_bar,
+                    )
+                raise
         if ct == "higher_lower":
             return await self.client.buy_higher_lower(
                 symbol=o.symbol, direction=o.direction, stake=o.stake,
@@ -1322,7 +1352,7 @@ class TradingBot:
             )
         if ct == "accumulator":
             return await self.client.buy_accumulator(
-                symbol=o.symbol, stake=o.stake, growth_rate=0.03, take_profit=0.55,
+                symbol=o.symbol, stake=o.stake, growth_rate=0.03, take_profit=0.85,
             )
         raise ValueError(f"Unsupported contract type: {ct}")
 
@@ -1473,10 +1503,11 @@ class TradingBot:
             if tracker and not tracker.selling:
                 if tracker.contract_type == "accumulator":
                     ticks_now = int(poc.get("tick_passed") or 0)
-                    if (ticks_now >= 15 and profit > 0) or profit >= 0.55:
+                    target_ticks = int(getattr(tracker, "target_ticks", 15) or 15)
+                    if (ticks_now >= target_ticks and profit > 0) or profit >= 0.85:
                         tracker.selling = True
-                        log.info("ACCU PROFIT HARVEST [%s #%s]: tick_passed=%d profit=$%+.2f -> Closing cleanly!",
-                                 tracker.symbol, cid, ticks_now, profit)
+                        log.info("ACCU PROFIT HARVEST [%s #%s]: tick_passed=%d/%d profit=$%+.2f -> Closing cleanly!",
+                                 tracker.symbol, cid, ticks_now, target_ticks, profit)
                         try:
                             await self.client.sell_contract(cid)
                         except Exception as exc:

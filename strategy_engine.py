@@ -407,30 +407,38 @@ class StrategyEngine:
         if not unrestricted and symbol_excluded(symbol, contract_type):
             return self._rej(symbol, "excluded_symbol")
 
-        # Dedicated Forex Rise/Fall Strategy (skipped for Multipliers; XAU trap check bypassed when unrestricted)
+        # Dedicated Forex Rise/Fall Strategy (skipped for Multipliers; relaxed + _decide fallback when unrestricted)
         if contract_type == "rise_fall" and asset_class in ("forex", "commodities"):
-            return self.evaluate_forex(symbol, asset_class, candles, params, duration_limits, unrestricted=unrestricted)
+            sig_fx = self.evaluate_forex(symbol, asset_class, candles, params, duration_limits, unrestricted=unrestricted)
+            if sig_fx is not None or not unrestricted:
+                return sig_fx
 
         df = compute_indicators(candles, self.cfg)
         if contract_type in ("turbos", "vanilla"):
-            dur = 30 if contract_type == "turbos" else 60
-            return self._evaluate_trend_option(df, symbol, asset_class, contract_type, adx_min=28.0, duration=dur)
+            return self._evaluate_trend_option(
+                df, symbol, asset_class, contract_type,
+                adx_min=18.0 if unrestricted else 28.0,
+            )
         if contract_type == "higher_lower":
-            return self._evaluate_higher_lower(df, symbol, asset_class, params, duration_limits)
+            return self._evaluate_higher_lower(df, symbol, asset_class, params, duration_limits, unrestricted=unrestricted)
         if contract_type == "touch_notouch":
-            return self._evaluate_touch_notouch(df, symbol, asset_class)
+            return self._evaluate_touch_notouch(df, symbol, asset_class, unrestricted=unrestricted)
         if contract_type == "accumulator":
-            return self._evaluate_accumulator(df, symbol, asset_class)
-        return self._decide(df, len(df) - 1, symbol, asset_class, params, contract_type, duration_limits)
+            return self._evaluate_accumulator(df, symbol, asset_class, unrestricted=unrestricted)
+        return self._decide(df, len(df) - 1, symbol, asset_class, params, contract_type, duration_limits, unrestricted=unrestricted)
 
     def _make_option_signal(self, symbol: str, asset_class: str, last: pd.Series, ts: pd.Timestamp,
                             direction: str, score: float, confidence: float, regime: str,
                             duration: int, duration_unit: str, reason: str,
                             contract_variant: str = "", barrier: str = "") -> Signal:
-        snapshot = {k: float(last[k]) for k in
-                    ("rsi", "atr", "adx", "bb_pctb", "macd_hist", "macd_rel", "ema_fast", "ema_slow",
-                     "ema_trend", "ema_higher_tf", "htf_ema", "htf_slope", "atr_pctile",
-                     "ext_trend_z", "body_ratio", "clv")}
+        snapshot = {
+            k: (float(last.get(k)) if last.get(k) is not None and pd.notna(last.get(k)) else 0.0)
+            for k in (
+                "rsi", "atr", "adx", "bb_pctb", "macd_hist", "macd_rel", "ema_fast", "ema_slow",
+                "ema_trend", "ema_higher_tf", "htf_ema", "htf_slope", "atr_pctile",
+                "ext_trend_z", "body_ratio", "clv",
+            )
+        }
         snapshot["close"] = float(last["close"])
         return Signal(
             symbol=symbol, asset_class=asset_class, direction=direction,
@@ -442,12 +450,12 @@ class StrategyEngine:
         )
 
     def _evaluate_trend_option(self, df: pd.DataFrame, symbol: str, asset_class: str,
-                               contract_type: str, adx_min: float = 28.0,
-                               duration: int = 30) -> Optional[Signal]:
-        """EMA9/EMA21/EMA50 alignment + ADX>28 strategy (validated for 1HZ10V 30m Turbos)."""
+                               contract_type: str, adx_min: float = 18.0) -> Optional[Signal]:
+        """EMA alignment + ADX trend setup with dynamic duration across regimes."""
         last = df.iloc[-1]
         ts = df.index[-1]
         adx = float(last["adx"])
+        atrp = float(last.get("atr_pctile", 0.50))
         ef, es, et = float(last["ema_fast"]), float(last["ema_slow"]), float(last["ema_trend"])
         if not all(map(np.isfinite, (adx, ef, es, et, float(last["atr"])))) or float(last["atr"]) <= 0:
             return self._rej(symbol, f"{contract_type}_nan")
@@ -459,59 +467,73 @@ class StrategyEngine:
             d_str, score = "short", -4.5
         else:
             return self._rej(symbol, f"{contract_type}_ema")
+        if contract_type == "turbos":
+            dur = 5 if (adx >= 34 or atrp >= 0.70) else (10 if adx >= 26 else (15 if adx >= 21 else 30))
+        else:
+            # Universal ATM Vanilla window across all Volatility indices ([5, 10, 15] mins)
+            dur = 5 if (adx >= 32 or atrp >= 0.70) else (10 if adx >= 23 else 15)
         conf = min(0.95, 0.65 + (adx - adx_min) / 60.0)
         return self._make_option_signal(
             symbol, asset_class, last, ts, d_str, score, conf, "trend",
-            duration, "m", f"{contract_type.upper()} EMA+ADX({adx:.1f})",
+            dur, "m", f"{contract_type.upper()} {dur}m EMA+ADX({adx:.1f})",
         )
 
     def _evaluate_higher_lower(self, df: pd.DataFrame, symbol: str, asset_class: str,
                                params: StrategyParams,
-                               duration_limits: Optional[Tuple[int, int]]) -> Optional[Signal]:
-        """High-conviction Higher/Lower ITM barrier setup on strong directional signals."""
-        sig = self._decide(df, len(df) - 1, symbol, asset_class, params, "multiplier", duration_limits)
+                               duration_limits: Optional[Tuple[int, int]],
+                               unrestricted: bool = False) -> Optional[Signal]:
+        """Higher/Lower ITM barrier setup with dynamic duration (2m-10m)."""
+        sig = self._decide(df, len(df) - 1, symbol, asset_class, params, "higher_lower", duration_limits, unrestricted=unrestricted)
         if not sig:
             return None
         off = max(0.01, round(sig.atr * 0.40, 2))
         bar_str = f"-{off:.2f}" if sig.direction == "long" else f"+{off:.2f}"
+        dyn_dur = max(2, min(10, int(sig.duration or 5)))
         return Signal(
             symbol=sig.symbol, asset_class=sig.asset_class, direction=sig.direction,
             score=sig.score, confidence=sig.confidence, regime=sig.regime,
             price=sig.price, atr=sig.atr, bar_time=sig.bar_time,
             indicators=sig.indicators, components=sig.components,
-            duration=5, duration_unit="m", duration_reason="Higher/Lower 5m ITM",
+            duration=dyn_dur, duration_unit="m", duration_reason=f"Higher/Lower {dyn_dur}m dynamic ITM",
             contract_variant="HIGHER" if sig.direction == "long" else "LOWER",
             barrier=bar_str,
         )
 
-    def _evaluate_touch_notouch(self, df: pd.DataFrame, symbol: str, asset_class: str) -> Optional[Signal]:
-        """Volatility-regime Touch (expansion) vs NoTouch (compression) 5m setup."""
+    def _evaluate_touch_notouch(self, df: pd.DataFrame, symbol: str, asset_class: str,
+                                unrestricted: bool = False) -> Optional[Signal]:
+        """Volatility-regime Touch (expansion) vs NoTouch (compression) with dynamic duration."""
         last = df.iloc[-1]
         ts = df.index[-1]
         atr = float(last["atr"])
         atrp = float(last["atr_pctile"])
+        adx = float(last.get("adx", 20.0))
         if not np.isfinite(atr) or atr <= 0 or not np.isfinite(atrp):
             return self._rej(symbol, "tnt_nan")
+        hi_th = 0.60 if unrestricted else 0.75
+        lo_th = 0.40 if unrestricted else 0.25
         off = max(0.02, round(atr * 0.50, 2))
-        if atrp > 0.75:
+        if atrp >= hi_th:
             variant = "ONETOUCH"
             direction = "long" if float(last["close"]) >= float(last["ema_fast"]) else "short"
             bar_str = f"+{off:.2f}" if direction == "long" else f"-{off:.2f}"
+            dur = 3 if (atrp >= 0.85 or adx >= 32) else (5 if atrp >= 0.72 else 8)
             return self._make_option_signal(
                 symbol, asset_class, last, ts, direction, 4.0, 0.72, "high_vol",
-                5, "m", f"ONETOUCH expansion (atrp={atrp:.2f})", contract_variant=variant, barrier=bar_str,
+                dur, "m", f"ONETOUCH {dur}m (atrp={atrp:.2f})", contract_variant=variant, barrier=bar_str,
             )
-        if atrp < 0.25:
+        if atrp <= lo_th:
             variant = "NOTOUCH"
             bar_str = f"+{off:.2f}"
+            dur = 12 if atrp <= 0.15 else (8 if atrp <= 0.28 else 5)
             return self._make_option_signal(
                 symbol, asset_class, last, ts, "long", 4.0, 0.72, "range",
-                5, "m", f"NOTOUCH compression (atrp={atrp:.2f})", contract_variant=variant, barrier=bar_str,
+                dur, "m", f"NOTOUCH {dur}m (atrp={atrp:.2f})", contract_variant=variant, barrier=bar_str,
             )
         return self._rej(symbol, "tnt_neutral_vol")
 
-    def _evaluate_accumulator(self, df: pd.DataFrame, symbol: str, asset_class: str) -> Optional[Signal]:
-        """Enter Accumulators only during calm volatility / non-spike bars."""
+    def _evaluate_accumulator(self, df: pd.DataFrame, symbol: str, asset_class: str,
+                              unrestricted: bool = False) -> Optional[Signal]:
+        """Enter Accumulators in calm/moderate volatility with dynamic tick targets (10t/15t/20t)."""
         last = df.iloc[-1]
         ts = df.index[-1]
         atr = float(last["atr"])
@@ -519,11 +541,14 @@ class StrategyEngine:
         rng = float(last["high"]) - float(last["low"])
         if not np.isfinite(atr) or atr <= 0 or not np.isfinite(atrp):
             return self._rej(symbol, "accu_nan")
-        if atrp > 0.45 or rng > 1.2 * atr:
+        max_atrp = 0.65 if unrestricted else 0.45
+        max_rng = 1.5 if unrestricted else 1.2
+        if atrp > max_atrp or rng > max_rng * atr:
             return self._rej(symbol, "accu_high_vol")
+        ticks_target = 20 if atrp < 0.25 else (15 if atrp < 0.45 else 10)
         return self._make_option_signal(
             symbol, asset_class, last, ts, "long", 3.8, 0.70, "range",
-            15, "t", f"ACCU calm regime (atrp={atrp:.2f})", contract_variant="ACCU",
+            ticks_target, "t", f"ACCU {ticks_target}t calm (atrp={atrp:.2f})", contract_variant="ACCU",
         )
 
     def evaluate_forex(self, symbol: str, asset_class: str, candles: pd.DataFrame,
@@ -658,7 +683,8 @@ class StrategyEngine:
 
     def _decide(self, df: pd.DataFrame, pos: int, symbol: str, asset_class: str,
                 params: StrategyParams, contract_type: str,
-                limits: Optional[Tuple[int, int]]) -> Optional[Signal]:
+                limits: Optional[Tuple[int, int]],
+                unrestricted: bool = False) -> Optional[Signal]:
         T, sym = self.tuning, symbol.upper()
         last, prev = df.iloc[pos], df.iloc[pos - 1]
         if last[_NEEDED].isna().any() or last["atr"] <= 0:
@@ -680,21 +706,27 @@ class StrategyEngine:
             return self._rej(symbol, "blocked_regime")
         adx = float(last["adx"])
         is_fx_mult = (contract_type == "multiplier" and asset_class in ("forex", "commodities"))
-        adx_floor = 15.0 if is_fx_mult else self._adx_floor(sym)
-        atr_floor = 0.10 if is_fx_mult else T.atr_pctile_floor
+        is_relaxed = is_fx_mult or unrestricted
+        adx_floor = 12.0 if unrestricted else (15.0 if is_fx_mult else self._adx_floor(sym))
+        atr_floor = 0.05 if unrestricted else (0.10 if is_fx_mult else T.atr_pctile_floor)
         if adx < adx_floor:
             return self._rej(symbol, "adx_floor")
         if float(last["atr_pctile"]) < atr_floor and not _SPIKE_RE.match(sym):
             return self._rej(symbol, "dead_market")      # Boom/Crash are exempt: tick drift is normal
 
-        # Standard 5-component confluence across all contract types (eliminates 75%-bar coin-flip churn)
+        # Standard 5-component confluence across all contract types
         votes = self._votes(df, pos)
         w = params.component_weights
         score = sum(w.get(k, 1.0) * v for k, v in votes.items())
         denom = sum(w.get(k, 1.0) for k in votes) or 1.0
         norm = score / denom
-        score_floor = 3.0 if is_fx_mult else MIN_SCORE_FLOOR
-        eff_min_score = min(float(params.min_score), score_floor) if is_fx_mult else max(score_floor, float(params.min_score))
+        if unrestricted and contract_type in ("rise_fall", "higher_lower"):
+            score_floor = 1.0
+        elif is_relaxed:
+            score_floor = 1.5
+        else:
+            score_floor = MIN_SCORE_FLOOR
+        eff_min_score = min(float(params.min_score), score_floor) if is_relaxed else max(score_floor, float(params.min_score))
         need = eff_min_score / len(COMPONENTS)
         if norm >= need:
             d = 1
@@ -710,14 +742,18 @@ class StrategyEngine:
         if sym.startswith("CRASH") and d < 0:
             return self._rej(symbol, "crash_counter_drift")
 
-        fail = self._gates(d, last, prev, adx, sym, params, contract_type, is_fx_mult=is_fx_mult)
+        fail = self._gates(d, last, prev, adx, sym, params, contract_type, is_fx_mult=is_relaxed)
         if fail:
             return self._rej(symbol, fail)
 
-        snapshot = {k: float(last[k]) for k in
-                    ("rsi", "atr", "adx", "bb_pctb", "macd_hist", "macd_rel", "ema_fast", "ema_slow",
-                     "ema_trend", "ema_higher_tf", "htf_ema", "htf_slope", "atr_pctile",
-                     "ext_trend_z", "body_ratio", "clv")}
+        snapshot = {
+            k: (float(last.get(k)) if last.get(k) is not None and pd.notna(last.get(k)) else 0.0)
+            for k in (
+                "rsi", "atr", "adx", "bb_pctb", "macd_hist", "macd_rel", "ema_fast", "ema_slow",
+                "ema_trend", "ema_higher_tf", "htf_ema", "htf_slope", "atr_pctile",
+                "ext_trend_z", "body_ratio", "clv",
+            )
+        }
         snapshot["close"] = float(last["close"])
         dur, why = calculate_dynamic_duration(symbol, asset_class, last, regime, limits)
         self.last_reject.pop(symbol, None)
@@ -725,7 +761,7 @@ class StrategyEngine:
             symbol=symbol, asset_class=asset_class, direction="long" if d > 0 else "short",
             score=float(score), confidence=min(1.0, abs(norm)), regime=regime,
             price=float(last["close"]), atr=float(last["atr"]), bar_time=ts,
-            indicators=snapshot, components=votes, duration=dur, duration_reason=why,
+            indicators=snapshot, components=votes, duration=dur, duration_unit="m", duration_reason=why,
         )
 
     def _gates(self, d: int, last: pd.Series, prev: Optional[pd.Series], adx: float, sym: str, params: StrategyParams,
@@ -737,65 +773,73 @@ class StrategyEngine:
 
         # Volatility Expansion Gate (adapted from day-trader-skill)
         # Dead markets (< 20th percentile ATR) produce chop, spread traps and slippage
-        atr_floor = 0.10 if is_fx_mult else T.atr_pctile_floor
+        atr_floor = 0.05 if is_fx_mult else T.atr_pctile_floor
         if float(last.get("atr_pctile", 0.50)) < atr_floor:
             return "low_volatility"
 
-        # Minimum Candle Range: must be at least 0.35 * ATR (rejects micro-bars)
+        # Minimum Candle Range: must be at least 0.35 * ATR (0.20 * ATR in relaxed demo)
         candle_range = max(1e-12, float(last["high"]) - float(last["low"]))
-        if candle_range < 0.35 * atr:
+        if candle_range < (0.20 if is_fx_mult else 0.35) * atr:
             return "micro_range"
 
         # candle conviction: body size, direction, and close location (rejects wick-heavy bars)
-        min_body = 0.20 if is_fx_mult else (T.min_body_rise_fall if rf else T.min_body_multiplier)
+        min_body = 0.12 if is_fx_mult else (T.min_body_rise_fall if rf else T.min_body_multiplier)
         if float(last["body_ratio"]) < min_body \
                 or d * (close - float(last["open"])) <= 0:
             return "candle_body"
         clv = float(last["clv"]) if d > 0 else 1.0 - float(last["clv"])
-        min_clv = 0.35 if is_fx_mult else (T.min_clv_rise_fall if rf else T.min_clv_multiplier)
+        min_clv = 0.25 if is_fx_mult else (T.min_clv_rise_fall if rf else T.min_clv_multiplier)
         if clv < min_clv:
             return "candle_close"
 
         # Micro-Pullback Trap Filter (adapted from day-trader-skill trader-entry)
         # Long: Close must not fail below prior bar low; Short: Close must not fail above prior bar high
-        if prev is not None:
+        if prev is not None and not is_fx_mult:
             if d > 0 and close < float(prev["low"]):
                 return "bull_trap"
             elif d < 0 and close > float(prev["high"]):
                 return "bear_trap"
 
-        # higher-timeframe trend must agree for Multipliers (trend following)
-        if not rf and (d * (close - float(last["htf_ema"])) < 0 or d * float(last["htf_slope"]) <= 0):
+        # higher-timeframe trend must agree for restricted Multipliers (trend following)
+        if not rf and not is_fx_mult and (d * (close - float(last["htf_ema"])) < 0 or d * float(last["htf_slope"]) <= 0):
             return "htf_trend"
 
         # base-timeframe structure
-        if d * (float(last["ema_fast"]) - float(last["ema_slow"])) < T.min_spread_atr * atr:
+        min_spread = -0.25 if is_fx_mult else T.min_spread_atr
+        if d * (float(last["ema_fast"]) - float(last["ema_slow"])) < min_spread * atr:
             return "ema_structure"
         ext_fast = d * (close - float(last["ema_fast"])) / atr
-        cap_fast = T.max_ext_fast_atr
-        if _JUMP_RE.match(sym):
+        cap_fast = max(T.max_ext_fast_atr, 2.5) if is_fx_mult else T.max_ext_fast_atr
+        if _JUMP_RE.match(sym) and not is_fx_mult:
             cap_fast = min(cap_fast, T.jump_max_ext_fast_atr)       # don't chase jump-gap tops
         elif _SPIKE_RE.match(sym):
             cap_fast = max(cap_fast, T.boom_crash_max_ext_fast_atr)
-        if ext_fast < 0 or ext_fast > cap_fast:
+        min_ext_fast = -0.50 if is_fx_mult else 0.0
+        if ext_fast < min_ext_fast or ext_fast > cap_fast:
             return "ext_fast"
-        if d * (close - float(last["ema_trend"])) < 0 or d * float(last["ext_trend_z"]) > T.max_ext_trend_z:
+        min_trend_atr = -0.50 if is_fx_mult else 0.0
+        max_trend_z = 3.2 if is_fx_mult else T.max_ext_trend_z
+        if d * (close - float(last["ema_trend"])) < min_trend_atr * atr or d * float(last["ext_trend_z"]) > max_trend_z:
             return "ext_trend"
 
         # oscillator zones (mirrored for shorts)
         max_bb, max_rsi = self._bounds(adx, sym)
         rsi = float(last["rsi"]) if d > 0 else 100.0 - float(last["rsi"])
         cap = params.rsi_long_max if d > 0 else 100.0 - params.rsi_short_min
-        if not (T.rsi_floor <= rsi <= min(max_rsi, float(cap))):
+        eff_rsi_floor = 18.0 if is_fx_mult else T.rsi_floor
+        eff_rsi_max = 84.0 if is_fx_mult else min(max_rsi, float(cap))
+        if not (eff_rsi_floor <= rsi <= eff_rsi_max):
             return "rsi_zone"
         pb = float(last["bb_pctb"]) if d > 0 else 1.0 - float(last["bb_pctb"])
-        if not (T.pctb_floor <= pb <= max_bb):
+        eff_bb_floor = 0.02 if is_fx_mult else T.pctb_floor
+        eff_bb_max = 1.05 if is_fx_mult else max_bb
+        if not (eff_bb_floor <= pb <= eff_bb_max):
             return "bb_zone"
-        if pb > T.exhaustion_pctb and rsi > T.exhaustion_rsi:
+        if not is_fx_mult and pb > T.exhaustion_pctb and rsi > T.exhaustion_rsi:
             return "exhaustion"
 
         # momentum
-        if d * float(last["macd_hist"]) <= 0 or d * float(last["macd_rel"]) < T.min_macd_rel:
+        if not is_fx_mult and (d * float(last["macd_hist"]) <= 0 or d * float(last["macd_rel"]) < T.min_macd_rel):
             return "macd"
         return None
 

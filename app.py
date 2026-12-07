@@ -407,7 +407,7 @@ def get_dashboard_data():
         data["eligible_asset_count"] = len(seen_eligible_syms)
 
         # 2. Open Trades query (live contracts - ignores stale rows older than 10m)
-        q_open = "SELECT * FROM trades WHERE (status = 'open' OR pnl IS NULL) AND entry_time >= (strftime('%s', 'now') - 600) ORDER BY id DESC LIMIT 10"
+        q_open = "SELECT * FROM trades WHERE (status = 'open' OR pnl IS NULL) AND entry_time >= (strftime('%s', 'now') - 3600) ORDER BY id DESC LIMIT 50"
         open_rows = cur.execute(q_open).fetchall()
         open_list = []
         for r in open_rows:
@@ -800,7 +800,12 @@ except ImportError:
                         if ar["gate_state"] == "paused":
                             st_badge = "<span class='badge badge-lost'>⏸️ PAUSED</span>"
                         elif ar["gate_state"] == "benched":
-                            st_badge = "<span class='badge' style='background:rgba(245,158,11,0.16);color:#fbbf24;'>⚠️ AUTO-BENCHED</span>"
+                            is_arena_demo = (
+                                active_mode == "arena"
+                                and os.environ.get("DERIV_ENV", "demo").strip().lower() == "demo"
+                            )
+                            benched_lbl = "⚠️ LOSING (ACTIVE)" if is_arena_demo else "⚠️ AUTO-BENCHED"
+                            st_badge = f"<span class='badge' style='background:rgba(245,158,11,0.16);color:#fbbf24;'>{benched_lbl}</span>"
                         else:
                             st_badge = "<span class='badge badge-won'>🟢 ACTIVE</span>"
                         tbtn_lbl = "Enable" if ar["paused"] else "Pause"
