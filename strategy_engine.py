@@ -53,6 +53,7 @@ from collections import Counter
 from dataclasses import asdict, dataclass, field
 from typing import Dict, Iterator, Optional, Tuple
 
+import numpy as np
 import pandas as pd
 import pandas_ta as ta
 

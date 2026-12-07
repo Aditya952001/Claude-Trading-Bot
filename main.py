@@ -1101,6 +1101,7 @@ class TradingBot:
             return
 
         # Evaluate every active book that supports this symbol on the shared bar feed
+        mode = self.cfg.trade_mode
         unrestricted = (mode is TradeMode.ARENA)
         weight = params.asset_class_weights.get(sc.asset_class.value, 1.0)
         balance = None
