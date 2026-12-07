@@ -86,6 +86,8 @@ DEFAULT_SYMBOLS: Tuple[SymbolConfig, ...] = (
     # Forex & Gold (Weekdays only — 5m candles; skipped automatically when weekend market is closed)
     SymbolConfig("frxXAUUSD", AssetClass.COMMODITIES, multiplier=300, granularity=300, supports_rise_fall=False),
     SymbolConfig("frxEURUSD", AssetClass.FOREX, multiplier=500, granularity=300, supports_rise_fall=False),
+    # Rise/Fall (5m expiry, 92% payout — 30-day 3-period validated: 158t 55.7% WR +$10.96)
+    SymbolConfig("JD10", AssetClass.SYNTHETIC, multiplier=100, granularity=60, supports_multiplier=False, supports_rise_fall=True),
 )
 
 
@@ -304,13 +306,13 @@ class Config:
             rf_edge_symbol_min_trades=int(os.getenv("RF_EDGE_SYMBOL_MIN_TRADES", RiskConfig.rf_edge_symbol_min_trades)),
             confidence_staking=os.getenv("CONFIDENCE_STAKING", "false").lower() in ("true", "1", "yes"),
         )
-        mode_str = os.getenv("TRADE_MODE", "multiplier").lower()
+        mode_str = os.getenv("TRADE_MODE", "hybrid").lower()
         try:
             trade_mode = TradeMode(mode_str)
         except ValueError:
-            trade_mode = TradeMode.MULTIPLIER
+            trade_mode = TradeMode.HYBRID
 
-        rf_duration = int(os.getenv("RISE_FALL_DURATION", "3"))
+        rf_duration = int(os.getenv("RISE_FALL_DURATION", "5"))
         rf_unit = os.getenv("RISE_FALL_DURATION_UNIT", "m")
 
         tg_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()

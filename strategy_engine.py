@@ -563,9 +563,12 @@ class StrategyEngine:
         if params.is_blocked(asset_class, regime):
             return self._rej(symbol, "blocked_regime")
         adx = float(last["adx"])
-        if adx < self._adx_floor(sym):
+        is_fx_mult = (contract_type == "multiplier" and asset_class in ("forex", "commodities"))
+        adx_floor = 15.0 if is_fx_mult else self._adx_floor(sym)
+        atr_floor = 0.10 if is_fx_mult else T.atr_pctile_floor
+        if adx < adx_floor:
             return self._rej(symbol, "adx_floor")
-        if float(last["atr_pctile"]) < T.atr_pctile_floor and not _SPIKE_RE.match(sym):
+        if float(last["atr_pctile"]) < atr_floor and not _SPIKE_RE.match(sym):
             return self._rej(symbol, "dead_market")      # Boom/Crash are exempt: tick drift is normal
 
         # Standard 5-component confluence across all contract types (eliminates 75%-bar coin-flip churn)
@@ -574,7 +577,9 @@ class StrategyEngine:
         score = sum(w.get(k, 1.0) * v for k, v in votes.items())
         denom = sum(w.get(k, 1.0) for k in votes) or 1.0
         norm = score / denom
-        need = max(MIN_SCORE_FLOOR, float(params.min_score)) / len(COMPONENTS)
+        score_floor = 3.0 if is_fx_mult else MIN_SCORE_FLOOR
+        eff_min_score = min(float(params.min_score), score_floor) if is_fx_mult else max(score_floor, float(params.min_score))
+        need = eff_min_score / len(COMPONENTS)
         if norm >= need:
             d = 1
         elif norm <= -need:
@@ -589,7 +594,7 @@ class StrategyEngine:
         if sym.startswith("CRASH") and d < 0:
             return self._rej(symbol, "crash_counter_drift")
 
-        fail = self._gates(d, last, prev, adx, sym, params, contract_type)
+        fail = self._gates(d, last, prev, adx, sym, params, contract_type, is_fx_mult=is_fx_mult)
         if fail:
             return self._rej(symbol, fail)
 
@@ -608,7 +613,7 @@ class StrategyEngine:
         )
 
     def _gates(self, d: int, last: pd.Series, prev: Optional[pd.Series], adx: float, sym: str, params: StrategyParams,
-               contract_type: str) -> Optional[str]:
+               contract_type: str, is_fx_mult: bool = False) -> Optional[str]:
         """All hard gates in direction space (d=+1 long, d=-1 short). Returns failing gate or None."""
         T = self.tuning
         close, atr = float(last["close"]), float(last["atr"])
@@ -616,7 +621,8 @@ class StrategyEngine:
 
         # Volatility Expansion Gate (adapted from day-trader-skill)
         # Dead markets (< 20th percentile ATR) produce chop, spread traps and slippage
-        if float(last.get("atr_pctile", 0.50)) < T.atr_pctile_floor:
+        atr_floor = 0.10 if is_fx_mult else T.atr_pctile_floor
+        if float(last.get("atr_pctile", 0.50)) < atr_floor:
             return "low_volatility"
 
         # Minimum Candle Range: must be at least 0.35 * ATR (rejects micro-bars)
@@ -625,11 +631,13 @@ class StrategyEngine:
             return "micro_range"
 
         # candle conviction: body size, direction, and close location (rejects wick-heavy bars)
-        if float(last["body_ratio"]) < (T.min_body_rise_fall if rf else T.min_body_multiplier) \
+        min_body = 0.20 if is_fx_mult else (T.min_body_rise_fall if rf else T.min_body_multiplier)
+        if float(last["body_ratio"]) < min_body \
                 or d * (close - float(last["open"])) <= 0:
             return "candle_body"
         clv = float(last["clv"]) if d > 0 else 1.0 - float(last["clv"])
-        if clv < (T.min_clv_rise_fall if rf else T.min_clv_multiplier):
+        min_clv = 0.35 if is_fx_mult else (T.min_clv_rise_fall if rf else T.min_clv_multiplier)
+        if clv < min_clv:
             return "candle_close"
 
         # Micro-Pullback Trap Filter (adapted from day-trader-skill trader-entry)
