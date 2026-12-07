@@ -23,7 +23,7 @@ except ImportError:
 
 # Global state
 bot_process = None
-active_mode = os.environ.get("TRADE_MODE", "hybrid").strip().lower()
+active_mode = os.environ.get("TRADE_MODE", "arena").strip().lower()
 _bot_lock = threading.Lock()
 
 def start_bot_process(mode=None):
@@ -111,8 +111,40 @@ def get_recent_logs(lines=45):
     except Exception as e:
         return f"Error reading logs: {e}"
 
+BOOK_META = [
+    ("turbos", "🚀 Turbos", "30m EMA+ADX"),
+    ("rise_fall", "⚡ Rise / Fall", "5m CALL/PUT"),
+    ("multiplier", "🟣 Multiplier", "Drift / Forex"),
+    ("higher_lower", "🎯 Higher / Lower", "5m ITM Barrier"),
+    ("touch_notouch", "📍 Touch / No Touch", "5m Vol Regime"),
+    ("vanilla", "💎 Vanillas", "60m ATM Option"),
+    ("accumulator", "📈 Accumulators", "3% 15-Tick Cap"),
+]
+
+
+def _toggle_paused_pair(pair_key: str) -> None:
+    """Toggle manual pause state for a '<book>:<symbol>' pair in SQLite kv."""
+    db_path = "data/bot_memory.sqlite3"
+    if not pair_key or ":" not in pair_key or not os.path.exists(db_path):
+        return
+    try:
+        conn = sqlite3.connect(db_path, timeout=5.0)
+        cur = conn.cursor()
+        row = cur.execute("SELECT value FROM kv WHERE key='paused_pairs'").fetchone()
+        paused = set(json.loads(row[0])) if (row and row[0]) else set()
+        if pair_key in paused:
+            paused.remove(pair_key)
+        else:
+            paused.add(pair_key)
+        cur.execute("INSERT OR REPLACE INTO kv (key, value) VALUES ('paused_pairs', ?)", (json.dumps(sorted(paused)),))
+        conn.commit()
+        conn.close()
+    except Exception:
+        pass
+
+
 def get_dashboard_data():
-    """Extract live telemetry, today's PnL, book breakdowns, and open/recent trades."""
+    """Extract live telemetry, today's PnL, multi-method book breakdowns, and per-asset leaderboards."""
     db_path = "data/bot_memory.sqlite3"
     IST = timezone(timedelta(hours=5, minutes=30))
     now_ist = datetime.now(timezone.utc).astimezone(IST)
@@ -121,6 +153,10 @@ def get_dashboard_data():
     session_reset_epoch = float(os.getenv("DASHBOARD_RESET_EPOCH", "0.0") or "0.0")
     today_start_epoch = max(midnight_ist_epoch, session_reset_epoch) if session_reset_epoch > midnight_ist_epoch else midnight_ist_epoch
 
+    default_books = {
+        k: {"trades": 0, "wins": 0, "losses": 0, "wr": 0.0, "pnl": 0.0}
+        for k, _, _ in BOOK_META
+    }
     data = {
         "ist_time": now_ist.strftime("%H:%M:%S IST"),
         "today_date": now_ist.strftime("%b %d, %Y"),
@@ -141,6 +177,11 @@ def get_dashboard_data():
         "mult_losses": 0,
         "mult_wr": 0.0,
         "mult_pnl": 0.0,
+        "books": default_books,
+        "book_assets": {k: [] for k, _, _ in BOOK_META},
+        "book_skipped": {k: [] for k, _, _ in BOOK_META},
+        "eligible_asset_count": 0,
+        "paused_pairs": [],
         "open_trades": [],
         "recent_trades": [],
     }
@@ -160,7 +201,6 @@ def get_dashboard_data():
                 _cur.execute("SELECT value FROM kv WHERE key IN ('risk_state:rise_fall', 'risk_state')")
                 for _r in _cur.fetchall():
                     if _r and _r[0]:
-                        import json
                         s = json.loads(_r[0])
                         eq = float(s.get("day_start_equity", 0.0)) + float(s.get("realized_pnl_today", 0.0))
                         if eq > 0:
@@ -257,6 +297,114 @@ def get_dashboard_data():
             data["mult_losses"] = mult_losses
             data["mult_pnl"] = round(float(row['mult_pnl'] or 0.0), 2)
             data["mult_wr"] = round((mult_wins / mult_total * 100.0), 1) if mult_total > 0 else 0.0
+
+        # Per-method book breakdown
+        for b_row in cur.execute(
+            """
+            SELECT contract_type,
+                   COUNT(*) as total,
+                   SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END) as wins,
+                   SUM(CASE WHEN pnl < 0 THEN 1 ELSE 0 END) as losses,
+                   SUM(COALESCE(pnl, 0.0)) as net_pnl
+            FROM trades WHERE entry_time >= ?
+            GROUP BY contract_type
+            """,
+            (today_start_epoch,),
+        ).fetchall():
+            b_key = str(b_row["contract_type"] or "multiplier").lower()
+            if b_key not in data["books"]:
+                data["books"][b_key] = {"trades": 0, "wins": 0, "losses": 0, "wr": 0.0, "pnl": 0.0}
+            t_cnt = int(b_row["total"] or 0)
+            w_cnt = int(b_row["wins"] or 0)
+            l_cnt = int(b_row["losses"] or 0)
+            data["books"][b_key] = {
+                "trades": t_cnt,
+                "wins": w_cnt,
+                "losses": l_cnt,
+                "wr": round((w_cnt / t_cnt * 100.0), 1) if t_cnt > 0 else 0.0,
+                "pnl": round(float(b_row["net_pnl"] or 0.0), 2),
+            }
+
+        # Load arena capabilities & paused pairs from kv
+        arena_caps = {}
+        paused_set = set()
+        for kv_row in cur.execute("SELECT key, value FROM kv WHERE key IN ('arena_capabilities', 'paused_pairs')").fetchall():
+            if kv_row["key"] == "arena_capabilities" and kv_row["value"]:
+                arena_caps = json.loads(kv_row["value"])
+            elif kv_row["key"] == "paused_pairs" and kv_row["value"]:
+                paused_set = set(json.loads(kv_row["value"]))
+        data["paused_pairs"] = sorted(paused_set)
+
+        # Per-(book, symbol) stats for today
+        pair_stats = {}
+        for p_row in cur.execute(
+            """
+            SELECT contract_type, symbol,
+                   COUNT(*) as total,
+                   SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END) as wins,
+                   SUM(CASE WHEN pnl < 0 THEN 1 ELSE 0 END) as losses,
+                   SUM(COALESCE(pnl, 0.0)) as net_pnl,
+                   AVG(CASE WHEN pnl > 0 THEN pnl ELSE NULL END) as avg_win,
+                   AVG(CASE WHEN pnl < 0 THEN pnl ELSE NULL END) as avg_loss
+            FROM trades WHERE entry_time >= ?
+            GROUP BY contract_type, symbol
+            """,
+            (today_start_epoch,),
+        ).fetchall():
+            bt = str(p_row["contract_type"] or "multiplier").lower()
+            sym = str(p_row["symbol"] or "")
+            pair_stats[(bt, sym)] = {
+                "trades": int(p_row["total"] or 0),
+                "wins": int(p_row["wins"] or 0),
+                "losses": int(p_row["losses"] or 0),
+                "net_pnl": round(float(p_row["net_pnl"] or 0.0), 2),
+                "avg_win": float(p_row["avg_win"] or 0.0),
+                "avg_loss": float(p_row["avg_loss"] or 0.0),
+            }
+
+        seen_eligible_syms = set()
+        for b_key, _, _ in BOOK_META:
+            cap_map = arena_caps.get(b_key, {})
+            # Include any symbol with live trades even if capabilities aren't seeded yet
+            all_syms = set(cap_map.keys()) | {s for (bt, s) in pair_stats if bt == b_key}
+            rows_list = []
+            skipped_list = []
+            for sym in sorted(all_syms):
+                rec = cap_map.get(sym, {"symbol": sym, "asset_class": "-", "eligible": True, "reason": "", "info": ""})
+                st = pair_stats.get((b_key, sym), {"trades": 0, "wins": 0, "losses": 0, "net_pnl": 0.0, "avg_win": 0.0, "avg_loss": 0.0})
+                if not rec.get("eligible", True) and st["trades"] == 0:
+                    skipped_list.append(f"{sym} ({rec.get('reason', 'unsupported')})")
+                    continue
+                if rec.get("eligible", True):
+                    seen_eligible_syms.add(sym)
+                t_cnt = st["trades"]
+                w_cnt = st["wins"]
+                wr = round((w_cnt / t_cnt * 100.0), 1) if t_cnt > 0 else 0.0
+                pair_id = f"{b_key}:{sym}"
+                if pair_id in paused_set:
+                    gate_state = "paused"
+                elif st["net_pnl"] <= -1.00 or (st["net_pnl"] < -0.30 and t_cnt >= 3 and wr < 40.0):
+                    gate_state = "benched"
+                else:
+                    gate_state = "active"
+                rows_list.append({
+                    "symbol": sym,
+                    "asset_class": rec.get("asset_class", "-"),
+                    "info": rec.get("info", ""),
+                    "trades": t_cnt,
+                    "wins": w_cnt,
+                    "losses": st["losses"],
+                    "wr": wr,
+                    "avg_win": st["avg_win"],
+                    "avg_loss": st["avg_loss"],
+                    "net_pnl": st["net_pnl"],
+                    "gate_state": gate_state,
+                    "paused": pair_id in paused_set,
+                })
+            rows_list.sort(key=lambda r: (r["net_pnl"], r["trades"], r["wins"]), reverse=True)
+            data["book_assets"][b_key] = rows_list
+            data["book_skipped"][b_key] = skipped_list
+        data["eligible_asset_count"] = len(seen_eligible_syms)
 
         # 2. Open Trades query (live contracts - ignores stale rows older than 10m)
         q_open = "SELECT * FROM trades WHERE (status = 'open' OR pnl IS NULL) AND entry_time >= (strftime('%s', 'now') - 600) ORDER BY id DESC LIMIT 10"
@@ -432,12 +580,29 @@ except ImportError:
                         self.wfile.write(b"Database file not found.")
                     return
 
-            # Handle 1-click mode switch from URL (e.g. /?mode=multiplier)
-            msg = ""
+            # Handle 1-click mode switch or pair toggle with 302 redirect (prevents mode reset on refresh)
             if "mode" in query:
                 req_mode = query["mode"][0].lower()
-                if req_mode in ("rise_fall", "multiplier", "hybrid"):
-                    msg = f"<div class='toast success'>⚡ Mode switched to <b>{req_mode.upper()}</b> (PID: {start_bot_process(req_mode)})</div>"
+                if req_mode in ("arena", "hybrid", "turbos", "rise_fall", "multiplier"):
+                    start_bot_process(req_mode)
+                self.send_response(302)
+                self.send_header("Location", "/")
+                self.end_headers()
+                return
+
+            if "toggle_pair" in query:
+                pair_key = query["toggle_pair"][0]
+                tab_q = query.get("tab", ["turbos"])[0]
+                _toggle_paused_pair(pair_key)
+                self.send_response(302)
+                self.send_header("Location", f"/?tab={tab_q}")
+                self.end_headers()
+                return
+
+            msg = ""
+            selected_tab = query.get("tab", ["turbos"])[0].lower()
+            if selected_tab not in {k for k, _, _ in BOOK_META}:
+                selected_tab = "turbos"
 
             self.send_response(200)
             self.send_header("Content-type", "text/html; charset=utf-8")
@@ -554,7 +719,9 @@ except ImportError:
 
                     val = float(pnl_raw) if pnl_raw is not None else 0.0
                     outcome = "win" if val > 0 else ("loss" if val < 0 else "open")
-                    book_type = "rise_fall" if ("RISE" in ctype or "CALL" in ctype or "PUT" in ctype) else "multiplier"
+                    book_type = str(r.get("contract_type") or "").lower()
+                    if not book_type:
+                        book_type = "rise_fall" if ("CALL" in ctype or "PUT" in ctype) else "multiplier"
 
                     if pnl_raw is not None:
                         res_pnl = f"<span class='pnl-pill {'pnl-win' if val > 0 else 'pnl-loss'}'>{'+' if val > 0 else ''}${val:.2f}</span>"
@@ -564,7 +731,7 @@ except ImportError:
                         res_status = "<span class='badge badge-active'>RUNNING</span>"
 
                     recent_rows += f"""
-                    <tr class='trade-row' data-book='{book_type}' data-outcome='{outcome}'>
+                    <tr class='trade-row' data-book='{book_type}' data-symbol='{sym}' data-outcome='{outcome}'>
                         <td><b>#{seq_num}</b>{cid_tag}</td>
                         <td>{t_str}</td>
                         <td><b>{sym}</b></td>
@@ -580,9 +747,109 @@ except ImportError:
                 recent_rows = "<tr><td colspan='9' style='text-align:center;padding:24px;color:#94a3b8;'>⚡ No trades executed yet today. Monitoring 47 pairs on closed candles...</td></tr>"
 
             # Mode Button Highlights
+            arena_active = "active-mode" if active_mode == "arena" else ""
+            turbos_active = "active-mode" if active_mode == "turbos" else ""
             rf_active = "active-mode" if active_mode == "rise_fall" else ""
             mult_active = "active-mode" if active_mode == "multiplier" else ""
             hyb_active = "active-mode" if active_mode == "hybrid" else ""
+
+            # Build per-method KPI Cards + Method Tabs + Per-Asset Breakdown Panels
+            books_map = d.get("books", {})
+            method_kpi_cards = ""
+            method_tabs_html = ""
+            method_panels_html = ""
+            filter_pills_html = ""
+
+            for b_key, b_label, b_desc in BOOK_META:
+                bm = books_map.get(b_key, {"trades": 0, "wins": 0, "losses": 0, "wr": 0.0, "pnl": 0.0})
+                bp = bm["pnl"]
+                bp_cls = "green" if bp > 0 else ("red" if bp < 0 else "neutral")
+                bp_sign = "+" if bp > 0 else ("-" if bp < 0 else "")
+                wr_cls = "bg-green" if bm["wr"] >= 50 else ("bg-red" if bm["trades"] > 0 else "bg-blue")
+                sel_cls = "selected-book" if b_key == selected_tab else ""
+                method_kpi_cards += f"""
+                <div class="card book-card {sel_cls}" onclick="showMethodTab('{b_key}')" style="cursor:pointer;">
+                    <div class="card-label">{b_label} <span style="font-size:10px;color:#64748b;">{b_desc}</span></div>
+                    <div class="card-val val-{bp_cls}">{bp_sign}${abs(bp):.2f}</div>
+                    <div class="card-sub">
+                        <span class="stat-badge {wr_cls}">{bm['wr']}% WR</span>
+                        <span>{bm['wins']}W / {bm['losses']}L ({bm['trades']}t)</span>
+                    </div>
+                </div>
+                """
+
+                a_rows = d["book_assets"].get(b_key, [])
+                skip_rows = d["book_skipped"].get(b_key, [])
+                tab_act = "active" if b_key == selected_tab else ""
+                method_tabs_html += f"""
+                <button class="method-tab {tab_act}" data-tab="{b_key}" onclick="showMethodTab('{b_key}')">
+                    {b_label} <span class="tab-pill">{bp_sign}${abs(bp):.2f} • {len(a_rows)} Assets</span>
+                </button>
+                """
+                filter_pills_html += f"""
+                <button class="filter-pill" onclick="applyFilter('{b_key}', this)">{b_label} ({bm['trades']})</button>
+                """
+
+                asset_trs = ""
+                if a_rows:
+                    for ar in a_rows:
+                        apnl = ar["net_pnl"]
+                        acls = "val-green" if apnl > 0 else ("val-red" if apnl < 0 else "val-neutral")
+                        asign = "+" if apnl > 0 else ("-" if apnl < 0 else "")
+                        awr_col = "#10b981" if ar["wr"] >= 52 else ("#3b82f6" if ar["wr"] >= 45 else "#ef4444")
+                        if ar["gate_state"] == "paused":
+                            st_badge = "<span class='badge badge-lost'>⏸️ PAUSED</span>"
+                        elif ar["gate_state"] == "benched":
+                            st_badge = "<span class='badge' style='background:rgba(245,158,11,0.16);color:#fbbf24;'>⚠️ AUTO-BENCHED</span>"
+                        else:
+                            st_badge = "<span class='badge badge-won'>🟢 ACTIVE</span>"
+                        tbtn_lbl = "Enable" if ar["paused"] else "Pause"
+                        avg_w_s = f"+${ar['avg_win']:.2f}" if ar["avg_win"] > 0 else "$0.00"
+                        avg_l_s = f"-${abs(ar['avg_loss']):.2f}" if ar["avg_loss"] < 0 else "$0.00"
+                        asset_trs += f"""
+                        <tr>
+                            <td><b>{ar['symbol']}</b></td>
+                            <td>{ar['asset_class']}</td>
+                            <td style="font-size:11px;color:#94a3b8;">{ar['info'] or '-'}</td>
+                            <td>{ar['trades']}</td>
+                            <td>{ar['wins']}W / {ar['losses']}L</td>
+                            <td><span class="wr-bar"><span class="wr-fill" style="width:{min(100, max(3, ar['wr']))}%;background:{awr_col};"></span></span>{ar['wr']:.1f}%</td>
+                            <td style="font-size:11px;">{avg_w_s} / {avg_l_s}</td>
+                            <td class="{acls}" style="font-weight:700;">{asign}${abs(apnl):.2f}</td>
+                            <td>{st_badge}</td>
+                            <td style="white-space:nowrap;">
+                                <button class="toolbar-btn" style="padding:3px 8px;font-size:11px;" onclick="filterByAsset('{b_key}', '{ar['symbol']}')">Trades</button>
+                                <a class="toolbar-btn" style="padding:3px 8px;font-size:11px;text-decoration:none;" href="/?toggle_pair={b_key}:{ar['symbol']}&tab={b_key}">{tbtn_lbl}</a>
+                            </td>
+                        </tr>
+                        """
+                else:
+                    asset_trs = "<tr><td colspan='10' style='text-align:center;padding:18px;color:#94a3b8;'>Waiting for startup capability scan or Switch to Multi-Method Arena mode.</td></tr>"
+
+                skip_badge = f"<span class='sub-label' style='color:#60a5fa;'>Skipped ({len(skip_rows)}): {', '.join(skip_rows[:6])}{'...' if len(skip_rows) > 6 else ''}</span>" if skip_rows else "<span class='sub-label'>All queried assets eligible at current stake</span>"
+                disp_style = "block" if b_key == selected_tab else "none"
+                method_panels_html += f"""
+                <div class="method-panel" id="panel-{b_key}" style="display:{disp_style};">
+                    <div class="card-header" style="margin-bottom:12px;">
+                        <div>
+                            <h3>{b_label} — Live Supported Asset Breakdown ({len(a_rows)} Assets)</h3>
+                            <span class="sub-label">Sorted by live Net PnL today • Track every asset across this method independently</span>
+                        </div>
+                        {skip_badge}
+                    </div>
+                    <div class="table-responsive">
+                        <table class="data-table">
+                            <thead>
+                                <tr>
+                                    <th>Asset</th><th>Class</th><th>Contract Setup</th><th>Trades</th><th>W / L</th>
+                                    <th>Win Rate</th><th>Avg W / L</th><th>Net PnL</th><th>Gate Status</th><th>Action</th>
+                                </tr>
+                            </thead>
+                            <tbody>{asset_trs}</tbody>
+                        </table>
+                    </div>
+                </div>
+                """
 
             html = f"""
             <!DOCTYPE html>
@@ -879,6 +1146,34 @@ except ImportError:
                         box-shadow: 0 0 12px rgba(59, 130, 246, 0.4);
                     }}
 
+                    /* Multi-Method Arena Tabs & Asset Bars */
+                    .card.selected-book {{
+                        border-color: #22d3ee;
+                        background: linear-gradient(180deg, rgba(34, 211, 238, 0.08) 0%, var(--card-bg) 100%);
+                        box-shadow: 0 0 0 1px rgba(34, 211, 238, 0.35);
+                    }}
+                    .method-tabs {{
+                        display: flex; flex-wrap: wrap; gap: 8px;
+                        padding-bottom: 14px; border-bottom: 1px solid var(--card-border); margin-bottom: 16px;
+                    }}
+                    .method-tab {{
+                        padding: 8px 13px; border-radius: 8px; font-size: 12px; font-weight: 700;
+                        background: #172033; border: 1px solid #263248; color: #cbd5e1;
+                        cursor: pointer; display: inline-flex; align-items: center; gap: 6px;
+                    }}
+                    .method-tab.active {{
+                        background: linear-gradient(135deg, #0891b2 0%, #2563eb 100%);
+                        border-color: #38bdf8; color: #fff;
+                    }}
+                    .tab-pill {{
+                        font-size: 10px; padding: 1px 6px; border-radius: 99px; background: rgba(0, 0, 0, 0.32);
+                    }}
+                    .wr-bar {{
+                        width: 56px; height: 6px; background: #1f2937; border-radius: 3px;
+                        overflow: hidden; display: inline-block; vertical-align: middle; margin-right: 6px;
+                    }}
+                    .wr-fill {{ display: block; height: 100%; border-radius: 3px; }}
+
                     /* Advanced Mobile Responsiveness */
                     @media (max-width: 768px) {{
                         body {{ padding: 12px 10px; }}
@@ -923,14 +1218,16 @@ except ImportError:
                     <!-- Mode Switcher Bar -->
                     <div class="mode-bar">
                         <span class="mode-title">Active Mode:</span>
+                        <a class="btn-mode btn-hyb {arena_active}" href="/?mode=arena">★ ARENA ALL-BOOKS {'(ACTIVE)' if active_mode == 'arena' else ''}</a>
+                        <a class="btn-mode btn-rf {turbos_active}" href="/?mode=turbos">🚀 TURBOS {'(ACTIVE)' if active_mode == 'turbos' else ''}</a>
                         <a class="btn-mode btn-rf {rf_active}" href="/?mode=rise_fall">⚡ RISE_FALL {'(ACTIVE)' if active_mode == 'rise_fall' else ''}</a>
                         <a class="btn-mode btn-mult {mult_active}" href="/?mode=multiplier">⚡ MULTIPLIER {'(ACTIVE)' if active_mode == 'multiplier' else ''}</a>
-                        <a class="btn-mode btn-hyb {hyb_active}" href="/?mode=hybrid">★ HYBRID {'(ACTIVE)' if active_mode == 'hybrid' else ''}</a>
+                        <a class="btn-mode {hyb_active}" href="/?mode=hybrid">⚡ HYBRID {'(ACTIVE)' if active_mode == 'hybrid' else ''}</a>
                     </div>
 
                     {msg}
 
-                    <!-- 5 KPI Summary Cards -->
+                    <!-- Global & Per-Method Book KPI Summary Grid -->
                     <div class="kpi-grid">
                         <div class="card">
                             <div class="card-label">Today's Realized PnL</div>
@@ -950,32 +1247,24 @@ except ImportError:
                             </div>
                         </div>
 
-                        <div class="card">
-                            <div class="card-label">Rise / Fall Book {'<span style="font-size:10px;color:#22c55e;font-weight:700;">(ACTIVE)</span>' if active_mode == 'rise_fall' else ''}</div>
-                            <div class="card-val val-{rf_pnl_class}">{rf_pnl_sign}${abs(rf_pnl_val):.2f}</div>
-                            <div class="card-sub">
-                                <span class="stat-badge {'bg-green' if d['rf_wr'] >= 50 else 'bg-red'}">{d['rf_wr']}% WR</span>
-                                <span>{d['rf_wins']}W / {d['rf_losses']}L ({d['rf_trades']} trades)</span>
-                            </div>
-                        </div>
-
-                        <div class="card">
-                            <div class="card-label">Multiplier Book {'<span style="font-size:10px;color:#f87171;font-weight:700;">(DISABLED)</span>' if active_mode == 'rise_fall' else ''}</div>
-                            <div class="card-val val-{m_pnl_class}">{m_pnl_sign}${abs(m_pnl_val):.2f}</div>
-                            <div class="card-sub">
-                                <span class="stat-badge {'bg-green' if d['mult_wr'] >= 50 else 'bg-red'}">{d['mult_wr']}% WR</span>
-                                <span>{d['mult_wins']}W / {d['mult_losses']}L ({d['mult_trades']} trades)</span>
-                            </div>
-                        </div>
+                        {method_kpi_cards}
 
                         <div class="card">
                             <div class="card-label">Live Open Positions</div>
                             <div class="card-val {'val-green' if len(d['open_trades']) > 0 else 'val-neutral'}">{len(d['open_trades'])}</div>
                             <div class="card-sub">
-                                <span class="stat-badge bg-blue">Max Limit: 3</span>
-                                <span>{'Live runner tracking' if d['open_trades'] else 'Scanning 47 pairs'}</span>
+                                <span class="stat-badge bg-blue">Arena Active</span>
+                                <span>{d.get('eligible_asset_count', 0)} eligible assets</span>
                             </div>
                         </div>
+                    </div>
+
+                    <!-- Interactive Method Tabs & Supported Asset Breakdown -->
+                    <div class="card section-card">
+                        <div class="method-tabs">
+                            {method_tabs_html}
+                        </div>
+                        {method_panels_html}
                     </div>
 
                     <!-- Time Machine Monte Carlo Intelligence Banner -->
@@ -1030,8 +1319,7 @@ except ImportError:
                         <!-- Interactive Filter Bar -->
                         <div class="filter-bar">
                             <button class="filter-pill active" onclick="applyFilter('all', this)">All Today ({len(d['recent_trades'])})</button>
-                            <button class="filter-pill" onclick="applyFilter('rise_fall', this)">⚡ Rise/Fall ({d['rf_trades']})</button>
-                            <button class="filter-pill" onclick="applyFilter('multiplier', this)">⚡ Multiplier ({d['mult_trades']})</button>
+                            {filter_pills_html}
                             <button class="filter-pill" onclick="applyFilter('win', this)">🟢 Wins ({d['today_wins']})</button>
                             <button class="filter-pill" onclick="applyFilter('loss', this)">🔴 Losses ({d['today_losses']})</button>
                         </div>
@@ -1076,26 +1364,47 @@ except ImportError:
                 </div>
 
                 <script>
+                    function showMethodTab(book) {{
+                        document.querySelectorAll('.method-tab').forEach(function(t) {{
+                            t.classList.toggle('active', t.getAttribute('data-tab') === book);
+                        }});
+                        document.querySelectorAll('.method-panel').forEach(function(p) {{
+                            p.style.display = (p.id === 'panel-' + book) ? 'block' : 'none';
+                        }});
+                        try {{
+                            var u = new URL(window.location.href);
+                            u.searchParams.set('tab', book);
+                            window.history.replaceState({{}}, '', u.toString());
+                        }} catch (e) {{}}
+                    }}
+
+                    function filterByAsset(book, sym) {{
+                        applyFilter(book, null, sym);
+                        var tbl = document.getElementById('tradesTable');
+                        if (tbl) tbl.scrollIntoView({{ behavior: 'smooth', block: 'start' }});
+                    }}
+
                     // Filter today's trades table instantaneously in client-side JS
-                    function applyFilter(category, btn) {{
+                    function applyFilter(category, btn, symFilter) {{
                         document.querySelectorAll('.filter-pill').forEach(function(b) {{ b.classList.remove('active'); }});
                         if (btn) btn.classList.add('active');
 
                         var rows = document.querySelectorAll('.trade-row');
                         rows.forEach(function(row) {{
                             var book = row.getAttribute('data-book');
+                            var sym = row.getAttribute('data-symbol');
                             var outcome = row.getAttribute('data-outcome');
 
-                            if (category === 'all') {{
+                            if (symFilter) {{
+                                row.style.display = (book === category && sym === symFilter) ? '' : 'none';
+                            }} else if (category === 'all') {{
                                 row.style.display = '';
-                            }} else if (category === 'rise_fall') {{
-                                row.style.display = (book === 'rise_fall') ? '' : 'none';
-                            }} else if (category === 'multiplier') {{
-                                row.style.display = (book === 'multiplier') ? '' : 'none';
                             }} else if (category === 'win') {{
                                 row.style.display = (outcome === 'win') ? '' : 'none';
                             }} else if (category === 'loss') {{
                                 row.style.display = (outcome === 'loss') ? '' : 'none';
+                            }} else {{
+                                row.style.display = (book === category) ? '' : 'none';
                             }}
                         }});
                     }}

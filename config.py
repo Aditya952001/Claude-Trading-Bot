@@ -37,7 +37,20 @@ class AssetClass(str, Enum):
 class TradeMode(str, Enum):
     MULTIPLIER = "multiplier"      # Trades only Multipliers
     RISE_FALL = "rise_fall"        # Trades only Fixed Expiry Rise/Fall (CALL/PUT)
-    HYBRID = "hybrid"              # Trades both Multipliers and Rise/Fall concurrently
+    TURBOS = "turbos"              # Trades only Turbos (TURBOSLONG/TURBOSSHORT)
+    HYBRID = "hybrid"              # Legacy Multipliers + Rise/Fall
+    ARENA = "arena"                # Multi-Method Live Arena: all active books concurrently
+
+
+ALL_BOOK_TYPES: Tuple[str, ...] = (
+    "turbos",
+    "rise_fall",
+    "multiplier",
+    "higher_lower",
+    "touch_notouch",
+    "vanilla",
+    "accumulator",
+)
 
 
 # ----------------------------------------------------------------------------
@@ -72,22 +85,44 @@ class SymbolConfig:
     enabled: bool = True
     supports_multiplier: bool = True
     supports_rise_fall: bool = True
+    supports_turbos: bool = True
+    supports_vanilla: bool = True
+    supports_higher_lower: bool = True
+    supports_touch_notouch: bool = True
+    supports_accumulator: bool = True
 
 
-# NOTE: valid multipliers differ per symbol. The bot verifies them against
-# Deriv's `contracts_for` at startup and automatically skips any symbol that is
-# closed today (e.g. weekend forex) or doesn't match.
+# NOTE: Startup contracts_for + min_stake checks discover exact method eligibility
+# dynamically per symbol, skipping unsupported or min_stake > fixed_stake pairs.
 DEFAULT_SYMBOLS: Tuple[SymbolConfig, ...] = (
-    # Multiplier Drift-Riders (Synthetics 24/7)
-    SymbolConfig("BOOM1000", AssetClass.SYNTHETIC, multiplier=400, supports_rise_fall=False),
-    SymbolConfig("CRASH1000", AssetClass.SYNTHETIC, multiplier=400, supports_rise_fall=False),
-    SymbolConfig("BOOM900", AssetClass.SYNTHETIC, multiplier=400, supports_rise_fall=False),
-    SymbolConfig("CRASH900", AssetClass.SYNTHETIC, multiplier=400, supports_rise_fall=False),
-    # Forex & Gold (Weekdays only — 5m candles; skipped automatically when weekend market is closed)
-    SymbolConfig("frxXAUUSD", AssetClass.COMMODITIES, multiplier=300, granularity=300, supports_rise_fall=False),
-    SymbolConfig("frxEURUSD", AssetClass.FOREX, multiplier=500, granularity=300, supports_rise_fall=False),
-    # Rise/Fall (5m expiry, 92% payout — 30-day 3-period validated: 158t 55.7% WR +$10.96)
-    SymbolConfig("JD10", AssetClass.SYNTHETIC, multiplier=100, granularity=60, supports_multiplier=False, supports_rise_fall=True),
+    # Boom/Crash Synthetics (1m)
+    SymbolConfig("BOOM1000", AssetClass.SYNTHETIC, multiplier=400),
+    SymbolConfig("CRASH1000", AssetClass.SYNTHETIC, multiplier=400),
+    SymbolConfig("BOOM900", AssetClass.SYNTHETIC, multiplier=400),
+    SymbolConfig("CRASH900", AssetClass.SYNTHETIC, multiplier=400),
+    # Volatility & 1s Synthetics (1m)
+    SymbolConfig("1HZ10V", AssetClass.SYNTHETIC, multiplier=400),
+    SymbolConfig("1HZ25V", AssetClass.SYNTHETIC, multiplier=200),
+    SymbolConfig("1HZ50V", AssetClass.SYNTHETIC, multiplier=100),
+    SymbolConfig("1HZ75V", AssetClass.SYNTHETIC, multiplier=100),
+    SymbolConfig("1HZ100V", AssetClass.SYNTHETIC, multiplier=100),
+    SymbolConfig("R_10", AssetClass.SYNTHETIC, multiplier=400),
+    SymbolConfig("R_25", AssetClass.SYNTHETIC, multiplier=200),
+    SymbolConfig("R_50", AssetClass.SYNTHETIC, multiplier=200),
+    SymbolConfig("R_75", AssetClass.SYNTHETIC, multiplier=100),
+    SymbolConfig("R_100", AssetClass.SYNTHETIC, multiplier=100),
+    # Jump & Step Synthetics (1m)
+    SymbolConfig("JD10", AssetClass.SYNTHETIC, multiplier=100),
+    SymbolConfig("JD25", AssetClass.SYNTHETIC, multiplier=100),
+    SymbolConfig("JD50", AssetClass.SYNTHETIC, multiplier=100),
+    SymbolConfig("JD100", AssetClass.SYNTHETIC, multiplier=100),
+    SymbolConfig("stpRNG", AssetClass.SYNTHETIC, multiplier=100),
+    # Forex & Gold (Weekdays only — 5m candles)
+    SymbolConfig("frxXAUUSD", AssetClass.COMMODITIES, multiplier=300, granularity=300),
+    SymbolConfig("frxEURUSD", AssetClass.FOREX, multiplier=500, granularity=300),
+    # Crypto (24/7 — 5m candles)
+    SymbolConfig("cryBTCUSD", AssetClass.CRYPTO, multiplier=100, granularity=300),
+    SymbolConfig("cryETHUSD", AssetClass.CRYPTO, multiplier=100, granularity=300),
 )
 
 
@@ -251,7 +286,11 @@ class Config:
     # HYBRID_MULT_SYMBOLS / HYBRID_RF_SYMBOLS are optional per-book
     # allow-lists (comma separated). Empty means "all capable symbols".
     hybrid_isolated_risk: bool = True
-    hybrid_block_cross_symbol: bool = True
+    hybrid_block_cross_symbol: bool = False
+    arena_unrestricted: bool = True
+    active_books: Tuple[str, ...] = ALL_BOOK_TYPES
+    per_book_daily_loss_usd: float = 3.00
+    per_pair_daily_loss_usd: float = 1.00
     # --- Multi-Strategy Framework (10-Day Continuous Audit Optimized) ---
     multi_strategy_enabled: bool = False
     multi_strategy_sunday_pause: bool = False
@@ -306,11 +345,11 @@ class Config:
             rf_edge_symbol_min_trades=int(os.getenv("RF_EDGE_SYMBOL_MIN_TRADES", RiskConfig.rf_edge_symbol_min_trades)),
             confidence_staking=os.getenv("CONFIDENCE_STAKING", "false").lower() in ("true", "1", "yes"),
         )
-        mode_str = os.getenv("TRADE_MODE", "hybrid").lower()
+        mode_str = os.getenv("TRADE_MODE", "arena").lower()
         try:
             trade_mode = TradeMode(mode_str)
         except ValueError:
-            trade_mode = TradeMode.HYBRID
+            trade_mode = TradeMode.ARENA
 
         rf_duration = int(os.getenv("RISE_FALL_DURATION", "5"))
         rf_unit = os.getenv("RISE_FALL_DURATION_UNIT", "m")
@@ -330,7 +369,7 @@ class Config:
         cfg = cls(deriv=deriv, risk=risk, learning=LearningConfig(), telegram=telegram,
                   trade_mode=trade_mode, rise_fall_duration=rf_duration,
                   rise_fall_duration_unit=rf_unit,
-                  rf_allowed_assets=("synthetic",),
+                  rf_allowed_assets=("synthetic", "forex", "commodities"),
                   gemini_veto_enabled=os.getenv("GEMINI_VETO_ENABLED", "false").lower()
                   in ("true", "1", "yes"),
                   active_hours_filter_enabled=os.getenv("ACTIVE_HOURS_FILTER_ENABLED", "false").lower()

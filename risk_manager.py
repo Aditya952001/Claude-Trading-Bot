@@ -408,32 +408,34 @@ class RiskManager:
         if cooldown > 0 and now - self.last_close_ts.get(intent.symbol, 0) < cooldown:
             veto.append("symbol cooldown after last close")
 
-        # ---- AI Dynamic Asset Filter & Pruner (Net-Loss-Only Fast 2-Strike Protection) ----
-        # Dynamically evaluates symbol performance in the live SQLite journal across both books
-        if ctype != "rise_fall" and self.store and hasattr(self.store, "get_symbol_stats"):
-            stats = self.store.get_symbol_stats(intent.symbol, limit=15)
+        # ---- Per-(method, symbol) manual pause & auto-benching ----
+        if self.store and hasattr(self.store, "get_kv"):
+            try:
+                paused_raw = self.store.get_kv("paused_pairs") or "[]"
+                paused_set = set(json.loads(paused_raw))
+                if f"{ctype}:{intent.symbol}" in paused_set:
+                    veto.append(f"{intent.symbol} manually paused in {ctype} book")
+            except Exception:
+                pass
+
+        if self.store and hasattr(self.store, "get_symbol_stats"):
+            try:
+                stats = self.store.get_symbol_stats(intent.symbol, limit=15, contract_type=ctype)
+            except TypeError:
+                stats = self.store.get_symbol_stats(intent.symbol, limit=15)
             last_loss_time = self.last_close_ts.get(intent.symbol, 0)
             net_pnl = float(stats.get("net_pnl", 0.0) or 0.0)
 
-            # Professional Trader Rule: Only bench symbols that are NET LOSS-MAKERS (net_pnl < -0.30)!
-            # Never bench profitable goldmine assets (e.g. CRASH150N +$7.07, R_50 +$6.26, JD100 +$2.40)
-            # just because of a normal 2-loss statistical dip.
-            is_net_loser = net_pnl < -0.30
-            is_streak_loser = is_net_loser and stats.get("consecutive_losses", 0) >= 2
-            is_zero_wr_loser = is_net_loser and stats.get("trades", 0) >= 2 and stats.get("win_rate", 1.0) == 0.0
-            is_underperformer = is_net_loser and stats.get("trades", 0) >= 3 and stats.get("win_rate", 1.0) < 0.40
+            is_net_loser = net_pnl <= -1.00
+            is_streak_loser = (net_pnl < -0.30) and stats.get("consecutive_losses", 0) >= 2
+            is_zero_wr_loser = (net_pnl < -0.30) and stats.get("trades", 0) >= 2 and stats.get("win_rate", 1.0) == 0.0
+            is_underperformer = (net_pnl < -0.30) and stats.get("trades", 0) >= 3 and stats.get("win_rate", 1.0) < 0.40
 
-            if is_streak_loser or is_zero_wr_loser or is_underperformer:
-                cooldown_sec = 2 * 60 if ctype == "rise_fall" else 15 * 60  # 2m for Rise/Fall reverse trading, 15m for Multiplier
-                # Elite Signal Override: ONLY permitted if the symbol is NOT an active loss-maker!
-                # Symbols that are in net negative drawdown today MUST serve their full cooldown without bypass!
-                score_val = getattr(intent, "score", 4.0)
-                is_elite_setup = (not is_net_loser) and float(intent.confidence or 0.0) >= 0.90 and abs(float(score_val or 0.0)) >= 4.0
-                if is_elite_setup:
-                    pass  # Elite A+ setup supercedes stale cooldown!
-                elif last_loss_time > 0 and (now - last_loss_time < cooldown_sec):
+            if is_net_loser or is_streak_loser or is_zero_wr_loser or is_underperformer:
+                cooldown_sec = 4 * 3600 if is_net_loser else (15 * 60 if ctype == "multiplier" else 30 * 60)
+                if last_loss_time > 0 and (now - last_loss_time < cooldown_sec):
                     remaining_sec = max(1, int(cooldown_sec - (now - last_loss_time)))
-                    veto.append(f"Fast 2-Strike Cooldown: {intent.symbol} in cooldown ({remaining_sec}s left, losses={stats.get('consecutive_losses')}, WR={stats['win_rate']*100:.0f}%, PnL=${stats['net_pnl']:.2f})")
+                    veto.append(f"Pair Auto-Bench: {intent.symbol} ({ctype}) paused ({remaining_sec}s left, WR={stats['win_rate']*100:.0f}%, PnL=${net_pnl:.2f})")
 
         if ctype == "rise_fall" and self.cfg.rf_edge_guard and self.store \
                 and hasattr(self.store, "rf_edge_stats"):
@@ -468,7 +470,7 @@ class RiskManager:
 
         # ---- independent sizing ----
         equity = self._equity(balance)
-        if ctype == "rise_fall":
+        if ctype != "multiplier":
             base_stake = self.cfg.fixed_stake if self.cfg.fixed_stake > 0 else 1.0
             max_stake = self.cfg.max_stake if self.cfg.max_stake > 0 else base_stake
 
@@ -514,7 +516,7 @@ class RiskManager:
                 risk_amount=risk_amount,
                 sl_price=intent.entry_price,
                 tp_price=intent.entry_price,
-                contract_type="rise_fall",
+                contract_type=ctype,
                 duration=intent.duration,
                 duration_unit=intent.duration_unit,
             )

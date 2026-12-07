@@ -195,6 +195,8 @@ class Signal:
     duration: int = 60                 # expiry in seconds or minutes (Rise/Fall only)
     duration_reason: str = "Standard 60s default"
     duration_unit: str = "s"           # 's' for seconds, 'm' for minutes
+    contract_variant: str = ""         # e.g. 'ONETOUCH' | 'NOTOUCH'
+    barrier: str = ""                  # relative barrier offset string when required
 
 
 # ----------------------------------------------------------------------------
@@ -396,23 +398,136 @@ class StrategyEngine:
     # -- public API ------------------------------------------------------- #
     def evaluate(self, symbol: str, asset_class: str, candles: pd.DataFrame,
                  params: StrategyParams, contract_type: str = "rise_fall",
-                 duration_limits: Optional[Tuple[int, int]] = None) -> Optional[Signal]:
+                 duration_limits: Optional[Tuple[int, int]] = None,
+                 unrestricted: bool = False) -> Optional[Signal]:
         """Evaluate the LAST closed candle of `candles` (live path)."""
         if len(candles) < self.cfg.min_candles:
             return self._rej(symbol, "history")
-        if symbol_excluded(symbol, contract_type):
+        if not unrestricted and symbol_excluded(symbol, contract_type):
             return self._rej(symbol, "excluded_symbol")
 
-        # Dedicated Forex Rise/Fall Strategy: Currencies trade on 15m Mean-Reversion Exhaustion Snapbacks.
-        # Multipliers on forex/commodities use the standard multi-indicator engine (_decide), matching scan().
+        # Dedicated Forex Rise/Fall Strategy (skipped for Multipliers; XAU trap check bypassed when unrestricted)
         if contract_type == "rise_fall" and asset_class in ("forex", "commodities"):
-            return self.evaluate_forex(symbol, asset_class, candles, params, duration_limits)
+            return self.evaluate_forex(symbol, asset_class, candles, params, duration_limits, unrestricted=unrestricted)
 
         df = compute_indicators(candles, self.cfg)
+        if contract_type in ("turbos", "vanilla"):
+            dur = 30 if contract_type == "turbos" else 60
+            return self._evaluate_trend_option(df, symbol, asset_class, contract_type, adx_min=28.0, duration=dur)
+        if contract_type == "higher_lower":
+            return self._evaluate_higher_lower(df, symbol, asset_class, params, duration_limits)
+        if contract_type == "touch_notouch":
+            return self._evaluate_touch_notouch(df, symbol, asset_class)
+        if contract_type == "accumulator":
+            return self._evaluate_accumulator(df, symbol, asset_class)
         return self._decide(df, len(df) - 1, symbol, asset_class, params, contract_type, duration_limits)
 
+    def _make_option_signal(self, symbol: str, asset_class: str, last: pd.Series, ts: pd.Timestamp,
+                            direction: str, score: float, confidence: float, regime: str,
+                            duration: int, duration_unit: str, reason: str,
+                            contract_variant: str = "", barrier: str = "") -> Signal:
+        snapshot = {k: float(last[k]) for k in
+                    ("rsi", "atr", "adx", "bb_pctb", "macd_hist", "macd_rel", "ema_fast", "ema_slow",
+                     "ema_trend", "ema_higher_tf", "htf_ema", "htf_slope", "atr_pctile",
+                     "ext_trend_z", "body_ratio", "clv")}
+        snapshot["close"] = float(last["close"])
+        return Signal(
+            symbol=symbol, asset_class=asset_class, direction=direction,
+            score=score, confidence=confidence, regime=regime,
+            price=float(last["close"]), atr=float(last["atr"]), bar_time=ts,
+            indicators=snapshot, components={k: 1 if direction == "long" else -1 for k in COMPONENTS},
+            duration=duration, duration_reason=reason, duration_unit=duration_unit,
+            contract_variant=contract_variant, barrier=barrier,
+        )
+
+    def _evaluate_trend_option(self, df: pd.DataFrame, symbol: str, asset_class: str,
+                               contract_type: str, adx_min: float = 28.0,
+                               duration: int = 30) -> Optional[Signal]:
+        """EMA9/EMA21/EMA50 alignment + ADX>28 strategy (validated for 1HZ10V 30m Turbos)."""
+        last = df.iloc[-1]
+        ts = df.index[-1]
+        adx = float(last["adx"])
+        ef, es, et = float(last["ema_fast"]), float(last["ema_slow"]), float(last["ema_trend"])
+        if not all(map(np.isfinite, (adx, ef, es, et, float(last["atr"])))) or float(last["atr"]) <= 0:
+            return self._rej(symbol, f"{contract_type}_nan")
+        if adx <= adx_min:
+            return self._rej(symbol, f"{contract_type}_adx")
+        if ef > es > et:
+            d_str, score = "long", 4.5
+        elif ef < es < et:
+            d_str, score = "short", -4.5
+        else:
+            return self._rej(symbol, f"{contract_type}_ema")
+        conf = min(0.95, 0.65 + (adx - adx_min) / 60.0)
+        return self._make_option_signal(
+            symbol, asset_class, last, ts, d_str, score, conf, "trend",
+            duration, "m", f"{contract_type.upper()} EMA+ADX({adx:.1f})",
+        )
+
+    def _evaluate_higher_lower(self, df: pd.DataFrame, symbol: str, asset_class: str,
+                               params: StrategyParams,
+                               duration_limits: Optional[Tuple[int, int]]) -> Optional[Signal]:
+        """High-conviction Higher/Lower ITM barrier setup on strong directional signals."""
+        sig = self._decide(df, len(df) - 1, symbol, asset_class, params, "multiplier", duration_limits)
+        if not sig:
+            return None
+        off = max(0.01, round(sig.atr * 0.40, 2))
+        bar_str = f"-{off:.2f}" if sig.direction == "long" else f"+{off:.2f}"
+        return Signal(
+            symbol=sig.symbol, asset_class=sig.asset_class, direction=sig.direction,
+            score=sig.score, confidence=sig.confidence, regime=sig.regime,
+            price=sig.price, atr=sig.atr, bar_time=sig.bar_time,
+            indicators=sig.indicators, components=sig.components,
+            duration=5, duration_unit="m", duration_reason="Higher/Lower 5m ITM",
+            contract_variant="HIGHER" if sig.direction == "long" else "LOWER",
+            barrier=bar_str,
+        )
+
+    def _evaluate_touch_notouch(self, df: pd.DataFrame, symbol: str, asset_class: str) -> Optional[Signal]:
+        """Volatility-regime Touch (expansion) vs NoTouch (compression) 5m setup."""
+        last = df.iloc[-1]
+        ts = df.index[-1]
+        atr = float(last["atr"])
+        atrp = float(last["atr_pctile"])
+        if not np.isfinite(atr) or atr <= 0 or not np.isfinite(atrp):
+            return self._rej(symbol, "tnt_nan")
+        off = max(0.02, round(atr * 0.50, 2))
+        if atrp > 0.75:
+            variant = "ONETOUCH"
+            direction = "long" if float(last["close"]) >= float(last["ema_fast"]) else "short"
+            bar_str = f"+{off:.2f}" if direction == "long" else f"-{off:.2f}"
+            return self._make_option_signal(
+                symbol, asset_class, last, ts, direction, 4.0, 0.72, "high_vol",
+                5, "m", f"ONETOUCH expansion (atrp={atrp:.2f})", contract_variant=variant, barrier=bar_str,
+            )
+        if atrp < 0.25:
+            variant = "NOTOUCH"
+            bar_str = f"+{off:.2f}"
+            return self._make_option_signal(
+                symbol, asset_class, last, ts, "long", 4.0, 0.72, "range",
+                5, "m", f"NOTOUCH compression (atrp={atrp:.2f})", contract_variant=variant, barrier=bar_str,
+            )
+        return self._rej(symbol, "tnt_neutral_vol")
+
+    def _evaluate_accumulator(self, df: pd.DataFrame, symbol: str, asset_class: str) -> Optional[Signal]:
+        """Enter Accumulators only during calm volatility / non-spike bars."""
+        last = df.iloc[-1]
+        ts = df.index[-1]
+        atr = float(last["atr"])
+        atrp = float(last["atr_pctile"])
+        rng = float(last["high"]) - float(last["low"])
+        if not np.isfinite(atr) or atr <= 0 or not np.isfinite(atrp):
+            return self._rej(symbol, "accu_nan")
+        if atrp > 0.45 or rng > 1.2 * atr:
+            return self._rej(symbol, "accu_high_vol")
+        return self._make_option_signal(
+            symbol, asset_class, last, ts, "long", 3.8, 0.70, "range",
+            15, "t", f"ACCU calm regime (atrp={atrp:.2f})", contract_variant="ACCU",
+        )
+
     def evaluate_forex(self, symbol: str, asset_class: str, candles: pd.DataFrame,
-                       params: StrategyParams, duration_limits: Optional[Tuple[int, int]] = None) -> Optional[Signal]:
+                       params: StrategyParams, duration_limits: Optional[Tuple[int, int]] = None,
+                       unrestricted: bool = False) -> Optional[Signal]:
         """
         Dedicated Institutional Forex & Commodities Strategy.
         Tailored specifically for 15-minute fixed-expiry contracts (Deriv minimum duration).
@@ -425,8 +540,8 @@ class StrategyEngine:
               * CALL (Long, 15m): 5m RSI <= 34.0 and 5m Close <= Lower Bollinger Band (2.0 std).
               * PUT (Short, 15m): 5m RSI >= 66.0 and 5m Close >= Upper Bollinger Band (2.0 std).
         """
-        # 1. Permanent exclusion of sub-70% payout trap assets
-        if "XAU" in symbol.upper():
+        # 1. Permanent exclusion of sub-70% payout trap assets (bypassed in unrestricted Arena)
+        if not unrestricted and "XAU" in symbol.upper():
             return self._rej(symbol, "forex_low_payout_trap")
 
         if len(candles) < 60:

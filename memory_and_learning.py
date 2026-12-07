@@ -236,9 +236,26 @@ class MemoryStore:
                 s_time = float(t.get("sell_time", p_time))
                 ctype_raw = str(t.get("contract_type", "")).lower()
                 shortcode_raw = str(t.get("shortcode", "")).lower()
-                is_rf = ("call" in ctype_raw or "put" in ctype_raw or "call" in shortcode_raw or "put" in shortcode_raw)
-                ctype = "rise_fall" if is_rf else "multiplier"
-                direction = "long" if ("call" in ctype_raw or "up" in ctype_raw or "call" in shortcode_raw or "multup" in shortcode_raw) else "short"
+                raw_tag = f"{ctype_raw} {shortcode_raw}"
+                if "turbo" in raw_tag:
+                    ctype = "turbos"
+                elif "vanilla" in raw_tag:
+                    ctype = "vanilla"
+                elif "onetouch" in raw_tag or "notouch" in raw_tag:
+                    ctype = "touch_notouch"
+                elif "higher" in raw_tag or "lower" in raw_tag:
+                    ctype = "higher_lower"
+                elif "accu" in raw_tag:
+                    ctype = "accumulator"
+                elif "call" in raw_tag or "put" in raw_tag:
+                    ctype = "rise_fall"
+                else:
+                    ctype = "multiplier"
+                direction = "long" if (
+                    "call" in raw_tag or "up" in raw_tag or "multup" in raw_tag
+                    or "turboslong" in raw_tag or "higher" in raw_tag or "onetouch" in raw_tag
+                    or "accu" in raw_tag
+                ) else "short"
                 self._db.execute(
                     """
                     INSERT OR IGNORE INTO trades (
@@ -273,20 +290,24 @@ class MemoryStore:
             self._db.execute("INSERT INTO reviews(ts, report) VALUES(?,?)",
                              (time.time(), json.dumps(report)))
 
-    def get_symbol_stats(self, symbol: str, limit: int = 15, today_only: bool = True) -> dict:
-        """Query symbol stats. By default, resets every day at 12:00 AM IST (today_only=True)."""
+    def get_symbol_stats(self, symbol: str, limit: int = 15, today_only: bool = True,
+                         contract_type: Optional[str] = None) -> dict:
+        """Query symbol stats, optionally scoped to a specific contract_type (book).
+        Resets daily at 12:00 AM IST when today_only=True.
+        """
         with self._lock:
+            clauses = ["symbol=?", "status='closed'", "pnl IS NOT NULL"]
+            args: list = [symbol]
+            if contract_type:
+                clauses.append("contract_type=?")
+                args.append(contract_type)
             if today_only:
-                rows = self._db.execute(
-                    "SELECT pnl FROM trades WHERE symbol=? AND status='closed' AND pnl IS NOT NULL "
-                    "AND date(entry_time, 'unixepoch', '+330 minutes') = date('now', '+330 minutes') "
-                    "ORDER BY exit_time DESC LIMIT ?", (symbol, limit)
-                ).fetchall()
-            else:
-                rows = self._db.execute(
-                    "SELECT pnl FROM trades WHERE symbol=? AND status='closed' AND pnl IS NOT NULL "
-                    "ORDER BY exit_time DESC LIMIT ?", (symbol, limit)
-                ).fetchall()
+                clauses.append("date(entry_time, 'unixepoch', '+330 minutes') = date('now', '+330 minutes')")
+            args.append(limit)
+            rows = self._db.execute(
+                f"SELECT pnl FROM trades WHERE {' AND '.join(clauses)} ORDER BY exit_time DESC LIMIT ?",
+                tuple(args),
+            ).fetchall()
         if not rows:
             return {"trades": 0, "wins": 0, "win_rate": 0.5, "net_pnl": 0.0, "consecutive_losses": 0}
         pnls = [r["pnl"] for r in rows]

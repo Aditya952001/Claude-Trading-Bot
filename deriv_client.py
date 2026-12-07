@@ -350,12 +350,19 @@ class DerivClient:
     # ------------------------------------------------------------------ #
     # Trading
     # ------------------------------------------------------------------ #
+    async def _proposal_and_buy(self, prop_payload: dict) -> dict:
+        """Execute Deriv's 2-step Proposal -> Buy flow and return buy details."""
+        prop = await self._request(prop_payload)
+        proposal_id = prop["proposal"]["id"]
+        ask_price = prop["proposal"]["ask_price"]
+        buy_msg = await self._request({"buy": proposal_id, "price": ask_price})
+        return buy_msg["buy"]
+
     async def buy_multiplier(self, *, symbol: str, direction: str, stake: float,
                              multiplier: int, stop_loss: float, take_profit: float) -> dict:
         """
         Open a multiplier contract with server-side SL/TP (currency amounts).
         direction: 'long' -> MULTUP, 'short' -> MULTDOWN.
-        Executes via Deriv 2-step Proposal -> Buy flow.
         """
         ctype = "MULTUP" if direction == "long" else "MULTDOWN"
         prop_payload = {
@@ -371,18 +378,13 @@ class DerivClient:
                 "take_profit": round(max(take_profit, 0.10), 2),
             },
         }
-        prop = await self._request(prop_payload)
-        proposal_id = prop["proposal"]["id"]
-        ask_price = prop["proposal"]["ask_price"]
-        buy_msg = await self._request({"buy": proposal_id, "price": ask_price})
-        return buy_msg["buy"]
+        return await self._proposal_and_buy(prop_payload)
 
     async def buy_rise_fall(self, *, symbol: str, direction: str, stake: float,
                             duration: int = 3, duration_unit: str = "m") -> dict:
         """
         Open a fixed-expiry Rise/Fall (CALL/PUT) digital option.
         direction: 'long' -> CALL, 'short' -> PUT.
-        Executes via Deriv 2-step Proposal -> Buy flow.
         """
         ctype = "CALL" if direction == "long" else "PUT"
         prop_payload = {
@@ -395,11 +397,98 @@ class DerivClient:
             "duration": duration,
             "duration_unit": duration_unit,
         }
-        prop = await self._request(prop_payload)
-        proposal_id = prop["proposal"]["id"]
-        ask_price = prop["proposal"]["ask_price"]
-        buy_msg = await self._request({"buy": proposal_id, "price": ask_price})
-        return buy_msg["buy"]
+        return await self._proposal_and_buy(prop_payload)
+
+    async def buy_turbo(self, *, symbol: str, direction: str, stake: float,
+                        duration: int = 30, duration_unit: str = "m",
+                        payout_per_point: str = "0.1",
+                        take_profit: Optional[float] = None) -> dict:
+        """Open a Turbos contract (TURBOSLONG / TURBOSSHORT) with optional server-side TP."""
+        ctype = "TURBOSLONG" if direction == "long" else "TURBOSSHORT"
+        prop_payload: dict = {
+            "proposal": 1,
+            "amount": round(stake, 2),
+            "basis": "stake",
+            "contract_type": ctype,
+            "currency": self.cfg.currency,
+            "underlying_symbol": symbol,
+            "duration": duration,
+            "duration_unit": duration_unit,
+            "payout_per_point": str(payout_per_point),
+        }
+        if take_profit is not None and take_profit > 0:
+            prop_payload["limit_order"] = {"take_profit": round(take_profit, 2)}
+        return await self._proposal_and_buy(prop_payload)
+
+    async def buy_vanilla(self, *, symbol: str, direction: str, stake: float,
+                          duration: int = 60, duration_unit: str = "m",
+                          barrier: str = "+0.00") -> dict:
+        """Open a Vanilla option (VANILLALONGCALL / VANILLALONGPUT)."""
+        ctype = "VANILLALONGCALL" if direction == "long" else "VANILLALONGPUT"
+        prop_payload = {
+            "proposal": 1,
+            "amount": round(stake, 2),
+            "basis": "stake",
+            "contract_type": ctype,
+            "currency": self.cfg.currency,
+            "underlying_symbol": symbol,
+            "duration": duration,
+            "duration_unit": duration_unit,
+            "barrier": str(barrier),
+        }
+        return await self._proposal_and_buy(prop_payload)
+
+    async def buy_higher_lower(self, *, symbol: str, direction: str, stake: float,
+                               duration: int = 5, duration_unit: str = "m",
+                               barrier: str = "+0.00") -> dict:
+        """Open a Higher/Lower digital option (HIGHER / LOWER)."""
+        ctype = "HIGHER" if direction == "long" else "LOWER"
+        prop_payload = {
+            "proposal": 1,
+            "amount": round(stake, 2),
+            "basis": "stake",
+            "contract_type": ctype,
+            "currency": self.cfg.currency,
+            "underlying_symbol": symbol,
+            "duration": duration,
+            "duration_unit": duration_unit,
+            "barrier": str(barrier),
+        }
+        return await self._proposal_and_buy(prop_payload)
+
+    async def buy_touch_notouch(self, *, symbol: str, contract_type: str, stake: float,
+                                duration: int = 5, duration_unit: str = "m",
+                                barrier: str = "+0.50") -> dict:
+        """Open a Touch/No Touch contract (ONETOUCH / NOTOUCH)."""
+        prop_payload = {
+            "proposal": 1,
+            "amount": round(stake, 2),
+            "basis": "stake",
+            "contract_type": contract_type.upper(),
+            "currency": self.cfg.currency,
+            "underlying_symbol": symbol,
+            "duration": duration,
+            "duration_unit": duration_unit,
+            "barrier": str(barrier),
+        }
+        return await self._proposal_and_buy(prop_payload)
+
+    async def buy_accumulator(self, *, symbol: str, stake: float,
+                              growth_rate: float = 0.03,
+                              take_profit: Optional[float] = None) -> dict:
+        """Open an Accumulator contract (ACCU) at the given growth rate."""
+        prop_payload: dict = {
+            "proposal": 1,
+            "amount": round(stake, 2),
+            "basis": "stake",
+            "contract_type": "ACCU",
+            "currency": self.cfg.currency,
+            "underlying_symbol": symbol,
+            "growth_rate": float(growth_rate),
+        }
+        if take_profit is not None and take_profit > 0:
+            prop_payload["limit_order"] = {"take_profit": round(take_profit, 2)}
+        return await self._proposal_and_buy(prop_payload)
 
     async def sell_contract(self, contract_id: int) -> dict:
         """Market-close an open contract (price=0 accepts the current bid)."""
