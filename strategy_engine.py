@@ -403,8 +403,9 @@ class StrategyEngine:
         if symbol_excluded(symbol, contract_type):
             return self._rej(symbol, "excluded_symbol")
 
-        # Dedicated Forex Strategy: Currencies trade on 15m Mean-Reversion Exhaustion Snapbacks (62.2% Win Rate)
-        if asset_class in ("forex", "commodities"):
+        # Dedicated Forex Rise/Fall Strategy: Currencies trade on 15m Mean-Reversion Exhaustion Snapbacks.
+        # Multipliers on forex/commodities use the standard multi-indicator engine (_decide), matching scan().
+        if contract_type == "rise_fall" and asset_class in ("forex", "commodities"):
             return self.evaluate_forex(symbol, asset_class, candles, params, duration_limits)
 
         df = compute_indicators(candles, self.cfg)
