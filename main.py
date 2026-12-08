@@ -880,11 +880,6 @@ class TradingBot:
         elif self.store and hasattr(self.store, "get_day_stats"):
             self._reconcile_books_from_store(balance, verbose=True)
 
-        for cid, tracker in list(self._active_trackers.items()):
-            await self._track_contract(cid)
-            log.info("Re-attached to open contract %s (%s, %s)",
-                     cid, tracker.symbol, tracker.contract_type)
-
         for sym, sc in list(self.symbols.items()):
             feed = CandleFeed(sym, sc.granularity, on_bar_close=self._on_bar_close)
             subscribed = False
@@ -901,15 +896,15 @@ class TradingBot:
                     subscribed = True
                     break
                 except Exception as exc:
-                    if isinstance(exc, DerivAPIError) and exc.code == "RateLimit":
-                        if attempt < 3:
+                    if isinstance(exc, DerivAPIError) and exc.code in ("RateLimit", "SubscriptionLimitExceeded"):
+                        if exc.code == "RateLimit" and attempt < 3:
                             wait_sec = 5.0 * (attempt + 1)
                             log.info("%s: rate limit hit on candle history, waiting %.1fs before retry (attempt %d/3)...",
                                      sym, wait_sec, attempt + 1)
                             await asyncio.sleep(wait_sec)
                             continue
                         rate_limited_out = True
-                        log.warning("%s: rate limit persisted on startup; keeping symbol and deferring subscribe to 60s watchdog", sym)
+                        log.warning("%s: subscription throttled on startup (%s); keeping symbol and deferring to 60s watchdog", sym, exc.code)
                         break
                     if isinstance(exc, DerivAPIError) and (exc.code == "MarketIsClosed" or "closed" in exc.message.lower()):
                         log.warning("%s: market is presently closed (%s); skipping for this session", sym, exc.message)
@@ -922,6 +917,12 @@ class TradingBot:
                     self.feeds[sym] = feed
                 else:
                     self.symbols.pop(sym, None)
+
+        # Track open contracts AFTER all candle streams so market feeds always claim WebSocket slots first
+        for cid, tracker in list(self._active_trackers.items()):
+            await self._track_contract(cid)
+            log.info("Re-attached to open contract %s (%s, %s)",
+                     cid, tracker.symbol, tracker.contract_type)
 
         p = self.learner.params
         log.info("Strategy params v%d: rsi_long_max=%.0f rsi_short_min=%.0f min_score=%.2f "
