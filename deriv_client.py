@@ -236,12 +236,35 @@ class DerivClient:
     async def _resubscribe(self) -> None:
         old = list(self._subs.values())
         self._subs.clear()
+        # Resubscribe candle streams (ticks_history) first so market feeds recover immediately
+        old.sort(key=lambda s: 0 if "ticks_history" in s.payload else 1)
         for sub in old:
-            try:
-                await self.subscribe(sub.payload, sub.callback)
-                log.info("Resubscribed: %s", {k: v for k, v in sub.payload.items() if k != "subscribe"})
-            except Exception:
-                log.exception("Resubscribe failed for %s", sub.payload)
+            is_candle = "ticks_history" in sub.payload
+            pace = 0.45 if is_candle else 0.15
+            restored = False
+            for attempt in range(4):
+                try:
+                    await asyncio.sleep(pace)
+                    await self.subscribe(sub.payload, sub.callback)
+                    log.info("Resubscribed: %s", {k: v for k, v in sub.payload.items() if k != "subscribe"})
+                    restored = True
+                    break
+                except DerivAPIError as exc:
+                    if exc.code == "RateLimit" and attempt < 3:
+                        wait_sec = 3.0 * (attempt + 1)
+                        log.warning("Resubscribe rate-limited for %s; waiting %.1fs (attempt %d/3)...",
+                                    sub.payload.get("ticks_history") or sub.payload.get("contract_id"),
+                                    wait_sec, attempt + 1)
+                        await asyncio.sleep(wait_sec)
+                        continue
+                    log.warning("Resubscribe failed for %s: %s", sub.payload, exc)
+                    break
+                except Exception:
+                    log.exception("Resubscribe failed for %s", sub.payload)
+                    break
+            if not restored and is_candle:
+                # Preserve failed candle subscription record so subsequent reconnects/watchdog retry it
+                self._subs[sub.req_id] = sub
 
     # ------------------------------------------------------------------ #
     # Low-level request / subscribe
@@ -521,7 +544,8 @@ class CandleFeed:
         self._closed: Dict[int, dict] = {}
         self._forming: Optional[dict] = None
         self.last_price: float = float("nan")
-        self.last_tick_ts: float = 0.0            # wall clock of last stream message
+        self.last_tick_ts: float = 0.0            # wall clock of last stream/history message
+        self.last_ohlc_ts: float = time.time()    # wall clock of last live OHLC tick
 
     def handle(self, msg: dict) -> None:
         mt = msg.get("msg_type")
@@ -544,8 +568,10 @@ class CandleFeed:
     def _on_ohlc(self, o: dict) -> None:
         open_time = int(o["open_time"])
         bar = self._norm(o, open_time)
+        now = time.time()
         self.last_price = bar["close"]
-        self.last_tick_ts = time.time()
+        self.last_tick_ts = now
+        self.last_ohlc_ts = now
         if self._forming and self._forming["epoch"] != open_time:
             finished = self._forming
             self._closed[finished["epoch"]] = finished
@@ -569,6 +595,10 @@ class CandleFeed:
     @property
     def tick_age_sec(self) -> float:
         return time.time() - self.last_tick_ts if self.last_tick_ts else float("inf")
+
+    @property
+    def ohlc_age_sec(self) -> float:
+        return time.time() - self.last_ohlc_ts if self.last_ohlc_ts else float("inf")
 
     def frame(self) -> pd.DataFrame:
         if not self._closed:

@@ -524,7 +524,7 @@ class StrategyEngine:
         if atrp <= lo_th:
             variant = "NOTOUCH"
             bar_str = f"+{off:.2f}"
-            dur = 12 if atrp <= 0.15 else (8 if atrp <= 0.28 else 5)
+            dur = 8 if atrp <= 0.15 else (5 if atrp <= 0.28 else 3)
             return self._make_option_signal(
                 symbol, asset_class, last, ts, "long", 4.0, 0.72, "range",
                 dur, "m", f"NOTOUCH {dur}m (atrp={atrp:.2f})", contract_variant=variant, barrier=bar_str,
@@ -533,22 +533,26 @@ class StrategyEngine:
 
     def _evaluate_accumulator(self, df: pd.DataFrame, symbol: str, asset_class: str,
                               unrestricted: bool = False) -> Optional[Signal]:
-        """Enter Accumulators in calm/moderate volatility with dynamic tick targets (10t/15t/20t)."""
+        """Enter Accumulators in genuinely calm/non-trending conditions with positive-EV targets (16t/20t)."""
         last = df.iloc[-1]
         ts = df.index[-1]
         atr = float(last["atr"])
         atrp = float(last["atr_pctile"])
+        adx = float(last.get("adx", 20.0))
+        pb = float(last.get("bb_pctb", 0.50))
         rng = float(last["high"]) - float(last["low"])
-        if not np.isfinite(atr) or atr <= 0 or not np.isfinite(atrp):
+        if not all(map(np.isfinite, (atr, atrp, adx, pb))) or atr <= 0:
             return self._rej(symbol, "accu_nan")
-        max_atrp = 0.65 if unrestricted else 0.45
-        max_rng = 1.5 if unrestricted else 1.2
+        if adx > 25.0 or not (0.15 <= pb <= 0.85):
+            return self._rej(symbol, "accu_trend_extreme")
+        max_atrp = 0.45 if unrestricted else 0.40
+        max_rng = 1.2
         if atrp > max_atrp or rng > max_rng * atr:
             return self._rej(symbol, "accu_high_vol")
-        ticks_target = 20 if atrp < 0.25 else (15 if atrp < 0.45 else 10)
+        ticks_target = 20 if atrp < 0.25 else 16
         return self._make_option_signal(
             symbol, asset_class, last, ts, "long", 3.8, 0.70, "range",
-            ticks_target, "t", f"ACCU {ticks_target}t calm (atrp={atrp:.2f})", contract_variant="ACCU",
+            ticks_target, "t", f"ACCU {ticks_target}t calm (atrp={atrp:.2f}, adx={adx:.1f})", contract_variant="ACCU",
         )
 
     def evaluate_forex(self, symbol: str, asset_class: str, candles: pd.DataFrame,

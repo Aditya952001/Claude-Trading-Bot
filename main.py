@@ -191,9 +191,11 @@ class TradingBot:
         self.symbols: Dict[str, SymbolConfig] = {}
         self.feeds: Dict[str, CandleFeed] = {}
         self._feed_subs = []
+        self._sym_subs: Dict[str, object] = {}
         self._contract_subs: Dict[int, object] = {}
         self._active_trackers: Dict[int, ActiveTradeTracker] = {}
         self._in_flight_orders: set[tuple[str, str]] = set()
+        self._pair_last_open: Dict[tuple[str, str], float] = {}
         self._pair_meta: Dict[tuple[str, str], dict] = {}
         self._arena_capabilities: Dict[str, Dict[str, dict]] = {b: {} for b in ALL_BOOK_TYPES}
         self._finalized: set[int] = set()
@@ -891,6 +893,7 @@ class TradingBot:
                                                               self.cfg.strategy.history_candles, feed.handle)
                     self.feeds[sym] = feed
                     self._feed_subs.append(sub)
+                    self._sym_subs[sym] = sub
                     log.info("Streaming %s (%ss candles), %d bars loaded", sym, sc.granularity, len(feed.frame()))
                     subscribed = True
                     break
@@ -1159,6 +1162,8 @@ class TradingBot:
                 continue
             if (book_type, symbol) in self._in_flight_orders:
                 continue
+            if unrestricted and (time.time() - self._pair_last_open.get((book_type, symbol), 0.0)) < 180.0:
+                continue
 
             b_sig = self.strategy.evaluate(
                 symbol, sc.asset_class.value, feed.frame(), params,
@@ -1261,6 +1266,7 @@ class TradingBot:
                         stake=o.stake, multiplier=o.multiplier,
                     )
 
+                self._pair_last_open[pair_key] = time.time()
                 target_ticks = int(getattr(o, "duration", 15) or 15) if o.contract_type == "accumulator" else 15
                 self._book_for(o.contract_type).register_open(cid, o.symbol, o.risk_amount, o.stake, contract_type=o.contract_type)
                 self._active_trackers[cid] = ActiveTradeTracker(
@@ -1904,6 +1910,11 @@ class TradingBot:
                     self._last_candle_resync_time = time.time()
                     asyncio.create_task(self._resync_all_candle_history())
 
+                # Dead-Feed Watchdog (every 60s): detect dropped OHLC subscriptions and re-subscribe automatically
+                if not self.dry_run and time.time() - getattr(self, "_last_feed_watchdog_time", 0.0) >= 60.0:
+                    self._last_feed_watchdog_time = time.time()
+                    asyncio.create_task(self._recover_stale_feeds())
+
                 # 15-Minute Periodic Live Engine Audit Report (Log + Telegram)
                 audit_interval_sec = max(60, self.cfg.telegram.report_interval_min * 60)
                 if self._last_audit_report_time == 0.0 or (time.time() - self._last_audit_report_time >= audit_interval_sec):
@@ -2063,6 +2074,36 @@ class TradingBot:
         for book in self.risk_books.values():
             merged.update(book.open_positions)
         return merged
+
+    async def _recover_stale_feeds(self) -> None:
+        """Re-subscribe any symbol whose live WebSocket OHLC stream stopped ticking."""
+        for sym, feed in list(self.feeds.items()):
+            sc = self.symbols.get(sym)
+            if not sc:
+                continue
+            stale_limit = max(180.0, float(feed.granularity) * 2.5)
+            age = feed.ohlc_age_sec
+            if age <= stale_limit:
+                continue
+            log.warning("🔄 DEAD FEED WATCHDOG [%s]: No live OHLC ticks for %.0fs (> %.0fs) -> Re-subscribing stream!",
+                        sym, age, stale_limit)
+            old_sub = self._sym_subs.pop(sym, None)
+            if old_sub:
+                try:
+                    await self.client.unsubscribe(old_sub)
+                except Exception:
+                    pass
+            try:
+                await asyncio.sleep(0.5)
+                new_sub = await self.client.subscribe_candles(
+                    sym, sc.granularity, self.cfg.strategy.history_candles, feed.handle,
+                )
+                feed.last_ohlc_ts = time.time()
+                self._sym_subs[sym] = new_sub
+                self._feed_subs.append(new_sub)
+                log.info("✓ DEAD FEED RECOVERED [%s]: Live OHLC subscription restored (%d bars)", sym, len(feed.frame()))
+            except Exception as exc:
+                log.warning("Dead-feed recovery failed for %s (%s); will retry next cycle", sym, exc)
 
     async def _resync_all_candle_history(self) -> None:
         """Background task that re-fetches 249 finalized exchange candles directly from Deriv's REST API.
