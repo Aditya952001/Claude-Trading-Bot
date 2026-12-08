@@ -187,6 +187,8 @@ class TradingBot:
         )
         self._last_audit_report_time: float = 0.0
         self._last_bar_close_minute: int = -1
+        self._last_candle_resync_time: float = time.time()
+        self._last_feed_watchdog_time: float = time.time()
 
         self.symbols: Dict[str, SymbolConfig] = {}
         self.feeds: Dict[str, CandleFeed] = {}
@@ -886,9 +888,10 @@ class TradingBot:
         for sym, sc in list(self.symbols.items()):
             feed = CandleFeed(sym, sc.granularity, on_bar_close=self._on_bar_close)
             subscribed = False
+            rate_limited_out = False
             for attempt in range(4):
                 try:
-                    await asyncio.sleep(0.4)
+                    await asyncio.sleep(0.65)
                     sub = await self.client.subscribe_candles(sym, sc.granularity,
                                                               self.cfg.strategy.history_candles, feed.handle)
                     self.feeds[sym] = feed
@@ -898,19 +901,27 @@ class TradingBot:
                     subscribed = True
                     break
                 except Exception as exc:
-                    if isinstance(exc, DerivAPIError) and exc.code == "RateLimit" and attempt < 3:
-                        wait_sec = 3.5 * (attempt + 1)
-                        log.info("%s: rate limit hit on candle history, waiting %.1fs before retry (attempt %d/3)...",
-                                 sym, wait_sec, attempt + 1)
-                        await asyncio.sleep(wait_sec)
-                        continue
+                    if isinstance(exc, DerivAPIError) and exc.code == "RateLimit":
+                        if attempt < 3:
+                            wait_sec = 5.0 * (attempt + 1)
+                            log.info("%s: rate limit hit on candle history, waiting %.1fs before retry (attempt %d/3)...",
+                                     sym, wait_sec, attempt + 1)
+                            await asyncio.sleep(wait_sec)
+                            continue
+                        rate_limited_out = True
+                        log.warning("%s: rate limit persisted on startup; keeping symbol and deferring subscribe to 60s watchdog", sym)
+                        break
                     if isinstance(exc, DerivAPIError) and (exc.code == "MarketIsClosed" or "closed" in exc.message.lower()):
                         log.warning("%s: market is presently closed (%s); skipping for this session", sym, exc.message)
                     else:
                         log.warning("%s: subscribe_candles failed (%s); skipping for this session", sym, exc)
                     break
             if not subscribed:
-                self.symbols.pop(sym, None)
+                if rate_limited_out:
+                    feed.last_ohlc_ts = 0.0
+                    self.feeds[sym] = feed
+                else:
+                    self.symbols.pop(sym, None)
 
         p = self.learner.params
         log.info("Strategy params v%d: rsi_long_max=%.0f rsi_short_min=%.0f min_score=%.2f "
