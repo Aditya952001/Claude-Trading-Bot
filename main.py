@@ -534,9 +534,16 @@ class TradingBot:
                             sc.symbol, sc.asset_class.value, True, "", f"Dyn 5-30m • {ppp_val}/pt • ${fee:.3f} fee"
                         )
                     except Exception as exc:
-                        self._arena_capabilities["turbos"][sc.symbol] = _cap_rec(
-                            sc.symbol, sc.asset_class.value, False, str(exc)[:48]
-                        )
+                        if isinstance(exc, DerivAPIError) and exc.code == "RateLimit":
+                            has_turbos = True
+                            self._pair_meta[("turbos", sc.symbol)] = {"ppp": "0.1", "fee": 0.0, "dist": 0.0}
+                            self._arena_capabilities["turbos"][sc.symbol] = _cap_rec(
+                                sc.symbol, sc.asset_class.value, True, "", "Dyn 5-30m • auto ppp"
+                            )
+                        else:
+                            self._arena_capabilities["turbos"][sc.symbol] = _cap_rec(
+                                sc.symbol, sc.asset_class.value, False, str(exc)[:48]
+                            )
                 else:
                     self._arena_capabilities["turbos"][sc.symbol] = _cap_rec(sc.symbol, sc.asset_class.value, False, "unsupported")
 
@@ -571,9 +578,16 @@ class TradingBot:
                             sc.symbol, sc.asset_class.value, True, "", f"Dyn 5-15m ATM ({bar_str})"
                         )
                     except Exception as exc:
-                        self._arena_capabilities["vanilla"][sc.symbol] = _cap_rec(
-                            sc.symbol, sc.asset_class.value, False, str(exc)[:48]
-                        )
+                        if isinstance(exc, DerivAPIError) and exc.code == "RateLimit":
+                            has_vanilla = True
+                            self._pair_meta[("vanilla", sc.symbol)] = {"barrier": "+0.00"}
+                            self._arena_capabilities["vanilla"][sc.symbol] = _cap_rec(
+                                sc.symbol, sc.asset_class.value, True, "", "Dyn 5-15m ATM (auto)"
+                            )
+                        else:
+                            self._arena_capabilities["vanilla"][sc.symbol] = _cap_rec(
+                                sc.symbol, sc.asset_class.value, False, str(exc)[:48]
+                            )
                 else:
                     self._arena_capabilities["vanilla"][sc.symbol] = _cap_rec(sc.symbol, sc.asset_class.value, False, "unsupported")
 
@@ -616,9 +630,15 @@ class TradingBot:
                             sc.symbol, sc.asset_class.value, True, "", "3% growth • 15t target"
                         )
                     except Exception as exc:
-                        self._arena_capabilities["accumulator"][sc.symbol] = _cap_rec(
-                            sc.symbol, sc.asset_class.value, False, str(exc)[:48]
-                        )
+                        if isinstance(exc, DerivAPIError) and exc.code == "RateLimit":
+                            has_accu = True
+                            self._arena_capabilities["accumulator"][sc.symbol] = _cap_rec(
+                                sc.symbol, sc.asset_class.value, True, "", "3% growth • 16t/20t"
+                            )
+                        else:
+                            self._arena_capabilities["accumulator"][sc.symbol] = _cap_rec(
+                                sc.symbol, sc.asset_class.value, False, str(exc)[:48]
+                            )
                 else:
                     self._arena_capabilities["accumulator"][sc.symbol] = _cap_rec(sc.symbol, sc.asset_class.value, False, "unsupported")
 
@@ -1332,11 +1352,24 @@ class TradingBot:
             )
         if ct == "turbos":
             meta = self._pair_meta.get(("turbos", o.symbol), {})
-            return await self.client.buy_turbo(
-                symbol=o.symbol, direction=o.direction, stake=o.stake,
-                duration=o.duration, duration_unit=o.duration_unit,
-                payout_per_point=meta.get("ppp", "0.1"), take_profit=0.75,
-            )
+            ppp = meta.get("ppp", "0.1")
+            try:
+                return await self.client.buy_turbo(
+                    symbol=o.symbol, direction=o.direction, stake=o.stake,
+                    duration=o.duration, duration_unit=o.duration_unit,
+                    payout_per_point=ppp, take_profit=0.75,
+                )
+            except DerivAPIError as exc:
+                if "payout per points are" in str(exc):
+                    choices = [x.strip().rstrip(".") for x in str(exc).split("are")[-1].split(",")]
+                    fallback_ppp = choices[-1]
+                    self._pair_meta.setdefault(("turbos", o.symbol), {})["ppp"] = fallback_ppp
+                    return await self.client.buy_turbo(
+                        symbol=o.symbol, direction=o.direction, stake=o.stake,
+                        duration=o.duration, duration_unit=o.duration_unit,
+                        payout_per_point=fallback_ppp, take_profit=0.75,
+                    )
+                raise
         if ct == "vanilla":
             meta = self._pair_meta.get(("vanilla", o.symbol), {})
             bar_str = meta.get("barrier", "+0.00")
@@ -1386,9 +1419,9 @@ class TradingBot:
                 await self.client.unsubscribe(sub)
             else:
                 self._contract_subs[cid] = sub
-        except DerivAPIError as exc:
-            if "subscription limit" in exc.message.lower():
-                log.info("Contract %s: subscription limit reached; tracking via polling fallback every 1.5s", cid)
+        except (DerivAPIError, TimeoutError, asyncio.TimeoutError) as exc:
+            if isinstance(exc, (TimeoutError, asyncio.TimeoutError)) or exc.code == "SubscriptionLimitExceeded" or "subscription limit" in exc.message.lower():
+                log.info("Contract %s: tracking via polling fallback every 1.5s (%s)", cid, exc)
                 asyncio.create_task(self._poll_contract(cid))
             else:
                 raise
