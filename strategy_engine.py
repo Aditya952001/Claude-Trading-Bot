@@ -706,7 +706,7 @@ class StrategyEngine:
         regime = classify_regime(last, self.cfg)
         if regime == "high_vol" and not getattr(self.cfg, "trade_high_vol", False):
             return self._rej(symbol, "high_vol")
-        if params.is_blocked(asset_class, regime):
+        if not unrestricted and params.is_blocked(asset_class, regime):
             return self._rej(symbol, "blocked_regime")
         adx = float(last["adx"])
         is_fx_mult = (contract_type == "multiplier" and asset_class in ("forex", "commodities"))

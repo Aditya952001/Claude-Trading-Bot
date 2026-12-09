@@ -533,9 +533,13 @@ def _clamp(x: float, lo_hi) -> float:
 
 
 class SelfLearner:
-    def __init__(self, store: MemoryStore, cfg: LearningConfig):
+    def __init__(self, store: MemoryStore, cfg: LearningConfig, allow_regime_blocks: bool = True):
         self.store, self.cfg = store, cfg
+        self.allow_regime_blocks = allow_regime_blocks
         self.params = self.load_params()
+        if not self.allow_regime_blocks and self.params.blocked:
+            self.params.blocked.clear()
+            self.save_params(self.params)
         self._last_review_ts = float(store.get_kv("last_review_ts") or time.time())
         self._closed_since_review = int(store.get_kv("closed_since_review") or 0)
         self._closed_since_milestone = int(store.get_kv("closed_since_milestone") or 0)
@@ -737,6 +741,9 @@ class SelfLearner:
                                    f"(n={s['n']}, avgR={s['avg_r']:.2f})")
 
     def _tune_regime_blocks(self, p, trades, rep, now):
+        if not self.allow_regime_blocks:
+            p.blocked.clear()
+            return
         p.blocked = {k: v for k, v in p.blocked.items() if v > now}          # purge expired
         groups = defaultdict(list)
         for t in trades:

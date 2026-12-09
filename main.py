@@ -94,15 +94,9 @@ class TradingBot:
         self.client = DerivClient(cfg.deriv)
         self.strategy = StrategyEngine(cfg.strategy)
         self.store = MemoryStore(cfg.learning.db_path)
-        self.learner = SelfLearner(self.store, cfg.learning)
-        # Two isolated risk ledgers so Multiplier and Rise/Fall cannot veto,
-        # halt or force-close each other. Only HYBRID needs the split; the
-        # single-strategy modes keep the legacy shared ledger (and its
-        # persisted `risk_state` counters) so an upgrade does not reset them.
-        # Adaptive Slot Allocation:
-        # Cap max concurrent open positions at 2 to eliminate wave risk and control drawdowns
         is_demo = (cfg.deriv.environment is Environment.DEMO)
         unbounded = (is_demo and cfg.trade_mode is TradeMode.ARENA)
+        self.learner = SelfLearner(self.store, cfg.learning, allow_regime_blocks=not unbounded)
         mult_slots = 200 if unbounded else 3
         rf_slots = 200 if unbounded else 3
         book_slots = 200 if unbounded else 2
