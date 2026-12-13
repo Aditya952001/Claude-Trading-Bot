@@ -34,7 +34,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence
 
-from config import LearningConfig
+from config import LearningConfig, get_session_reset_epoch
 from strategy_engine import COMPONENTS, StrategyParams
 
 log = logging.getLogger("learning")
@@ -401,7 +401,7 @@ class MemoryStore:
         time_col = "entry_time" if basis == "entry" else "COALESCE(exit_time, entry_time)"
         min_epoch_clause = ""
         if offset == 0:
-            min_epoch = float(os.getenv("DASHBOARD_RESET_EPOCH", "0.0") or "0.0")
+            min_epoch = get_session_reset_epoch()
             if min_epoch > 0:
                 min_epoch_clause = f"AND {time_col} >= {min_epoch}"
         clauses = [

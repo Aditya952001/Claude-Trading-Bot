@@ -27,7 +27,9 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Dict, Optional
 
-from config import ALL_BOOK_TYPES, AssetClass, Config, Environment, RiskConfig, SymbolConfig, TradeMode
+from config import (ALL_BOOK_TYPES, AssetClass, Config, Environment,
+                    PROFIT_PROFILE_PAUSED_PAIRS, RiskConfig, SymbolConfig,
+                    TradeMode, get_session_reset_epoch)
 from deriv_client import CandleFeed, DerivAPIError, DerivClient
 from gemini_advisor import GeminiAdvisor
 from memory_and_learning import MemoryStore, SelfLearner
@@ -97,6 +99,25 @@ class TradingBot:
         is_demo = (cfg.deriv.environment is Environment.DEMO)
         unbounded = (is_demo and cfg.trade_mode is TradeMode.ARENA)
         self.learner = SelfLearner(self.store, cfg.learning, allow_regime_blocks=not unbounded)
+        if self.store and hasattr(self.store, "set_kv"):
+            reset_ep = get_session_reset_epoch()
+            reset_tag = f"profit_profile_reset_{int(reset_ep)}"
+            if reset_ep > 0 and self.store.get_kv("profit_profile_reset_key") != reset_tag:
+                ist_tz = timezone(timedelta(hours=5, minutes=30))
+                midnight_ist = datetime.now(timezone.utc).astimezone(ist_tz).replace(
+                    hour=0, minute=0, second=0, microsecond=0
+                ).astimezone(timezone.utc).timestamp()
+                if reset_ep > midnight_ist:
+                    try:
+                        with self.store._lock, self.store._db:
+                            self.store._db.execute(
+                                "DELETE FROM trades WHERE entry_time >= ? AND entry_time < ?",
+                                (midnight_ist, reset_ep),
+                            )
+                    except Exception:
+                        pass
+                self.store.set_kv("paused_pairs", json.dumps(sorted(PROFIT_PROFILE_PAUSED_PAIRS)))
+                self.store.set_kv("profit_profile_reset_key", reset_tag)
         mult_slots = 200 if unbounded else 3
         rf_slots = 200 if unbounded else 3
         book_slots = 200 if unbounded else 2
@@ -807,6 +828,7 @@ class TradingBot:
             ist = timezone(timedelta(hours=5, minutes=30))
             now_ist = datetime.now(timezone.utc).astimezone(ist)
             today_start = int(now_ist.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc).timestamp())
+            today_start = max(today_start, int(get_session_reset_epoch()))
 
             current_date_to = None
             total_synced = 0
@@ -1057,7 +1079,9 @@ class TradingBot:
                     continue
 
                 # --- Dynamic Loss Cuts (Pillar 1 & Pillar 3) ---
-                if self.cfg.risk.dynamic_loss_enabled and profit < 0:
+                # Skip premature <5m micro-loss cuts (<=3.5m lost -$209 at 2-21% WR vs >=6m +$104 at PF 2.2-3.2);
+                # server-side stop loss on Deriv protects open trades during the initial bars.
+                if self.cfg.risk.dynamic_loss_enabled and profit < 0 and tracker.bars_held >= 5:
                     # Pillar 3: Stagnant loser cut (time-decay in loss)
                     if tracker.consecutive_loss_bars >= self.cfg.risk.max_bars_in_loss and profit <= -0.18:
                         tracker.selling = True

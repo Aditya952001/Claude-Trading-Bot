@@ -22,6 +22,63 @@ except ImportError:  # pragma: no cover
 LIVE_CONFIRMATION_PHRASE = "I_UNDERSTAND_THE_RISKS"
 
 
+# Clean reset cutoff so morning pre-upgrade trades do not mix with the new profile.
+# Automatically becomes a no-op tomorrow (when midnight IST > SESSION_RESET_EPOCH).
+SESSION_RESET_EPOCH: float = 1797141812.0  # 2026-12-13 11:33:20 IST (06:03:20 UTC)
+
+
+def get_session_reset_epoch() -> float:
+    """Return active dashboard/session reset cutoff (UTC epoch seconds)."""
+    env_ep = float(os.getenv("DASHBOARD_RESET_EPOCH", "0.0") or "0.0")
+    return max(SESSION_RESET_EPOCH, env_ep)
+
+
+# Multi-day (28,040 trades, Dec 6-13) persistent losing pairs seeded into SQLite paused_pairs
+# once per profile reset; every pair stays visible and toggleable via dashboard Enable/Pause.
+PROFIT_PROFILE_PAUSED_PAIRS: Tuple[str, ...] = (
+    # Accumulators: 0/5 to 1/5 positive-day chronic bleeders
+    "accumulator:1HZ25V",
+    "accumulator:1HZ50V",
+    "accumulator:1HZ75V",
+    "accumulator:R_100",
+    "accumulator:CRASH1000",
+    # Touch/NoTouch: losing pairs across both half-weeks
+    "touch_notouch:1HZ25V",
+    "touch_notouch:R_100",
+    "touch_notouch:R_75",
+    "touch_notouch:R_50",
+    "touch_notouch:1HZ50V",
+    "touch_notouch:R_10",
+    # Vanillas: chronic bleeders
+    "vanilla:1HZ75V",
+    "vanilla:1HZ10V",
+    "vanilla:R_100",
+    # Turbos: high-fee 1s volatility bleeders
+    "turbos:1HZ75V",
+    "turbos:1HZ100V",
+    # Higher/Lower: chronic bleeders
+    "higher_lower:R_100",
+    "higher_lower:1HZ100V",
+    "higher_lower:1HZ25V",
+    "higher_lower:R_25",
+    # Rise/Fall: chronic bleeders
+    "rise_fall:JD10",
+    "rise_fall:JD100",
+    "rise_fall:1HZ25V",
+    "rise_fall:1HZ100V",
+    "rise_fall:1HZ50V",
+    "rise_fall:frxEURUSD",
+    # Multipliers: negative EV pairs
+    "multiplier:1HZ25V",
+    "multiplier:1HZ10V",
+    "multiplier:1HZ100V",
+    "multiplier:frxEURUSD",
+    "multiplier:CRASH1000",
+    "multiplier:BOOM1000",
+    "multiplier:JD10",
+)
+
+
 class Environment(str, Enum):
     DEMO = "demo"
     LIVE = "live"

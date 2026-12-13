@@ -149,8 +149,9 @@ def get_dashboard_data():
     IST = timezone(timedelta(hours=5, minutes=30))
     now_ist = datetime.now(timezone.utc).astimezone(IST)
     midnight_ist_epoch = now_ist.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc).timestamp()
-    # Full day IST tracking: from 00:00:00 IST midnight of today onwards (full day record preserved)
-    session_reset_epoch = float(os.getenv("DASHBOARD_RESET_EPOCH", "0.0") or "0.0")
+    # Full day IST tracking: from 00:00:00 IST midnight (or post-upgrade reset cutoff)
+    from config import get_session_reset_epoch
+    session_reset_epoch = get_session_reset_epoch()
     today_start_epoch = max(midnight_ist_epoch, session_reset_epoch) if session_reset_epoch > midnight_ist_epoch else midnight_ist_epoch
 
     default_books = {
@@ -406,9 +407,9 @@ def get_dashboard_data():
             data["book_skipped"][b_key] = skipped_list
         data["eligible_asset_count"] = len(seen_eligible_syms)
 
-        # 2. Open Trades query (live contracts - ignores stale rows older than 10m)
-        q_open = "SELECT * FROM trades WHERE (status = 'open' OR pnl IS NULL) AND entry_time >= (strftime('%s', 'now') - 3600) ORDER BY id DESC LIMIT 50"
-        open_rows = cur.execute(q_open).fetchall()
+        # 2. Open Trades query (live contracts - strictly after today_start_epoch / reset cutoff)
+        q_open = "SELECT * FROM trades WHERE (status = 'open' OR pnl IS NULL) AND entry_time >= ? ORDER BY id DESC LIMIT 50"
+        open_rows = cur.execute(q_open, (max(today_start_epoch, time.time() - 3600),)).fetchall()
         open_list = []
         for r in open_rows:
             d = dict(r)
