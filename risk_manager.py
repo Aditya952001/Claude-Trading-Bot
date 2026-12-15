@@ -44,6 +44,20 @@ HARD_MAX_OPEN_POSITIONS = 5
 HARD_MAX_TOTAL_OPEN_RISK = 0.06
 HARD_MAX_STAKE_PCT = 0.40
 
+# Method-aware Adaptive Auto-Bench profiles (calibrated to each contract's payoff skew
+# so normal drawdown noise does not sideline high-EV winners like Vanilla R_25/R_10).
+METHOD_BENCH_PROFILES: Dict[str, dict] = {
+    "vanilla":       {"streak": 7, "cooldown_sec": 75 * 60, "soft_day": -5.5, "hard_day": -8.0, "roll_n": 25, "roll_ev": -0.12, "be_wr": 0.36},
+    "turbos":        {"streak": 6, "cooldown_sec": 60 * 60, "soft_day": -1.5, "hard_day": -2.5, "roll_n": 25, "roll_ev": -0.04, "be_wr": 0.48},
+    "multiplier":    {"streak": 5, "cooldown_sec": 45 * 60, "soft_day": -1.5, "hard_day": -2.5, "roll_n": 25, "roll_ev": -0.04, "be_wr": 0.42},
+    "touch_notouch": {"streak": 5, "cooldown_sec": 60 * 60, "soft_day": -4.5, "hard_day": -6.5, "roll_n": 30, "roll_ev": -0.08, "be_wr": 0.68},
+    "higher_lower":  {"streak": 5, "cooldown_sec": 60 * 60, "soft_day": -4.0, "hard_day": -6.0, "roll_n": 30, "roll_ev": -0.09, "be_wr": 0.65},
+    "rise_fall":     {"streak": 5, "cooldown_sec": 60 * 60, "soft_day": -4.0, "hard_day": -6.0, "roll_n": 25, "roll_ev": -0.09, "be_wr": 0.53},
+    "accumulator":   {"streak": 5, "cooldown_sec": 60 * 60, "soft_day": -4.0, "hard_day": -6.0, "roll_n": 25, "roll_ev": -0.09, "be_wr": 0.58},
+}
+IST_TZ = timezone(timedelta(hours=5, minutes=30))
+SHADOW_PROMOTE_MIN_TRADES = 4
+
 
 @dataclass(frozen=True)
 class TradeIntent:
@@ -137,6 +151,7 @@ class RiskManager:
         self.locked_profit_baseline: float = 0.0
         self.circuit_breaker_used: bool = False
         self.last_close_ts: Dict[str, float] = {}
+        self._mem_bench: Dict[str, Dict[str, dict]] = {}
         self._load()
 
     # ------------------------------------------------------------------ #
@@ -227,7 +242,157 @@ class RiskManager:
                             self.consecutive_losses, self.cfg.loss_cooldown_minutes)
         elif pnl > 0:
             self.consecutive_losses = 0
+        if pos and getattr(self.cfg, "adaptive_bench_enabled", True):
+            self.pair_gate_status(pos.contract_type, pos.symbol, now=self.clock(), auto_update=True)
         self._save()
+
+    # ------------------------------------------------------------------ #
+    # Method-Aware 3-Tier Adaptive Auto-Bench & Shadow Probation
+    # ------------------------------------------------------------------ #
+    def _ist_day(self, ts: float) -> str:
+        return datetime.fromtimestamp(ts, tz=IST_TZ).strftime("%Y-%m-%d")
+
+    def _load_bench_map(self, ctype: str) -> Dict[str, dict]:
+        if self.store and hasattr(self.store, "get_kv"):
+            try:
+                raw = self.store.get_kv(f"adaptive_bench:{ctype}")
+                if raw:
+                    return json.loads(raw)
+            except Exception:
+                pass
+        return self._mem_bench.setdefault(ctype, {})
+
+    def _save_bench_map(self, ctype: str, data: Dict[str, dict]) -> None:
+        self._mem_bench[ctype] = data
+        if self.store and hasattr(self.store, "set_kv"):
+            try:
+                self.store.set_kv(f"adaptive_bench:{ctype}", json.dumps(data))
+            except Exception:
+                pass
+
+    def _query_symbol_stats(self, symbol: str, ctype: str, min_entry_ts: float) -> dict:
+        if not (self.store and hasattr(self.store, "get_symbol_stats")):
+            return {"trades": 0, "wins": 0, "win_rate": 0.5, "net_pnl": 0.0, "consecutive_losses": 0}
+        try:
+            return self.store.get_symbol_stats(symbol, limit=20, today_only=True, contract_type=ctype, min_entry_ts=min_entry_ts)
+        except TypeError:
+            try:
+                return self.store.get_symbol_stats(symbol, limit=20, contract_type=ctype)
+            except TypeError:
+                return self.store.get_symbol_stats(symbol, limit=20)
+
+    def clear_pair_bench(self, symbol: str, ctype: Optional[str] = None) -> None:
+        ct = ctype or self.book or "multiplier"
+        bmap = self._load_bench_map(ct)
+        if symbol in bmap:
+            now = self.clock()
+            bmap[symbol] = {
+                "mode": "active", "day": self._ist_day(now), "until": 0.0,
+                "strikes_today": 0, "consec_day_benches": 0,
+                "min_entry_ts": now, "shadow_since": 0.0, "last_promote_ts": now, "reason": "",
+            }
+            self._save_bench_map(ct, bmap)
+
+    def pair_gate_status(self, ctype: str, symbol: str,
+                         now: Optional[float] = None, auto_update: bool = False) -> dict:
+        """Evaluate & advance 3-tier Adaptive Auto-Bench state for (contract_type, symbol)."""
+        now = float(now if now is not None else self.clock())
+        today_ist = self._ist_day(now)
+        prof = METHOD_BENCH_PROFILES.get(ctype, METHOD_BENCH_PROFILES["rise_fall"])
+        bmap = self._load_bench_map(ctype)
+        rec = dict(bmap.get(symbol) or {
+            "mode": "active", "day": today_ist, "until": 0.0,
+            "strikes_today": 0, "consec_day_benches": 0,
+            "min_entry_ts": 0.0, "shadow_since": 0.0, "last_promote_ts": 0.0, "reason": "",
+        })
+        dirty = False
+
+        # 1. Midnight IST day rollover
+        if rec.get("day") != today_ist:
+            was_day_bench = (rec.get("mode") == "day_bench")
+            rec["day"] = today_ist
+            rec["strikes_today"] = 0
+            rec["consec_day_benches"] = (rec.get("consec_day_benches", 0) + 1) if was_day_bench else 0
+            if rec.get("mode") in ("cooldown", "day_bench"):
+                if rec["consec_day_benches"] >= 2:
+                    rec["mode"] = "shadow"
+                    rec["shadow_since"] = now
+                    rec["until"] = 0.0
+                    rec["reason"] = "2 consecutive day benches -> $0 Shadow Probation"
+                else:
+                    rec["mode"] = "active"
+                    rec["until"] = 0.0
+                    rec["min_entry_ts"] = now
+                    rec["reason"] = ""
+            dirty = True
+
+        # 2. Tier-1 Cooldown expiration
+        if rec.get("mode") == "cooldown" and now >= float(rec.get("until") or 0.0):
+            rec["mode"] = "active"
+            rec["until"] = 0.0
+            rec["min_entry_ts"] = now
+            rec["reason"] = ""
+            dirty = True
+
+        # 3. Tier-3 Shadow Probation recovery check
+        shadow_n, shadow_wins = 0, 0
+        if rec.get("mode") == "shadow" and self.store and hasattr(self.store, "get_shadow_trades"):
+            sh_rows = self.store.get_shadow_trades(ctype, symbol, since_ts=float(rec.get("shadow_since") or 0.0), limit=12)
+            shadow_n = len(sh_rows)
+            shadow_wins = sum(1 for r in sh_rows if float(r.get("pnl") or 0.0) > 0)
+            sh_pnl = sum(float(r.get("pnl") or 0.0) for r in sh_rows)
+            if shadow_n >= SHADOW_PROMOTE_MIN_TRADES and sh_pnl > 0 and (shadow_wins / shadow_n) >= prof["be_wr"]:
+                log.info("ADAPTIVE PROMOTION [%s:%s]: Shadow recovery passed (%dW/%d, PnL %+.2f) -> Returning LIVE!",
+                         ctype, symbol, shadow_wins, shadow_n, sh_pnl)
+                rec["mode"] = "active"
+                rec["until"] = 0.0
+                rec["strikes_today"] = 0
+                rec["consec_day_benches"] = 0
+                rec["min_entry_ts"] = now
+                rec["last_promote_ts"] = now
+                rec["shadow_since"] = 0.0
+                rec["reason"] = ""
+                dirty = True
+
+        # 4. Trigger checks (hard_day also escalates from in-flight losses settling during cooldown)
+        if auto_update and rec.get("mode") in ("active", "cooldown") and getattr(self.cfg, "adaptive_bench_enabled", True):
+            stats = self._query_symbol_stats(symbol, ctype, float(rec.get("min_entry_ts") or 0.0))
+            consec_l = int(stats.get("consecutive_losses", 0) or 0)
+            net_pnl = float(stats.get("net_pnl", 0.0) or 0.0)
+            if stats.get("trades", 0) >= 3 and net_pnl <= prof["hard_day"]:
+                rec["mode"] = "day_bench"
+                rec["until"] = 0.0
+                if rec.get("strikes_today", 0) == 0:
+                    rec["strikes_today"] = 1
+                rec["reason"] = f"Intraday shield (PnL ${net_pnl:.2f} <= ${prof['hard_day']:.2f})"
+                dirty = True
+            elif rec.get("mode") == "active":
+                if (consec_l >= prof["streak"]) or (stats.get("trades", 0) >= 2 and net_pnl <= prof["soft_day"]):
+                    rec["strikes_today"] = rec.get("strikes_today", 0) + 1
+                    if rec["strikes_today"] >= 2:
+                        rec["mode"] = "day_bench"
+                        rec["until"] = 0.0
+                        rec["reason"] = f"2nd trip today (WR {stats.get('win_rate', 0)*100:.0f}%, PnL ${net_pnl:.2f})"
+                    else:
+                        rec["mode"] = "cooldown"
+                        rec["until"] = now + prof["cooldown_sec"]
+                        rec["reason"] = f"{consec_l}L streak / PnL ${net_pnl:.2f}"
+                    dirty = True
+                elif (now - float(rec.get("last_promote_ts") or 0.0) >= 6 * 3600) and self.store and hasattr(self.store, "get_pair_rolling_stats"):
+                    roll = self.store.get_pair_rolling_stats(ctype, symbol, limit=prof["roll_n"])
+                    if roll["n"] >= prof["roll_n"] and roll["avg_pnl"] <= prof["roll_ev"] and roll["t_stat"] <= -1.65:
+                        rec["mode"] = "shadow"
+                        rec["shadow_since"] = now
+                        rec["reason"] = f"Rolling {roll['n']}t decay (EV {roll['avg_pnl']:+.3f}, t={roll['t_stat']:.2f})"
+                        dirty = True
+
+        if dirty:
+            bmap[symbol] = rec
+            self._save_bench_map(ctype, bmap)
+
+        rec["shadow_n"] = shadow_n
+        rec["shadow_wins"] = shadow_wins
+        return rec
 
     def reconcile_equity(self, balance: float, tol: float = 0.5) -> None:
         """Align the persisted day-start equity with the broker's real balance.
@@ -410,7 +575,7 @@ class RiskManager:
         if cooldown > 0 and now - self.last_close_ts.get(intent.symbol, 0) < cooldown:
             veto.append("symbol cooldown after last close")
 
-        # ---- Per-(method, symbol) manual pause & auto-benching ----
+        # ---- Per-(method, symbol) manual pause & Method-Aware Adaptive Auto-Bench ----
         if self.store and hasattr(self.store, "get_kv"):
             try:
                 paused_raw = self.store.get_kv("paused_pairs") or "[]"
@@ -420,24 +585,19 @@ class RiskManager:
             except Exception:
                 pass
 
-        if not self.unbounded_demo and self.store and hasattr(self.store, "get_symbol_stats"):
-            try:
-                stats = self.store.get_symbol_stats(intent.symbol, limit=15, contract_type=ctype)
-            except TypeError:
-                stats = self.store.get_symbol_stats(intent.symbol, limit=15)
-            last_loss_time = self.last_close_ts.get(intent.symbol, 0)
-            net_pnl = float(stats.get("net_pnl", 0.0) or 0.0)
-
-            is_net_loser = net_pnl <= -1.00
-            is_streak_loser = (net_pnl < -0.30) and stats.get("consecutive_losses", 0) >= 2
-            is_zero_wr_loser = (net_pnl < -0.30) and stats.get("trades", 0) >= 2 and stats.get("win_rate", 1.0) == 0.0
-            is_underperformer = (net_pnl < -0.30) and stats.get("trades", 0) >= 3 and stats.get("win_rate", 1.0) < 0.40
-
-            if is_net_loser or is_streak_loser or is_zero_wr_loser or is_underperformer:
-                cooldown_sec = 4 * 3600 if is_net_loser else (15 * 60 if ctype == "multiplier" else 30 * 60)
-                if last_loss_time > 0 and (now - last_loss_time < cooldown_sec):
-                    remaining_sec = max(1, int(cooldown_sec - (now - last_loss_time)))
-                    veto.append(f"Pair Auto-Bench: {intent.symbol} ({ctype}) paused ({remaining_sec}s left, WR={stats['win_rate']*100:.0f}%, PnL=${net_pnl:.2f})")
+        if getattr(self.cfg, "adaptive_bench_enabled", True):
+            gate = self.pair_gate_status(ctype, intent.symbol, now=now, auto_update=True)
+            g_mode = gate.get("mode", "active")
+            if g_mode == "cooldown":
+                rem_min = max(1, int((float(gate.get("until") or 0.0) - now + 59) // 60))
+                veto.append(f"Adaptive Bench [COOLDOWN]: {intent.symbol} ({ctype}) paused ({rem_min}m left — {gate.get('reason', '')})")
+            elif g_mode == "day_bench":
+                veto.append(f"Adaptive Bench [DAY_BENCH]: {intent.symbol} ({ctype}) halted until 00:00 IST ({gate.get('reason', '')})")
+            elif g_mode == "shadow":
+                veto.append(
+                    f"Adaptive Bench [SHADOW]: {intent.symbol} ({ctype}) in $0 probation "
+                    f"({gate.get('shadow_wins', 0)}/{gate.get('shadow_n', 0)} win — {gate.get('reason', '')})"
+                )
 
         if ctype == "rise_fall" and self.cfg.rf_edge_guard and self.store \
                 and hasattr(self.store, "rf_edge_stats"):

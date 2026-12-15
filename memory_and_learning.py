@@ -104,6 +104,17 @@ CREATE TABLE IF NOT EXISTS loss_post_mortems (
     recommended_patch TEXT,
     created_at REAL
 );
+CREATE TABLE IF NOT EXISTS shadow_trades (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL,
+    symbol TEXT,
+    contract_type TEXT,
+    direction TEXT,
+    entry_price REAL,
+    exit_price REAL,
+    pnl REAL,
+    reason TEXT
+);
 """
 
 
@@ -130,10 +141,25 @@ class MemoryStore:
         except Exception:
             pass
         self._db.executescript(SCHEMA)
-        try:
-            self._db.execute("ALTER TABLE trades ADD COLUMN contract_type TEXT DEFAULT 'multiplier'")
-        except Exception:
-            pass
+        for ddl in (
+            "ALTER TABLE trades ADD COLUMN contract_type TEXT DEFAULT 'multiplier'",
+            "ALTER TABLE trades ADD COLUMN peak_profit REAL DEFAULT 0.0",
+            "ALTER TABLE trades ADD COLUMN exit_reason TEXT DEFAULT ''",
+        ):
+            try:
+                self._db.execute(ddl)
+            except Exception:
+                pass
+        self.clamp_corrupt_exit_times()
+
+    def clamp_corrupt_exit_times(self) -> int:
+        """Sanitize Deriv indefinite-expiry (+100y Year-2126) exit_time values."""
+        with self._lock, self._db:
+            cur = self._db.execute(
+                "UPDATE trades SET exit_time = COALESCE(NULLIF(entry_time, 0) + 300.0, strftime('%s', 'now')) "
+                "WHERE exit_time IS NOT NULL AND entry_time IS NOT NULL AND exit_time > entry_time + 604800.0"
+            )
+            return int(cur.rowcount or 0)
 
     # -- key/value (used by RiskManager and the learner) -- #
     def get_kv(self, key: str) -> Optional[str]:
@@ -161,15 +187,29 @@ class MemoryStore:
                              (entry_price, contract_id))
 
     def log_close_trade(self, contract_id: int, exit_price: float, pnl: float,
-                        exit_time: Optional[float] = None) -> None:
+                        exit_time: Optional[float] = None,
+                        peak_profit: Optional[float] = None,
+                        exit_reason: Optional[str] = None) -> None:
         with self._lock, self._db:
-            row = self._db.execute("SELECT risk_amount FROM trades WHERE contract_id=?",
+            row = self._db.execute("SELECT risk_amount, entry_time FROM trades WHERE contract_id=?",
                                    (contract_id,)).fetchone()
             risk = (row["risk_amount"] if row else None) or 0.0
+            entry_ts = float(row["entry_time"] or 0.0) if row else 0.0
             r = pnl / risk if risk > 0 else None
-            self._db.execute(
-                "UPDATE trades SET status='closed', exit_price=?, pnl=?, r_multiple=?, exit_time=? "
-                "WHERE contract_id=?", (exit_price, pnl, r, exit_time or time.time(), contract_id))
+            now = time.time()
+            safe_exit = float(exit_time) if exit_time else now
+            if safe_exit <= 0 or (entry_ts > 0 and safe_exit > entry_ts + 604800.0):
+                safe_exit = now
+            sets = ["status='closed'", "exit_price=?", "pnl=?", "r_multiple=?", "exit_time=?"]
+            args: list = [exit_price, pnl, r, safe_exit]
+            if peak_profit is not None:
+                sets.append("peak_profit=?")
+                args.append(float(peak_profit))
+            if exit_reason is not None:
+                sets.append("exit_reason=?")
+                args.append(str(exit_reason))
+            args.append(contract_id)
+            self._db.execute(f"UPDATE trades SET {', '.join(sets)} WHERE contract_id=?", tuple(args))
 
     def get_trade(self, contract_id: int) -> Optional[dict]:
         with self._lock:
@@ -273,7 +313,9 @@ class MemoryStore:
         with self._lock:
             rows = self._db.execute(
                 "SELECT * FROM trades WHERE status='closed' AND r_multiple IS NOT NULL "
-                "ORDER BY exit_time DESC LIMIT ?", (limit,)).fetchall()
+                "ORDER BY COALESCE(CASE WHEN exit_time IS NOT NULL AND entry_time IS NOT NULL "
+                "AND exit_time <= entry_time + 604800.0 THEN exit_time END, entry_time) DESC LIMIT ?",
+                (limit,)).fetchall()
         out = []
         for r in rows:
             d = dict(r)
@@ -291,10 +333,8 @@ class MemoryStore:
                              (time.time(), json.dumps(report)))
 
     def get_symbol_stats(self, symbol: str, limit: int = 15, today_only: bool = True,
-                         contract_type: Optional[str] = None) -> dict:
-        """Query symbol stats, optionally scoped to a specific contract_type (book).
-        Resets daily at 12:00 AM IST when today_only=True.
-        """
+                         contract_type: Optional[str] = None, min_entry_ts: float = 0.0) -> dict:
+        """Query symbol stats, optionally scoped to a specific contract_type (book) & reset cutoff."""
         with self._lock:
             clauses = ["symbol=?", "status='closed'", "pnl IS NOT NULL"]
             args: list = [symbol]
@@ -303,14 +343,23 @@ class MemoryStore:
                 args.append(contract_type)
             if today_only:
                 clauses.append("date(entry_time, 'unixepoch', '+330 minutes') = date('now', '+330 minutes')")
+                min_ep = get_session_reset_epoch()
+                eff_min = max(float(min_ep or 0.0), float(min_entry_ts or 0.0))
+                if eff_min > 0:
+                    clauses.append("entry_time >= ?")
+                    args.append(eff_min)
+            elif min_entry_ts > 0:
+                clauses.append("entry_time >= ?")
+                args.append(float(min_entry_ts))
             args.append(limit)
             rows = self._db.execute(
-                f"SELECT pnl FROM trades WHERE {' AND '.join(clauses)} ORDER BY exit_time DESC LIMIT ?",
+                f"SELECT pnl, exit_time FROM trades WHERE {' AND '.join(clauses)} "
+                "ORDER BY COALESCE(exit_time, entry_time) DESC LIMIT ?",
                 tuple(args),
             ).fetchall()
         if not rows:
-            return {"trades": 0, "wins": 0, "win_rate": 0.5, "net_pnl": 0.0, "consecutive_losses": 0}
-        pnls = [r["pnl"] for r in rows]
+            return {"trades": 0, "wins": 0, "win_rate": 0.5, "net_pnl": 0.0, "consecutive_losses": 0, "last_exit_ts": 0.0}
+        pnls = [float(r["pnl"]) for r in rows]
         wins = sum(1 for p in pnls if p > 0)
         consec_loss = 0
         for p in pnls:
@@ -324,7 +373,53 @@ class MemoryStore:
             "win_rate": wins / len(pnls),
             "net_pnl": sum(pnls),
             "consecutive_losses": consec_loss,
+            "last_exit_ts": float(rows[0]["exit_time"] or 0.0),
         }
+
+    def get_pair_rolling_stats(self, contract_type: str, symbol: str, limit: int = 30) -> dict:
+        """Rolling multi-day sample statistics (mean EV, std, t-stat) for adaptive probation."""
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT pnl FROM trades WHERE contract_type=? AND symbol=? AND status='closed' AND pnl IS NOT NULL "
+                "ORDER BY COALESCE(exit_time, entry_time) DESC LIMIT ?",
+                (contract_type, symbol, int(limit)),
+            ).fetchall()
+        n = len(rows)
+        if not n:
+            return {"n": 0, "wins": 0, "win_rate": 0.5, "net_pnl": 0.0, "avg_pnl": 0.0, "t_stat": 0.0}
+        pnls = [float(r["pnl"]) for r in rows]
+        wins = sum(1 for p in pnls if p > 0)
+        avg = statistics.fmean(pnls)
+        t_stat = 0.0
+        if n >= 5:
+            sd = statistics.stdev(pnls)
+            if sd > 1e-9:
+                t_stat = avg / (sd / math.sqrt(n))
+        return {
+            "n": n, "wins": wins, "win_rate": wins / n,
+            "net_pnl": sum(pnls), "avg_pnl": avg, "t_stat": t_stat,
+        }
+
+    def log_shadow_trade(self, symbol: str, contract_type: str, direction: str,
+                         entry_price: float, exit_price: float, pnl: float,
+                         reason: str = "", ts: Optional[float] = None) -> None:
+        with self._lock, self._db:
+            self._db.execute(
+                "INSERT INTO shadow_trades (ts, symbol, contract_type, direction, entry_price, exit_price, pnl, reason) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (float(ts or time.time()), symbol, contract_type, direction,
+                 float(entry_price), float(exit_price), float(pnl), str(reason)),
+            )
+
+    def get_shadow_trades(self, contract_type: str, symbol: str,
+                          since_ts: float = 0.0, limit: int = 20) -> List[dict]:
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT * FROM shadow_trades WHERE contract_type=? AND symbol=? AND ts >= ? "
+                "ORDER BY ts DESC LIMIT ?",
+                (contract_type, symbol, float(since_ts), int(limit)),
+            ).fetchall()
+            return [dict(r) for r in rows]
 
     def rf_edge_stats(self, limit: int = 120,
                       asset_classes: Optional[Sequence[str]] = None) -> dict:
@@ -537,8 +632,24 @@ class SelfLearner:
         self.store, self.cfg = store, cfg
         self.allow_regime_blocks = allow_regime_blocks
         self.params = self.load_params()
-        if not self.allow_regime_blocks and self.params.blocked:
-            self.params.blocked.clear()
+        changed = False
+        if not self.allow_regime_blocks:
+            if self.params.blocked:
+                self.params.blocked.clear()
+                changed = True
+            # Arena Multi-Method: restore weights if previously poisoned by mixed/2126 bug
+            if any(v < 0.99 for v in self.params.component_weights.values()):
+                self.params.component_weights = {c: 1.0 for c in COMPONENTS}
+                changed = True
+            if any(v < 0.99 for v in self.params.asset_class_weights.values()):
+                self.params.asset_class_weights.clear()
+                changed = True
+            if self.params.rsi_long_max < 68.0 or self.params.rsi_short_min > 32.0:
+                self.params.rsi_long_max = 70.0
+                self.params.rsi_short_min = 30.0
+                changed = True
+        if changed:
+            self.params.version += 1
             self.save_params(self.params)
         self._last_review_ts = float(store.get_kv("last_review_ts") or time.time())
         self._closed_since_review = int(store.get_kv("closed_since_review") or 0)
@@ -701,23 +812,69 @@ class SelfLearner:
                 return self._finish(rep)
             self.store.set_kv("last_adjustment", "")      # change judged acceptable
 
-        # 2) Compute adjustments
+        # 2) Compute method-isolated diagnostics + parameter adjustments
         p = StrategyParams.from_json(self.params.to_json())     # deep copy
         before = p.to_json()
-        self._tune_asset_weights(p, trades, rep)
-        self._tune_regime_blocks(p, trades, rep, now)
-        self._tune_rsi(p, trades, rep)
-        self._tune_min_score(p, rep)
-        self._tune_components(p, trades, rep)
+        self._update_method_health(now)
+        if self.allow_regime_blocks:
+            self._tune_asset_weights(p, trades, rep)
+            self._tune_regime_blocks(p, trades, rep, now)
+            self._tune_rsi(p, trades, rep)
+            self._tune_min_score(p, rep)
+            self._tune_components(p, trades, rep)
+        else:
+            # In Arena Multi-Method mode, keep component & class weights neutral and let
+            # RiskManager's method-aware 3-tier Auto-Bench + Shadow Probation handle losers.
+            p.component_weights = {c: 1.0 for c in COMPONENTS}
+            p.asset_class_weights.clear()
+            rep.notes.append("SelfLearner v2: method-isolated health diagnostics updated")
 
         if p.to_json() != before:
             p.version += 1
             self.store.set_kv("last_adjustment", json.dumps({
                 "ts": now, "prev_params": before, "baseline_avg_r": rep.overall["avg_r"]}))
             self.save_params(p)
-        else:
+        elif not rep.notes:
             rep.notes.append("no statistically supported changes")
         return self._finish(rep)
+
+    def _update_method_health(self, now: float) -> None:
+        """Compute Bayesian expectancy per (contract_type) and flag statistically bleeding pairs."""
+        recent = self.store.recent_closed(max(200, self.cfg.lookback_trades * 3))
+        by_method = defaultdict(list)
+        by_pair = defaultdict(list)
+        for t in recent:
+            ct = (t.get("contract_type") or "multiplier").lower()
+            sym = t.get("symbol") or ""
+            by_method[ct].append(float(t.get("pnl") or 0.0))
+            if sym:
+                by_pair[(ct, sym)].append(float(t.get("pnl") or 0.0))
+        method_summary = {}
+        for ct, pnls in by_method.items():
+            n = len(pnls)
+            wins = sum(1 for x in pnls if x > 0)
+            gw = sum(x for x in pnls if x > 0)
+            gl = abs(sum(x for x in pnls if x < 0))
+            method_summary[ct] = {
+                "n": n, "wr": round(wins / n * 100.0, 1) if n else 0.0,
+                "ev": round(statistics.fmean(pnls), 4) if n else 0.0,
+                "pf": round(gw / gl, 2) if gl > 0 else (99.0 if gw > 0 else 0.0),
+                "pnl": round(sum(pnls), 2),
+            }
+        flagged_pairs = {}
+        for (ct, sym), pnls in by_pair.items():
+            if len(pnls) < 20:
+                continue
+            avg = statistics.fmean(pnls)
+            sd = statistics.stdev(pnls) or 1e-6
+            t_stat = avg / (sd / math.sqrt(len(pnls)))
+            if t_stat <= -1.65 and avg < 0:
+                flagged_pairs[f"{ct}:{sym}"] = {
+                    "n": len(pnls), "ev": round(avg, 4), "t_stat": round(t_stat, 2), "ts": now,
+                }
+        self.store.set_kv("selflearner_v2_report", json.dumps({
+            "ts": now, "methods": method_summary, "flagged_pairs": flagged_pairs,
+        }))
 
     # -- individual tuners -- #
     def _tune_asset_weights(self, p, trades, rep):

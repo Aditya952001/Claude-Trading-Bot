@@ -33,14 +33,25 @@ def get_session_reset_epoch() -> float:
     return max(SESSION_RESET_EPOCH, env_ep)
 
 
-# Multi-day (28,040 trades, Dec 6-13) persistent losing pairs seeded into SQLite paused_pairs
-# once per profile reset; every pair stays visible and toggleable via dashboard Enable/Pause.
+PROFIT_PROFILE_V2_VERSION: str = "profit_profile_v2_20261215"
+
+# Walk-forward verified V2 (34k pre+post release trades): chronic losing pairs seeded into SQLite paused_pairs
+# once per profile version; every pair stays visible and toggleable via dashboard Enable/Pause.
 PROFIT_PROFILE_PAUSED_PAIRS: Tuple[str, ...] = (
-    # Accumulators: 0/5 to 1/5 positive-day chronic bleeders
+    # Accumulators: negative-EV barrier grind (-$65.13 post-release, 0/3 pos days); all toggleable in UI
+    "accumulator:1HZ10V",
     "accumulator:1HZ25V",
     "accumulator:1HZ50V",
     "accumulator:1HZ75V",
+    "accumulator:1HZ100V",
+    "accumulator:R_10",
+    "accumulator:R_25",
+    "accumulator:R_50",
+    "accumulator:R_75",
     "accumulator:R_100",
+    "accumulator:BOOM900",
+    "accumulator:CRASH900",
+    "accumulator:BOOM1000",
     "accumulator:CRASH1000",
     # Touch/NoTouch: losing pairs across both half-weeks
     "touch_notouch:1HZ25V",
@@ -49,33 +60,47 @@ PROFIT_PROFILE_PAUSED_PAIRS: Tuple[str, ...] = (
     "touch_notouch:R_50",
     "touch_notouch:1HZ50V",
     "touch_notouch:R_10",
-    # Vanillas: chronic bleeders
+    # Vanillas: chronic bleeders (1HZ100V lost -$23.90 across 0/3 positive days)
+    "vanilla:1HZ100V",
     "vanilla:1HZ75V",
     "vanilla:1HZ10V",
     "vanilla:R_100",
     # Turbos: high-fee 1s volatility bleeders
     "turbos:1HZ75V",
     "turbos:1HZ100V",
-    # Higher/Lower: chronic bleeders
+    # Higher/Lower: chronic bleeders (R_50 lost -$15.82 even on Longs)
+    "higher_lower:R_50",
     "higher_lower:R_100",
     "higher_lower:1HZ100V",
     "higher_lower:1HZ25V",
     "higher_lower:R_25",
-    # Rise/Fall: chronic bleeders
+    # Rise/Fall: chronic bleeders (-$50.09 combined from R_50/JD25/R_100)
+    "rise_fall:R_50",
+    "rise_fall:JD25",
+    "rise_fall:R_100",
     "rise_fall:JD10",
     "rise_fall:JD100",
     "rise_fall:1HZ25V",
     "rise_fall:1HZ100V",
     "rise_fall:1HZ50V",
-    "rise_fall:frxEURUSD",
-    # Multipliers: negative EV pairs
-    "multiplier:1HZ25V",
+    # Multipliers: pause negative-EV synthetics + ETH while keeping cryBTCUSD, R_50, JD25, and Weekday Forex active
     "multiplier:1HZ10V",
+    "multiplier:1HZ25V",
+    "multiplier:1HZ50V",
+    "multiplier:1HZ75V",
     "multiplier:1HZ100V",
-    "multiplier:frxEURUSD",
-    "multiplier:CRASH1000",
+    "multiplier:BOOM900",
+    "multiplier:CRASH900",
     "multiplier:BOOM1000",
+    "multiplier:CRASH1000",
     "multiplier:JD10",
+    "multiplier:JD100",
+    "multiplier:R_10",
+    "multiplier:R_25",
+    "multiplier:R_75",
+    "multiplier:R_100",
+    "multiplier:stpRNG",
+    "multiplier:cryETHUSD",
 )
 
 
@@ -247,10 +272,13 @@ class RiskConfig:
     # Dynamic Profit Booking & Real-Time AI Trailing System (Targeting +$0.20 to +$0.50+ runners)
     # OPTIMIZED: Thresholds raised to allow winners to run and improve payoff ratio from 0.51 to 1.15+
     dynamic_profit_enabled: bool = True
-    green_shield_trigger_usd: float = 0.200  # Activates zero-loss green shield once profit touches +$0.200
-    min_profit_take_usd: float = 0.280       # Minimum profit threshold to activate dynamic lock
-    breakeven_trigger_usd: float = 0.350     # Tier 1 runner lock threshold (locks in >= 75% of peak)
+    green_shield_trigger_usd: float = 0.360  # Delay green shield so 1R=$0.13-0.18 Multipliers can reach 2.0-3.0R
+    min_profit_take_usd: float = 0.350       # Minimum profit threshold to activate dynamic lock
+    breakeven_trigger_usd: float = 0.500     # Tier 1 runner lock threshold (locks in >= 75% of peak)
     trail_profit_fraction: float = 0.75      # Lock in at least 75% of peak profit on pullback
+    mult_trail_trigger_r: float = 2.0        # Wait for 2.0R before arming ATR trailing lock (was 1.2R = choked AvgW)
+    early_close_enabled: bool = True         # Deriv pre-expiry resale (is_valid_to_sell) for Vanilla/Turbos/Digital
+    adaptive_bench_enabled: bool = True      # Method-aware 3-tier intraday + Shadow recovery Auto-Bench
     early_exit_on_reversal: bool = True      # Close in green if momentum/candlestick reverses
     max_hold_bars_in_profit: int = 8         # Allow runner room: hold up to 8 bars in profit
     fast_exhaustion_cut: bool = True         # AI tick exhaustion on momentum breakdown
@@ -387,6 +415,9 @@ class Config:
             min_profit_take_usd=float(os.getenv("MIN_PROFIT_TAKE_USD", RiskConfig.min_profit_take_usd)),
             breakeven_trigger_usd=float(os.getenv("BREAKEVEN_TRIGGER_USD", RiskConfig.breakeven_trigger_usd)),
             trail_profit_fraction=float(os.getenv("TRAIL_PROFIT_FRACTION", RiskConfig.trail_profit_fraction)),
+            mult_trail_trigger_r=float(os.getenv("MULT_TRAIL_TRIGGER_R", RiskConfig.mult_trail_trigger_r)),
+            early_close_enabled=os.getenv("EARLY_CLOSE_ENABLED", "true").lower() in ("true", "1", "yes"),
+            adaptive_bench_enabled=os.getenv("ADAPTIVE_BENCH_ENABLED", "true").lower() in ("true", "1", "yes"),
             early_exit_on_reversal=os.getenv("EARLY_EXIT_ON_REVERSAL", "true").lower() in ("true", "1", "yes"),
             max_hold_bars_in_profit=int(os.getenv("MAX_HOLD_BARS_IN_PROFIT", RiskConfig.max_hold_bars_in_profit)),
             fast_exhaustion_cut=os.getenv("FAST_EXHAUSTION_CUT", "true").lower() in ("true", "1", "yes"),

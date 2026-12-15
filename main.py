@@ -28,8 +28,8 @@ from pathlib import Path
 from typing import Dict, Optional
 
 from config import (ALL_BOOK_TYPES, AssetClass, Config, Environment,
-                    PROFIT_PROFILE_PAUSED_PAIRS, RiskConfig, SymbolConfig,
-                    TradeMode, get_session_reset_epoch)
+                    PROFIT_PROFILE_PAUSED_PAIRS, PROFIT_PROFILE_V2_VERSION,
+                    RiskConfig, SymbolConfig, TradeMode, get_session_reset_epoch)
 from deriv_client import CandleFeed, DerivAPIError, DerivClient
 from gemini_advisor import GeminiAdvisor
 from memory_and_learning import MemoryStore, SelfLearner
@@ -66,6 +66,24 @@ class ActiveTradeTracker:
     exit_plan: Optional[BracketExitPlan] = None
     risk_amount: float = 0.20
     target_ticks: int = 15
+    min_profit: float = 0.0
+    bid_price: float = 0.0
+    max_payout: float = 0.0
+    expiry_time: float = 0.0
+    is_valid_to_sell: bool = False
+
+
+def _safe_exit_ts(poc: dict, entry_time: float = 0.0) -> float:
+    """Return valid Unix close timestamp; ignore Deriv +100y Year-2126 indefinite expiries."""
+    now = time.time()
+    for key in ("sell_time", "date_expiry"):
+        try:
+            val = float(poc.get(key) or 0.0)
+        except (TypeError, ValueError):
+            val = 0.0
+        if val > 0 and (entry_time <= 0 or val <= entry_time + 604800.0):
+            return val
+    return now
 
 
 def setup_logging(log_dir: str, level: str) -> None:
@@ -118,6 +136,11 @@ class TradingBot:
                         pass
                 self.store.set_kv("paused_pairs", json.dumps(sorted(PROFIT_PROFILE_PAUSED_PAIRS)))
                 self.store.set_kv("profit_profile_reset_key", reset_tag)
+            if self.store.get_kv("profit_profile_version") != PROFIT_PROFILE_V2_VERSION:
+                self.store.set_kv("paused_pairs", json.dumps(sorted(PROFIT_PROFILE_PAUSED_PAIRS)))
+                for b in ALL_BOOK_TYPES:
+                    self.store.set_kv(f"adaptive_bench:{b}", "{}")
+                self.store.set_kv("profit_profile_version", PROFIT_PROFILE_V2_VERSION)
         mult_slots = 200 if unbounded else 3
         rf_slots = 200 if unbounded else 3
         book_slots = 200 if unbounded else 2
@@ -217,6 +240,8 @@ class TradingBot:
         self._arena_capabilities: Dict[str, Dict[str, dict]] = {b: {} for b in ALL_BOOK_TYPES}
         self._finalized: set[int] = set()
         self._entry_set: set[int] = set()
+        self._shadow_open: Dict[tuple[str, str], dict] = {}
+        self._last_market_refresh: float = time.time()
         self._queue: asyncio.Queue[str] = asyncio.Queue()
         self._stop = asyncio.Event()
         self._tasks: list[asyncio.Task] = []
@@ -450,7 +475,7 @@ class TradingBot:
         """24/7 continuous reverse contrarian trading across day and full night sessions."""
         return True
 
-    async def _validate_symbols(self) -> None:
+    async def _validate_symbols(self, symbols_subset: Optional[list] = None) -> None:
         """Keep only symbols that are actively open today and supported under the selected trade_mode."""
         market_status = {}
         try:
@@ -464,13 +489,14 @@ class TradingBot:
         mode = self.cfg.trade_mode
         active_books = set(self._active_books())
         stake = float(self.cfg.risk.fixed_stake if self.cfg.risk.fixed_stake > 0 else 1.0)
-        log.info("Validating symbols under trade mode: %s (active_books=%s, stake=$%.2f)",
-                 mode.value.upper(), sorted(active_books), stake)
+        targets = list(symbols_subset) if symbols_subset is not None else list(self.cfg.symbols)
+        log.info("Validating %d symbols under trade mode: %s (active_books=%s, stake=$%.2f)",
+                 len(targets), mode.value.upper(), sorted(active_books), stake)
 
         def _cap_rec(sym: str, asset_cls: str, eligible: bool, reason: str = "", info_txt: str = "") -> dict:
             return {"symbol": sym, "asset_class": asset_cls, "eligible": eligible, "reason": reason, "info": info_txt}
 
-        for sc in self.cfg.symbols:
+        for sc in targets:
             if not sc.enabled:
                 continue
 
@@ -917,48 +943,67 @@ class TradingBot:
             self._reconcile_books_from_store(balance, verbose=True)
 
         for sym, sc in list(self.symbols.items()):
-            feed = CandleFeed(sym, sc.granularity, on_bar_close=self._on_bar_close)
-            subscribed = False
-            rate_limited_out = False
-            for attempt in range(4):
-                try:
-                    await asyncio.sleep(0.65)
-                    sub = await self.client.subscribe_candles(sym, sc.granularity,
-                                                              self.cfg.strategy.history_candles, feed.handle)
-                    self.feeds[sym] = feed
-                    self._feed_subs.append(sub)
-                    self._sym_subs[sym] = sub
-                    log.info("Streaming %s (%ss candles), %d bars loaded", sym, sc.granularity, len(feed.frame()))
-                    subscribed = True
-                    break
-                except Exception as exc:
-                    if isinstance(exc, DerivAPIError) and exc.code in ("RateLimit", "SubscriptionLimitExceeded"):
-                        if exc.code == "RateLimit" and attempt < 3:
-                            wait_sec = 5.0 * (attempt + 1)
-                            log.info("%s: rate limit hit on candle history, waiting %.1fs before retry (attempt %d/3)...",
-                                     sym, wait_sec, attempt + 1)
-                            await asyncio.sleep(wait_sec)
-                            continue
-                        rate_limited_out = True
-                        log.warning("%s: subscription throttled on startup (%s); keeping symbol and deferring to 60s watchdog", sym, exc.code)
-                        break
-                    if isinstance(exc, DerivAPIError) and (exc.code == "MarketIsClosed" or "closed" in exc.message.lower()):
-                        log.warning("%s: market is presently closed (%s); skipping for this session", sym, exc.message)
-                    else:
-                        log.warning("%s: subscribe_candles failed (%s); skipping for this session", sym, exc)
-                    break
-            if not subscribed:
-                if rate_limited_out:
-                    feed.last_ohlc_ts = 0.0
-                    self.feeds[sym] = feed
-                else:
-                    self.symbols.pop(sym, None)
+            await self._subscribe_symbol_feed(sym, sc)
 
         # Track open contracts AFTER all candle streams so market feeds always claim WebSocket slots first
         for cid, tracker in list(self._active_trackers.items()):
             await self._track_contract(cid)
             log.info("Re-attached to open contract %s (%s, %s)",
                      cid, tracker.symbol, tracker.contract_type)
+
+    async def _subscribe_symbol_feed(self, sym: str, sc: SymbolConfig) -> bool:
+        """Subscribe candle stream for `sym`; returns True if symbol remains active."""
+        feed = CandleFeed(sym, sc.granularity, on_bar_close=self._on_bar_close)
+        subscribed = False
+        rate_limited_out = False
+        for attempt in range(4):
+            try:
+                await asyncio.sleep(0.65)
+                sub = await self.client.subscribe_candles(
+                    sym, sc.granularity, self.cfg.strategy.history_candles, feed.handle
+                )
+                self.feeds[sym] = feed
+                self._feed_subs.append(sub)
+                self._sym_subs[sym] = sub
+                log.info("Streaming %s (%ss candles), %d bars loaded", sym, sc.granularity, len(feed.frame()))
+                subscribed = True
+                break
+            except Exception as exc:
+                if isinstance(exc, DerivAPIError) and exc.code in ("RateLimit", "SubscriptionLimitExceeded"):
+                    if exc.code == "RateLimit" and attempt < 3:
+                        wait_sec = 5.0 * (attempt + 1)
+                        log.info("%s: rate limit hit on candle history, waiting %.1fs before retry (attempt %d/3)...",
+                                 sym, wait_sec, attempt + 1)
+                        await asyncio.sleep(wait_sec)
+                        continue
+                    rate_limited_out = True
+                    log.warning("%s: subscription throttled (%s); keeping symbol and deferring to 60s watchdog", sym, exc.code)
+                    break
+                if isinstance(exc, DerivAPIError) and (exc.code == "MarketIsClosed" or "closed" in exc.message.lower()):
+                    log.warning("%s: market is presently closed (%s); skipping for now", sym, exc.message)
+                else:
+                    log.warning("%s: subscribe_candles failed (%s); skipping for now", sym, exc)
+                break
+        if not subscribed:
+            if rate_limited_out:
+                feed.last_ohlc_ts = 0.0
+                self.feeds[sym] = feed
+                return True
+            self.symbols.pop(sym, None)
+            return False
+        return True
+
+    async def _refresh_closed_markets(self) -> None:
+        """Re-probe weekend/closed symbols (e.g. Forex/Gold) and subscribe automatically once market opens."""
+        missing = [sc for sc in self.cfg.symbols if sc.enabled and sc.symbol not in self.symbols]
+        if not missing:
+            return
+        before = set(self.symbols.keys())
+        await self._validate_symbols(symbols_subset=missing)
+        newly_open = [s for s in self.symbols if s not in before]
+        for sym in newly_open:
+            log.info("MARKET OPENED: Activating live stream & capabilities for %s", sym)
+            await self._subscribe_symbol_feed(sym, self.symbols[sym])
 
         p = self.learner.params
         log.info("Strategy params v%d: rsi_long_max=%.0f rsi_short_min=%.0f min_score=%.2f "
@@ -1159,8 +1204,8 @@ class TradingBot:
                             tracker.selling = False
                         continue
 
-                    # Candlestick reversal while in strong profit (>= $0.120): lock in strong gain
-                    if self.cfg.risk.early_exit_on_reversal and profit >= 0.120:
+                    # Candlestick reversal while in strong profit (>= min_profit_take_usd): avoid cutting micro <$0.35 moves
+                    if self.cfg.risk.early_exit_on_reversal and profit >= float(self.cfg.risk.min_profit_take_usd):
                         df = feed.frame()
                         if len(df) >= 2:
                             last_bar = df.iloc[-1]
@@ -1188,6 +1233,15 @@ class TradingBot:
         if not self._is_active_trading_hour():
             log.debug("[%s] Bar closed @ %.4f | Outside active trading hours (06:00–22:30 IST); skipping new entry scan", symbol, feed.last_price)
             return
+
+        # Settle mature virtual Shadow Probation trades first on closed candle data
+        raw_df = feed.frame()
+        if len(raw_df) > 0 and self._shadow_open:
+            last_row = raw_df.iloc[-1]
+            cur_p = price if math.isfinite(price) else float(last_row["close"])
+            self._settle_shadow_on_bar(
+                symbol, cur_p, float(last_row.get("high", cur_p)), float(last_row.get("low", cur_p))
+            )
 
         # Evaluate every active book that supports this symbol on the shared bar feed
         mode = self.cfg.trade_mode
@@ -1262,7 +1316,10 @@ class TradingBot:
             )
             decision = self._book_for(book_type).evaluate(intent, balance, asset_weight=weight)
             if not (decision.approved and decision.order):
-                log.info("VETO [%s] %s %s: %s", book_type.upper(), symbol, b_sig.direction, "; ".join(decision.reasons))
+                reason_joined = "; ".join(decision.reasons)
+                if "Adaptive Bench [SHADOW]" in reason_joined and (book_type, symbol) not in self._shadow_open:
+                    self._open_shadow_virtual(book_type, b_sig, cur_price, dur, dur_unit)
+                log.info("VETO [%s] %s %s: %s", book_type.upper(), symbol, b_sig.direction, reason_joined)
                 continue
             pending_pairs.append((decision.order, b_sig, cur_price))
 
@@ -1318,6 +1375,10 @@ class TradingBot:
 
                 self._pair_last_open[pair_key] = time.time()
                 target_ticks = int(getattr(o, "duration", 15) or 15) if o.contract_type == "accumulator" else 15
+                est_expiry = 0.0
+                if o.contract_type not in ("multiplier", "accumulator") and getattr(o, "duration", 0):
+                    mult_s = 60.0 if getattr(o, "duration_unit", "m") == "m" else (1.0 if getattr(o, "duration_unit", "m") == "s" else 2.0)
+                    est_expiry = time.time() + float(o.duration) * mult_s
                 self._book_for(o.contract_type).register_open(cid, o.symbol, o.risk_amount, o.stake, contract_type=o.contract_type)
                 self._active_trackers[cid] = ActiveTradeTracker(
                     contract_id=cid, symbol=o.symbol, direction=o.direction,
@@ -1328,6 +1389,7 @@ class TradingBot:
                     exit_plan=exit_plan,
                     risk_amount=o.risk_amount,
                     target_ticks=target_ticks,
+                    expiry_time=est_expiry,
                 )
                 self.store.log_open_trade(
                     contract_id=cid, symbol=o.symbol, asset_class=sc.asset_class.value,
@@ -1456,22 +1518,168 @@ class TradingBot:
                 log.debug("Poll contract %s: %s", cid, exc)
             await asyncio.sleep(1.5)
 
-    def _evaluate_realtime_trade_ai(self, tracker: ActiveTradeTracker, current_profit: float) -> tuple[bool, str, str]:
+    def _open_shadow_virtual(self, book_type: str, sig, entry_price: float,
+                             duration: int, duration_unit: str) -> None:
+        """Open a $0-risk virtual Shadow Probation trade to monitor recovering edges."""
+        now = time.time()
+        dur_sec = float(duration) * (60.0 if duration_unit == "m" else (2.0 if duration_unit == "t" else 1.0))
+        dur_sec = max(60.0, min(1800.0, dur_sec or 300.0))
+        atr = max(1e-6, float(getattr(sig, "atr", 0.0) or 1e-4))
+        off = 0.50 * atr
+        self._shadow_open[(book_type, sig.symbol)] = {
+            "symbol": sig.symbol,
+            "contract_type": book_type,
+            "direction": sig.direction,
+            "entry_price": float(entry_price),
+            "atr": atr,
+            "opened_at": now,
+            "expiry_ts": now + dur_sec,
+            "max_high": float(entry_price),
+            "min_low": float(entry_price),
+            "touch_target": float(entry_price) + (off if sig.direction == "long" else -off),
+        }
+        log.info("👻 SHADOW OPEN [%s] %s %s @ %.4f (dur=%.0fs, $0 risk probation)",
+                 book_type.upper(), sig.symbol, sig.direction.upper(), entry_price, dur_sec)
+
+    def _settle_shadow_on_bar(self, symbol: str, close_p: float, bar_high: float, bar_low: float) -> None:
+        """Update and settle any virtual Shadow Probation positions due for `symbol`."""
+        now = time.time()
+        for key, rec in list(self._shadow_open.items()):
+            bt, sym = key
+            if sym != symbol:
+                continue
+            rec["max_high"] = max(rec["max_high"], bar_high)
+            rec["min_low"] = min(rec["min_low"], bar_low)
+            touched = (
+                rec["max_high"] >= rec["touch_target"]
+                if rec["direction"] == "long" else
+                rec["min_low"] <= rec["touch_target"]
+            )
+            if bt == "touch_notouch" and touched:
+                settle_now = True
+            else:
+                settle_now = (now >= rec["expiry_ts"])
+            if not settle_now:
+                continue
+
+            self._shadow_open.pop(key, None)
+            ep = rec["entry_price"]
+            atr = rec["atr"]
+            dir_move = (close_p - ep) if rec["direction"] == "long" else (ep - close_p)
+            if bt == "touch_notouch":
+                pnl = 0.42 if touched else -1.00
+            elif bt == "higher_lower":
+                pnl = 0.52 if dir_move > -0.35 * atr else -1.00
+            elif bt == "rise_fall":
+                pnl = 0.88 if dir_move > 0 else -1.00
+            elif bt == "vanilla":
+                pnl = round(max(-1.00, min(4.00, (dir_move / atr) * 0.90)), 2)
+            elif bt == "turbos":
+                pnl = round(max(-0.28, min(0.75, (dir_move / atr) * 0.25)), 2)
+            elif bt == "multiplier":
+                pnl = round(max(-0.20, min(0.45, (dir_move / atr) * 0.16)), 2)
+            else:
+                pnl = 0.65 if dir_move >= -0.25 * atr else -1.00
+
+            if self.store and hasattr(self.store, "log_shadow_trade"):
+                self.store.log_shadow_trade(
+                    symbol=sym, contract_type=bt, direction=rec["direction"],
+                    entry_price=ep, exit_price=close_p, pnl=pnl,
+                    reason="shadow_bar_settle", ts=now,
+                )
+            gate = self._book_for(bt).pair_gate_status(bt, sym, now=now, auto_update=False)
+            log.info("👻 SHADOW SETTLE [%s] %s %s pnl=%+.2f -> mode=%s (%d/%d win)",
+                     bt.upper(), sym, rec["direction"].upper(), pnl, gate.get("mode"),
+                     gate.get("shadow_wins", 0), gate.get("shadow_n", 0))
+
+    def _evaluate_non_multiplier_exit(self, tracker: ActiveTradeTracker, current_profit: float, now: float) -> tuple[bool, str, str]:
+        """Contract-aware pre-expiry early close (Deriv resale via is_valid_to_sell == 1).
+
+        Deriv enforces a resale spread and locks resale roughly 15s before expiry, so
+        we only harvest when peak/payout protection clearly outweighs spread cost:
+          - Vanilla: peak trailing (>= 85% peak -> 72% floor) & late time-decay lock
+          - Turbos: mid-flight peak trail (>= 40% stake -> 70% floor) under $0.75 TP
+          - Rise/Fall & Higher/Lower: >= 85% max-win late cashout or peak ratchet
         """
-        Real-time AI trade management evaluated on EVERY TICK.
+        rc = self.cfg.risk
+        if not getattr(rc, "early_close_enabled", True) or not tracker.is_valid_to_sell:
+            return False, "", ""
+        if current_profit <= 0:
+            return False, "", ""
+        time_left = (tracker.expiry_time - now) if tracker.expiry_time > 0 else 9999.0
+        if time_left < 20.0:
+            return False, "", ""
+
+        ct = tracker.contract_type
+        stake = max(0.50, float(tracker.stake or 1.0))
+        peak = float(tracker.peak_profit or 0.0)
+
+        if ct == "vanilla":
+            if peak >= 0.85 * stake:
+                floor = max(0.40 * stake, round(peak * 0.72, 2))
+                if current_profit <= floor:
+                    return True, (
+                        f"VANILLA PEAK TRAIL: Locked ${current_profit:+.2f} "
+                        f"(72% of peak ${peak:+.2f}, bid=${tracker.bid_price:.2f})"
+                    ), "profit"
+            if time_left <= 180.0 and peak >= 0.65 * stake and current_profit >= 0.35 * stake:
+                if current_profit <= round(peak * 0.75, 2):
+                    return True, (
+                        f"VANILLA LATE DECAY SHIELD: Secured ${current_profit:+.2f} "
+                        f"with {int(time_left)}s left (peak ${peak:+.2f})"
+                    ), "profit"
+            return False, "", ""
+
+        if ct == "turbos":
+            if peak >= 0.40 * stake:
+                floor = max(0.22 * stake, round(peak * 0.70, 2))
+                if current_profit <= floor:
+                    return True, (
+                        f"TURBOS PEAK TRAIL: Locked ${current_profit:+.2f} "
+                        f"(70% of peak ${peak:+.2f})"
+                    ), "profit"
+            return False, "", ""
+
+        if ct in ("rise_fall", "higher_lower"):
+            max_win = float(tracker.max_payout or 0.0) - stake
+            if max_win <= 0.15:
+                return False, "", ""
+            if time_left <= 120.0 and current_profit >= 0.85 * max_win:
+                return True, (
+                    f"{ct.upper()} DEEP-ITM LOCK: Secured ${current_profit:+.2f} "
+                    f"({current_profit/max_win*100:.0f}% of max +${max_win:.2f}, {int(time_left)}s left)"
+                ), "profit"
+            if time_left <= 180.0 and peak >= 0.78 * max_win:
+                floor = round(0.62 * max_win, 2)
+                if current_profit <= floor and current_profit >= 0.25 * max_win:
+                    return True, (
+                        f"{ct.upper()} PEAK RATCHET: Secured ${current_profit:+.2f} "
+                        f"from peak ${peak:+.2f} before late reversal"
+                    ), "profit"
+        return False, "", ""
+
+    def _evaluate_realtime_trade_ai(self, tracker: ActiveTradeTracker, current_profit: float,
+                                    now: Optional[float] = None) -> tuple[bool, str, str]:
+        """
+        Real-time AI trade management evaluated on EVERY TICK across ALL contract types.
         Returns: (should_close, reason, action_type: 'profit' | 'loss')
         """
         rc = self.cfg.risk
-        if tracker.selling or tracker.contract_type != "multiplier":
+        if tracker.selling:
             return False, "", ""
 
-        # Update tick state
+        # Always capture live profit extremes on EVERY contract type (unlocks loss_post_mortems telemetry)
         tracker.current_profit = current_profit
         if current_profit > tracker.peak_profit:
             tracker.peak_profit = current_profit
+        if current_profit < tracker.min_profit:
+            tracker.min_profit = current_profit
         tracker.recent_profits.append(current_profit)
         if len(tracker.recent_profits) > 8:
             tracker.recent_profits.pop(0)
+
+        if tracker.contract_type != "multiplier":
+            return self._evaluate_non_multiplier_exit(tracker, current_profit, float(now if now is not None else time.time()))
 
         # -------------------------------------------------------------
         # 0. BOOM/CRASH EARLY PROFIT HARVEST ($0.25 cap + tight $0.18 peak guard)
@@ -1487,47 +1695,47 @@ class TradingBot:
                                   f"(80% of peak ${tracker.peak_profit:+.2f})"), "profit"
 
         # -------------------------------------------------------------
-        # 1. ATR-SCALED R-MULTIPLE TRAILING LOCK (1.2R trigger -> 70% peak lock)
+        # 1. ATR-SCALED R-MULTIPLE TRAILING LOCK (>= 2.0R trigger -> 70% peak lock)
         # -------------------------------------------------------------
         r_unit = max(0.05, float(getattr(tracker, "risk_amount", 0.20) or 0.20))
-        if rc.dynamic_profit_enabled and tracker.peak_profit >= 1.2 * r_unit and current_profit > 0:
+        trail_r = float(getattr(rc, "mult_trail_trigger_r", 2.0) or 2.0)
+        if rc.dynamic_profit_enabled and tracker.peak_profit >= trail_r * r_unit and current_profit > 0:
             floor = round(tracker.peak_profit * 0.70, 2)
             if current_profit <= floor:
                 return True, (f"ATR-R TRAIL LOCK: Secured ${current_profit:+.2f} "
                               f"(Floor ${floor:.2f} hit, peak was ${tracker.peak_profit:+.2f}, 1R=${r_unit:.2f})"), "profit"
 
-        # 2. GREEN SHIELD (Fallback floor when peak >= green_shield_trigger_usd)
-        if tracker.peak_profit >= rc.green_shield_trigger_usd:
+        # 2. GREEN SHIELD (Fallback floor when peak >= max(green_shield_trigger_usd, 1.8R))
+        gs_trigger = max(float(rc.green_shield_trigger_usd), 1.8 * r_unit)
+        if tracker.peak_profit >= gs_trigger:
             tracker.green_shield_active = True
 
-        # If Green Shield is active, lock in at least +$0.100 (guarantees a meaningful green close!)
-        if tracker.green_shield_active and current_profit <= 0.100:
+        if tracker.green_shield_active and current_profit <= max(0.100, round(0.8 * r_unit, 2)):
             return True, (f"GREEN SHIELD TRIGGERED: Secured profit ${current_profit:+.2f} "
                           f"(peak was ${tracker.peak_profit:+.2f}) -> Gain locked!"), "profit"
 
         # -------------------------------------------------------------
-        # 2. REAL-TIME AI PROFIT LOCKING (Fast Highest Profit Capture)
+        # 2. REAL-TIME AI PROFIT LOCKING
         # -------------------------------------------------------------
         if rc.dynamic_profit_enabled and current_profit > 0:
-            # A. Dynamic Trailing Tier 1 (Peak >= breakeven_trigger_usd, $0.250)
+            # A. Dynamic Trailing Tier 1
             if tracker.peak_profit >= rc.breakeven_trigger_usd:
-                floor = max(0.150, round(tracker.peak_profit * rc.trail_profit_fraction, 2))
+                floor = max(0.200, round(tracker.peak_profit * rc.trail_profit_fraction, 2))
                 if current_profit <= floor:
                     return True, (f"DYNAMIC TRAIL LOCK: Secured ${current_profit:+.2f} "
                                   f"(Floor ${floor:.2f} hit, peak was ${tracker.peak_profit:+.2f})"), "profit"
 
-            # B. Dynamic Trailing Tier 2 (Peak >= min_profit_take_usd, $0.180)
+            # B. Dynamic Trailing Tier 2
             elif tracker.peak_profit >= rc.min_profit_take_usd:
-                floor = max(0.100, round(tracker.peak_profit * 0.70, 2))
+                floor = max(0.150, round(tracker.peak_profit * 0.70, 2))
                 if current_profit <= floor:
                     return True, (f"PROFIT TRAIL SECURED: Captured ${current_profit:+.2f} "
                                   f"from peak ${tracker.peak_profit:+.2f}"), "profit"
 
-            # C. AI Momentum Exhaustion Cut on Tick:
-            # Triggers only once a runner has unfolded (peak >= $0.200) and 3 consecutive ticks give back >= 25%
-            if rc.fast_exhaustion_cut and tracker.peak_profit >= 0.200 and len(tracker.recent_profits) >= 4:
+            # C. AI Momentum Exhaustion Cut on Tick (raised to >= min_profit_take_usd to protect 3R targets)
+            if rc.fast_exhaustion_cut and tracker.peak_profit >= rc.min_profit_take_usd and len(tracker.recent_profits) >= 4:
                 p3, p2, p1 = tracker.recent_profits[-3], tracker.recent_profits[-2], tracker.recent_profits[-1]
-                if p3 > p2 > p1 and current_profit <= round(tracker.peak_profit * 0.75, 2) and current_profit >= 0.080:
+                if p3 > p2 > p1 and current_profit <= round(tracker.peak_profit * 0.75, 2) and current_profit >= 0.150:
                     return True, (f"AI MOMENTUM EXHAUSTION: 3 consecutive tick decline detected "
                                   f"(${tracker.peak_profit:+.2f} -> ${current_profit:+.2f}) -> Locking peak gain now!"), "profit"
 
@@ -1536,15 +1744,11 @@ class TradingBot:
         # -------------------------------------------------------------
         if rc.dynamic_loss_enabled and current_profit < 0:
             abs_loss = abs(current_profit)
-
-            # A. Real-Time Software Loss Cap: Hard emergency stop at -$0.28 (rc.max_loss_cut_usd)
-            # Protects capital well before broker hard SL (-$0.40) while giving normal breathing room past tick noise
             if current_profit <= -rc.max_loss_cut_usd:
                 tracker.exit_reason = f"Hit software loss limit (-${abs_loss:.2f})"
                 return True, (f"REAL-TIME LOSS CAP: Hit software limit (loss -${abs_loss:.2f} "
                               f"<= -${rc.max_loss_cut_usd:.2f}) -> Cutting loss!"), "loss"
 
-            # B. Stagnant Loser Cut: Only evaluate after trade had >= 5 full bars to develop
             if tracker.bars_held >= rc.max_bars_in_loss and current_profit <= -0.18:
                 tracker.exit_reason = f"Stagnant negative after {tracker.bars_held} bars (-${abs_loss:.2f})"
                 return True, (f"AI STAGNANT LOSER CUT: Negative after {tracker.bars_held} bars "
@@ -1570,11 +1774,24 @@ class TradingBot:
             profit = float(poc.get("profit", 0.0))
             tracker = self._active_trackers.get(cid)
             if tracker and not tracker.selling:
+                tracker.bid_price = float(poc.get("bid_price") or 0.0)
+                tracker.is_valid_to_sell = bool(int(poc.get("is_valid_to_sell") or 0))
+                payout_v = float(poc.get("payout") or 0.0)
+                if payout_v > 0:
+                    tracker.max_payout = payout_v
+                exp_v = float(poc.get("date_expiry") or 0.0)
+                if exp_v > 0 and (tracker.entry_time <= 0 or exp_v <= tracker.entry_time + 604800.0):
+                    tracker.expiry_time = exp_v
+
                 if tracker.contract_type == "accumulator":
+                    tracker.current_profit = profit
+                    tracker.peak_profit = max(tracker.peak_profit, profit)
+                    tracker.min_profit = min(tracker.min_profit, profit)
                     ticks_now = int(poc.get("tick_passed") or 0)
                     target_ticks = int(getattr(tracker, "target_ticks", 15) or 15)
                     if (ticks_now >= target_ticks and profit > 0) or profit >= 0.85:
                         tracker.selling = True
+                        tracker.exit_reason = f"ACCU target harvest ({ticks_now}/{target_ticks} ticks)"
                         log.info("ACCU PROFIT HARVEST [%s #%s]: tick_passed=%d/%d profit=$%+.2f -> Closing cleanly!",
                                  tracker.symbol, cid, ticks_now, target_ticks, profit)
                         try:
@@ -1587,7 +1804,10 @@ class TradingBot:
                 should_close, reason, action_type = self._evaluate_realtime_trade_ai(tracker, profit)
                 if should_close:
                     tracker.selling = True
-                    log_tag = "DYNAMIC PROFIT LOCK" if action_type == "profit" else "DYNAMIC LOSS CUT"
+                    tracker.exit_reason = reason
+                    log_tag = "EARLY PROFIT LOCK" if tracker.contract_type != "multiplier" else (
+                        "DYNAMIC PROFIT LOCK" if action_type == "profit" else "DYNAMIC LOSS CUT"
+                    )
                     log.info("%s [%s #%s]: %s -> Market-closing now!",
                              log_tag, tracker.symbol, cid, reason)
                     try:
@@ -1605,14 +1825,12 @@ class TradingBot:
         tracker = self._active_trackers.pop(cid, None)
         pnl = float(poc.get("profit", 0.0))
         exit_price = float(poc.get("exit_tick") or poc.get("sell_spot") or poc.get("current_spot") or 0.0)
-        # Journal the BROKER's settlement time, not the moment our websocket
-        # noticed it. After a restart the difference can be hours, which used to
-        # corrupt hold-time analysis in the learning journal.
-        try:
-            exit_ts = float(poc.get("sell_time") or poc.get("date_expiry") or 0.0) or None
-        except (TypeError, ValueError):
-            exit_ts = None
-        self.store.log_close_trade(cid, exit_price, pnl, exit_time=exit_ts)
+        exit_ts = _safe_exit_ts(poc, tracker.entry_time if tracker else 0.0)
+        self.store.log_close_trade(
+            cid, exit_price, pnl, exit_time=exit_ts,
+            peak_profit=tracker.peak_profit if tracker else None,
+            exit_reason=tracker.exit_reason if tracker else None,
+        )
         self._book_for(tracker.contract_type if tracker else "multiplier").register_close(cid, pnl)
 
         stats = self.store.get_today_audit_stats()
@@ -1932,8 +2150,13 @@ class TradingBot:
                                 exit_price = float(poc.get("exit_tick") or poc.get("sell_spot") or poc.get("current_spot") or 0.0)
                                 log.info("RECONCILED: Contract %s was closed externally on Deriv (status=%s, pnl=%.2f, exit=%s)",
                                          cid, poc.get("status"), pnl, exit_price)
-                                self.store.log_close_trade(cid, exit_price, pnl)
                                 ext_tracker = self._active_trackers.get(cid)
+                                safe_ts = _safe_exit_ts(poc, ext_tracker.entry_time if ext_tracker else 0.0)
+                                self.store.log_close_trade(
+                                    cid, exit_price, pnl, exit_time=safe_ts,
+                                    peak_profit=ext_tracker.peak_profit if ext_tracker else None,
+                                    exit_reason=ext_tracker.exit_reason if ext_tracker else None,
+                                )
                                 self._book_for(
                                     ext_tracker.contract_type if ext_tracker else "multiplier"
                                 ).register_close(cid, pnl)
@@ -1977,6 +2200,11 @@ class TradingBot:
                 if not self.dry_run and time.time() - getattr(self, "_last_feed_watchdog_time", 0.0) >= 60.0:
                     self._last_feed_watchdog_time = time.time()
                     asyncio.create_task(self._recover_stale_feeds())
+
+                # Periodic closed-market capability refresh (every 15m): activates Forex/Gold on weekday open
+                if not self.dry_run and time.time() - getattr(self, "_last_market_refresh", 0.0) >= 900.0:
+                    self._last_market_refresh = time.time()
+                    asyncio.create_task(self._refresh_closed_markets())
 
                 # 15-Minute Periodic Live Engine Audit Report (Log + Telegram)
                 audit_interval_sec = max(60, self.cfg.telegram.report_interval_min * 60)

@@ -134,6 +134,23 @@ def _toggle_paused_pair(pair_key: str) -> None:
         paused = set(json.loads(row[0])) if (row and row[0]) else set()
         if pair_key in paused:
             paused.remove(pair_key)
+            book_k, sym_k = pair_key.split(":", 1)
+            b_row = cur.execute("SELECT value FROM kv WHERE key=?", (f"adaptive_bench:{book_k}",)).fetchone()
+            if b_row and b_row[0]:
+                try:
+                    bmap = json.loads(b_row[0])
+                    if sym_k in bmap:
+                        bmap[sym_k] = {
+                            "mode": "active", "until": 0.0, "strikes_today": 0,
+                            "consec_day_benches": 0, "min_entry_ts": time.time(),
+                            "shadow_since": 0.0, "last_promote_ts": time.time(), "reason": "",
+                        }
+                        cur.execute(
+                            "INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)",
+                            (f"adaptive_bench:{book_k}", json.dumps(bmap)),
+                        )
+                except Exception:
+                    pass
         else:
             paused.add(pair_key)
         cur.execute("INSERT OR REPLACE INTO kv (key, value) VALUES ('paused_pairs', ?)", (json.dumps(sorted(paused)),))
@@ -326,14 +343,19 @@ def get_dashboard_data():
                 "pnl": round(float(b_row["net_pnl"] or 0.0), 2),
             }
 
-        # Load arena capabilities & paused pairs from kv
+        # Load arena capabilities, paused pairs & 3-tier Adaptive Bench states from kv
         arena_caps = {}
         paused_set = set()
-        for kv_row in cur.execute("SELECT key, value FROM kv WHERE key IN ('arena_capabilities', 'paused_pairs')").fetchall():
+        adaptive_bench = {}
+        for kv_row in cur.execute(
+            "SELECT key, value FROM kv WHERE key IN ('arena_capabilities', 'paused_pairs') OR key LIKE 'adaptive_bench:%'"
+        ).fetchall():
             if kv_row["key"] == "arena_capabilities" and kv_row["value"]:
                 arena_caps = json.loads(kv_row["value"])
             elif kv_row["key"] == "paused_pairs" and kv_row["value"]:
                 paused_set = set(json.loads(kv_row["value"]))
+            elif kv_row["key"].startswith("adaptive_bench:") and kv_row["value"]:
+                adaptive_bench[kv_row["key"].split(":", 1)[1]] = json.loads(kv_row["value"])
         data["paused_pairs"] = sorted(paused_set)
 
         # Per-(book, symbol) stats for today
@@ -382,8 +404,19 @@ def get_dashboard_data():
                 w_cnt = st["wins"]
                 wr = round((w_cnt / t_cnt * 100.0), 1) if t_cnt > 0 else 0.0
                 pair_id = f"{b_key}:{sym}"
+                b_rec = (adaptive_bench.get(b_key, {}) or {}).get(sym, {})
+                b_mode = str(b_rec.get("mode") or "active")
+                gate_detail = ""
                 if pair_id in paused_set:
                     gate_state = "paused"
+                elif b_mode == "cooldown" and float(b_rec.get("until") or 0.0) > time.time():
+                    rem_m = max(1, int((float(b_rec.get("until") or 0.0) - time.time() + 59) // 60))
+                    gate_state = "cooldown"
+                    gate_detail = f"{rem_m}m"
+                elif b_mode == "day_bench" and b_rec.get("day") == now_ist.strftime("%Y-%m-%d"):
+                    gate_state = "day_bench"
+                elif b_mode == "shadow":
+                    gate_state = "shadow"
                 elif st["net_pnl"] <= -1.00 or (st["net_pnl"] < -0.30 and t_cnt >= 3 and wr < 40.0):
                     gate_state = "benched"
                 else:
@@ -400,6 +433,7 @@ def get_dashboard_data():
                     "avg_loss": st["avg_loss"],
                     "net_pnl": st["net_pnl"],
                     "gate_state": gate_state,
+                    "gate_detail": gate_detail,
                     "paused": pair_id in paused_set,
                 })
             rows_list.sort(key=lambda r: (r["net_pnl"], r["trades"], r["wins"]), reverse=True)
@@ -800,13 +834,14 @@ except ImportError:
                         awr_col = "#10b981" if ar["wr"] >= 52 else ("#3b82f6" if ar["wr"] >= 45 else "#ef4444")
                         if ar["gate_state"] == "paused":
                             st_badge = "<span class='badge badge-lost'>⏸️ PAUSED</span>"
+                        elif ar["gate_state"] == "cooldown":
+                            st_badge = f"<span class='badge' style='background:rgba(245,158,11,0.16);color:#fbbf24;'>🌡️ COOLED ({ar.get('gate_detail') or '60m'})</span>"
+                        elif ar["gate_state"] == "day_bench":
+                            st_badge = "<span class='badge badge-lost'>🛑 DAY BENCH (00:00 IST)</span>"
+                        elif ar["gate_state"] == "shadow":
+                            st_badge = "<span class='badge' style='background:rgba(139,92,246,0.18);color:#c4b5fd;'>👻 SHADOW PROBATION</span>"
                         elif ar["gate_state"] == "benched":
-                            is_arena_demo = (
-                                active_mode == "arena"
-                                and os.environ.get("DERIV_ENV", "demo").strip().lower() == "demo"
-                            )
-                            benched_lbl = "⚠️ LOSING (ACTIVE)" if is_arena_demo else "⚠️ AUTO-BENCHED"
-                            st_badge = f"<span class='badge' style='background:rgba(245,158,11,0.16);color:#fbbf24;'>{benched_lbl}</span>"
+                            st_badge = "<span class='badge' style='background:rgba(245,158,11,0.16);color:#fbbf24;'>⚠️ SLUMP WATCH</span>"
                         else:
                             st_badge = "<span class='badge badge-won'>🟢 ACTIVE</span>"
                         tbtn_lbl = "Enable" if ar["paused"] else "Pause"

@@ -466,9 +466,11 @@ class StrategyEngine:
         if unrestricted:
             if atrp < 0.25:
                 return self._rej(symbol, f"{contract_type}_low_atr")
+            if 0.55 < atrp <= 0.80:
+                return self._rej(symbol, f"{contract_type}_atr_chop_band")
             if contract_type == "vanilla" and adx > 25.0:
                 return self._rej(symbol, "vanilla_adx_high")
-            if contract_type == "turbos" and adx > 32.0:
+            if contract_type == "turbos" and adx > 24.0:
                 return self._rej(symbol, "turbos_adx_high")
         if ef > es > et:
             d_str, score = "long", 4.5
@@ -477,7 +479,7 @@ class StrategyEngine:
         else:
             return self._rej(symbol, f"{contract_type}_ema")
         if contract_type == "turbos":
-            dur = (15 if adx >= 24.0 else 30) if unrestricted else (5 if (adx >= 34 or atrp >= 0.70) else (10 if adx >= 26 else (15 if adx >= 21 else 30)))
+            dur = 30 if unrestricted else (5 if (adx >= 34 or atrp >= 0.70) else (10 if adx >= 26 else (15 if adx >= 21 else 30)))
         else:
             # 15m ATM Vanilla improves EV 16x over 5m/10m across 1,627 live trades
             dur = 15 if unrestricted else (5 if (adx >= 32 or atrp >= 0.70) else (10 if adx >= 23 else 15))
@@ -495,6 +497,8 @@ class StrategyEngine:
         sig = self._decide(df, len(df) - 1, symbol, asset_class, params, "higher_lower", duration_limits, unrestricted=unrestricted)
         if not sig:
             return None
+        if unrestricted and sig.direction != "long":
+            return self._rej(symbol, "hl_short_disabled")
         adx = float(sig.indicators.get("adx", 25.0))
         atrp = float(sig.indicators.get("atr_pctile", 0.50))
         if unrestricted and (adx >= 25.0 or atrp >= 0.45):
@@ -528,6 +532,17 @@ class StrategyEngine:
         if atrp >= hi_th:
             variant = "ONETOUCH"
             direction = "long" if float(last["close"]) >= float(last["ema_fast"]) else "short"
+            if unrestricted:
+                htf_ema = float(last.get("htf_ema", float("nan")))
+                htf_slope = float(last.get("htf_slope", 0.0) or 0.0)
+                htf_aligned = (
+                    np.isfinite(htf_ema)
+                    and ((float(last["close"]) > htf_ema and htf_slope > 0)
+                         if direction == "long" else
+                         (float(last["close"]) < htf_ema and htf_slope < 0))
+                )
+                if adx > 18.0 and htf_aligned:
+                    return self._rej(symbol, "tnt_aligned_trend_chop")
             bar_str = f"+{off:.2f}" if direction == "long" else f"-{off:.2f}"
             dur = 3 if (atrp >= 0.85 or adx >= 32) else (5 if atrp >= 0.72 else 8)
             return self._make_option_signal(
@@ -761,14 +776,16 @@ class StrategyEngine:
             return self._rej(symbol, "crash_counter_drift")
 
         if unrestricted:
-            atrp_val = float(last.get("atr_pctile", 0.50))
-            if contract_type == "multiplier" and adx < 35.0:
-                return self._rej(symbol, "mult_low_adx")
+            dir_rsi = float(last["rsi"]) if d > 0 else (100.0 - float(last["rsi"]))
+            if contract_type == "multiplier":
+                if adx < 35.0:
+                    return self._rej(symbol, "mult_low_adx")
+                if asset_class == "synthetic" and dir_rsi > 60.0:
+                    return self._rej(symbol, "mult_rsi_overextended")
             if contract_type == "rise_fall" and asset_class == "synthetic":
-                # Keep proven walk-forward trend longs on stpRNG / R_10; require range/calm ATR for others
-                if not (sym in ("STPRNG", "R_10") and d > 0):
-                    if adx >= 20.0 or atrp_val >= 0.45:
-                        return self._rej(symbol, "rf_trend_chop")
+                # Walk-forward V2 edge (PF 1.26, 3/3 positive days): catch active directional momentum, skip chop & exhaustion
+                if not (64.0 < dir_rsi <= 75.0):
+                    return self._rej(symbol, "rf_momentum_window")
 
         fail = self._gates(d, last, prev, adx, sym, params, contract_type, is_fx_mult=is_relaxed)
         if fail:
