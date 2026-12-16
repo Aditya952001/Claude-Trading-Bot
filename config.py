@@ -22,9 +22,8 @@ except ImportError:  # pragma: no cover
 LIVE_CONFIRMATION_PHRASE = "I_UNDERSTAND_THE_RISKS"
 
 
-# Clean reset cutoff so morning pre-upgrade trades do not mix with the new profile.
-# Automatically becomes a no-op tomorrow (when midnight IST > SESSION_RESET_EPOCH).
-SESSION_RESET_EPOCH: float = 1797141812.0  # 2026-12-13 11:33:20 IST (06:03:20 UTC)
+# Clean reset cutoff (2026-12-16 night IST) so legacy pre-V3 losses do not mix with V3 Profit Engine.
+SESSION_RESET_EPOCH: float = 1797440100.0
 
 
 def get_session_reset_epoch() -> float:
@@ -33,75 +32,12 @@ def get_session_reset_epoch() -> float:
     return max(SESSION_RESET_EPOCH, env_ep)
 
 
-PROFIT_PROFILE_V2_VERSION: str = "profit_profile_v2_20261216"
+PROFIT_PROFILE_V2_VERSION: str = "profit_profile_v3_20261216"
+PROFIT_PROFILE_V3_VERSION: str = PROFIT_PROFILE_V2_VERSION
 
-# Walk-forward verified V2 (34k pre+post release trades): chronic losing pairs seeded into SQLite paused_pairs
-# once per profile version; every pair stays visible and toggleable via dashboard Enable/Pause.
-PROFIT_PROFILE_PAUSED_PAIRS: Tuple[str, ...] = (
-    # Accumulators: negative-EV barrier grind (-$65.13 post-release, 0/3 pos days); all toggleable in UI
-    "accumulator:1HZ10V",
-    "accumulator:1HZ25V",
-    "accumulator:1HZ50V",
-    "accumulator:1HZ75V",
-    "accumulator:1HZ100V",
-    "accumulator:R_10",
-    "accumulator:R_25",
-    "accumulator:R_50",
-    "accumulator:R_75",
-    "accumulator:R_100",
-    "accumulator:BOOM900",
-    "accumulator:CRASH900",
-    "accumulator:BOOM1000",
-    "accumulator:CRASH1000",
-    # Touch/NoTouch: losing pairs across both half-weeks
-    "touch_notouch:1HZ25V",
-    "touch_notouch:R_100",
-    "touch_notouch:R_75",
-    "touch_notouch:R_50",
-    "touch_notouch:1HZ50V",
-    "touch_notouch:R_10",
-    # Vanillas: chronic bleeders (1HZ100V lost -$23.90 across 0/3 positive days)
-    "vanilla:1HZ100V",
-    "vanilla:1HZ75V",
-    "vanilla:1HZ10V",
-    "vanilla:R_100",
-    # Turbos: high-fee 1s volatility bleeders
-    "turbos:1HZ75V",
-    "turbos:1HZ100V",
-    # Higher/Lower: chronic bleeders (R_50 lost -$15.82 even on Longs)
-    "higher_lower:R_50",
-    "higher_lower:R_100",
-    "higher_lower:1HZ100V",
-    "higher_lower:1HZ25V",
-    "higher_lower:R_25",
-    # Rise/Fall: chronic bleeders (-$50.09 combined from R_50/JD25/R_100)
-    "rise_fall:R_50",
-    "rise_fall:JD25",
-    "rise_fall:R_100",
-    "rise_fall:JD10",
-    "rise_fall:JD100",
-    "rise_fall:1HZ25V",
-    "rise_fall:1HZ100V",
-    "rise_fall:1HZ50V",
-    # Multipliers: pause negative-EV synthetics + ETH while keeping cryBTCUSD, R_50, JD25, and Weekday Forex active
-    "multiplier:1HZ10V",
-    "multiplier:1HZ25V",
-    "multiplier:1HZ50V",
-    "multiplier:1HZ75V",
-    "multiplier:1HZ100V",
-    "multiplier:BOOM900",
-    "multiplier:CRASH900",
-    "multiplier:BOOM1000",
-    "multiplier:CRASH1000",
-    "multiplier:JD10",
-    "multiplier:JD100",
-    "multiplier:R_10",
-    "multiplier:R_25",
-    "multiplier:R_75",
-    "multiplier:R_100",
-    "multiplier:stpRNG",
-    "multiplier:cryETHUSD",
-)
+# V3 removes all losing instruments and books outright rather than carrying 50 paused pairs;
+# users can still manually pause any active V3 pair via the dashboard UI toggle.
+PROFIT_PROFILE_PAUSED_PAIRS: Tuple[str, ...] = ()
 
 
 class Environment(str, Enum):
@@ -125,13 +61,19 @@ class TradeMode(str, Enum):
 
 
 ALL_BOOK_TYPES: Tuple[str, ...] = (
+    "multiplier",
     "turbos",
     "rise_fall",
-    "multiplier",
     "higher_lower",
     "touch_notouch",
     "vanilla",
     "accumulator",
+)
+
+V3_ACTIVE_BOOKS: Tuple[str, ...] = (
+    "multiplier",
+    "turbos",
+    "rise_fall",
 )
 
 
@@ -174,37 +116,42 @@ class SymbolConfig:
     supports_accumulator: bool = True
 
 
-# NOTE: Startup contracts_for + min_stake checks discover exact method eligibility
-# dynamically per symbol, skipping unsupported or min_stake > fixed_stake pairs.
+# NOTE: V3 restricts live trading strictly to the 10 curated symbols and 3 proven
+# positive-expectancy strategies validated across 35d real-market OHLC & 4d live fills.
 DEFAULT_SYMBOLS: Tuple[SymbolConfig, ...] = (
-    # Boom/Crash Synthetics (1m)
-    SymbolConfig("BOOM1000", AssetClass.SYNTHETIC, multiplier=400),
-    SymbolConfig("CRASH1000", AssetClass.SYNTHETIC, multiplier=400),
-    SymbolConfig("BOOM900", AssetClass.SYNTHETIC, multiplier=400),
-    SymbolConfig("CRASH900", AssetClass.SYNTHETIC, multiplier=400),
-    # Volatility & 1s Synthetics (1m)
-    SymbolConfig("1HZ10V", AssetClass.SYNTHETIC, multiplier=400),
-    SymbolConfig("1HZ25V", AssetClass.SYNTHETIC, multiplier=200),
-    SymbolConfig("1HZ50V", AssetClass.SYNTHETIC, multiplier=100),
-    SymbolConfig("1HZ75V", AssetClass.SYNTHETIC, multiplier=100),
-    SymbolConfig("1HZ100V", AssetClass.SYNTHETIC, multiplier=100),
-    SymbolConfig("R_10", AssetClass.SYNTHETIC, multiplier=400),
-    SymbolConfig("R_25", AssetClass.SYNTHETIC, multiplier=200),
-    SymbolConfig("R_50", AssetClass.SYNTHETIC, multiplier=200),
-    SymbolConfig("R_75", AssetClass.SYNTHETIC, multiplier=100),
-    SymbolConfig("R_100", AssetClass.SYNTHETIC, multiplier=100),
-    # Jump & Step Synthetics (1m)
-    SymbolConfig("JD10", AssetClass.SYNTHETIC, multiplier=100),
-    SymbolConfig("JD25", AssetClass.SYNTHETIC, multiplier=100),
-    SymbolConfig("JD50", AssetClass.SYNTHETIC, multiplier=100),
-    SymbolConfig("JD100", AssetClass.SYNTHETIC, multiplier=100),
-    SymbolConfig("stpRNG", AssetClass.SYNTHETIC, multiplier=100),
-    # Forex & Gold (Weekdays only — 5m candles)
-    SymbolConfig("frxXAUUSD", AssetClass.COMMODITIES, multiplier=300, granularity=300),
-    SymbolConfig("frxEURUSD", AssetClass.FOREX, multiplier=500, granularity=300),
-    # Crypto (24/7 — 5m candles)
-    SymbolConfig("cryBTCUSD", AssetClass.CRYPTO, multiplier=100, granularity=300),
-    SymbolConfig("cryETHUSD", AssetClass.CRYPTO, multiplier=100, granularity=300),
+    # Pillar 1: Real-Market Multipliers (15m / 1h Trend Pullback & Donchian Breakout)
+    SymbolConfig("cryBTCUSD", AssetClass.CRYPTO, multiplier=200, granularity=3600,
+                 supports_multiplier=True, supports_rise_fall=False, supports_turbos=False,
+                 supports_vanilla=False, supports_higher_lower=False, supports_touch_notouch=False, supports_accumulator=False),
+    SymbolConfig("cryETHUSD", AssetClass.CRYPTO, multiplier=100, granularity=900,
+                 supports_multiplier=True, supports_rise_fall=False, supports_turbos=False,
+                 supports_vanilla=False, supports_higher_lower=False, supports_touch_notouch=False, supports_accumulator=False),
+    SymbolConfig("frxXAUUSD", AssetClass.COMMODITIES, multiplier=100, granularity=900,
+                 supports_multiplier=True, supports_rise_fall=False, supports_turbos=False,
+                 supports_vanilla=False, supports_higher_lower=False, supports_touch_notouch=False, supports_accumulator=False),
+    SymbolConfig("frxEURUSD", AssetClass.FOREX, multiplier=300, granularity=900,
+                 supports_multiplier=True, supports_rise_fall=False, supports_turbos=False,
+                 supports_vanilla=False, supports_higher_lower=False, supports_touch_notouch=False, supports_accumulator=False),
+    SymbolConfig("frxGBPUSD", AssetClass.FOREX, multiplier=300, granularity=900,
+                 supports_multiplier=True, supports_rise_fall=False, supports_turbos=False,
+                 supports_vanilla=False, supports_higher_lower=False, supports_touch_notouch=False, supports_accumulator=False),
+    SymbolConfig("frxUSDCHF", AssetClass.FOREX, multiplier=300, granularity=900,
+                 supports_multiplier=True, supports_rise_fall=False, supports_turbos=False,
+                 supports_vanilla=False, supports_higher_lower=False, supports_touch_notouch=False, supports_accumulator=False),
+    # Pillar 2: Verified 30m Turbos Edge (R_25, 1HZ10V, R_50)
+    SymbolConfig("R_25", AssetClass.SYNTHETIC, multiplier=200, granularity=60,
+                 supports_multiplier=False, supports_rise_fall=False, supports_turbos=True,
+                 supports_vanilla=False, supports_higher_lower=False, supports_touch_notouch=False, supports_accumulator=False),
+    SymbolConfig("1HZ10V", AssetClass.SYNTHETIC, multiplier=400, granularity=60,
+                 supports_multiplier=False, supports_rise_fall=False, supports_turbos=True,
+                 supports_vanilla=False, supports_higher_lower=False, supports_touch_notouch=False, supports_accumulator=False),
+    SymbolConfig("R_50", AssetClass.SYNTHETIC, multiplier=200, granularity=60,
+                 supports_multiplier=False, supports_rise_fall=False, supports_turbos=True,
+                 supports_vanilla=False, supports_higher_lower=False, supports_touch_notouch=False, supports_accumulator=False),
+    # Pillar 3: Verified 15m Step Index Momentum Rise/Fall (+0.95 payout)
+    SymbolConfig("stpRNG", AssetClass.SYNTHETIC, multiplier=100, granularity=60,
+                 supports_multiplier=False, supports_rise_fall=True, supports_turbos=False,
+                 supports_vanilla=False, supports_higher_lower=False, supports_touch_notouch=False, supports_accumulator=False),
 )
 
 
@@ -225,7 +172,7 @@ class StrategyConfig:
     adx_trend_threshold: float = 20.0
     high_vol_atr_percentile: float = 0.90
     trade_high_vol: bool = True
-    history_candles: int = 250
+    history_candles: int = 300
     min_candles: int = 150
 
 
@@ -244,9 +191,9 @@ class RiskConfig:
     max_trades_per_day: int = 5000          # Unconstrained daily trade count
     max_consecutive_losses: int = 4         # Pause 15m after 4 consecutive losses
     loss_cooldown_minutes: int = 15         # 15m cooldown after 4-loss streak
-    symbol_cooldown_bars: int = 3           # 3-bar cooldown per symbol after close
-    sl_atr_mult: float = 1.0                # 1.0 * ATR stop (optimized 60d: +$362.37 vs +$60.84)
-    reward_risk: float = 3.0                # 3.0 * RR target (same 3.0*ATR TP distance, +50% reward)
+    symbol_cooldown_bars: int = 1           # 1-bar cooldown per symbol after close
+    sl_atr_mult: float = 1.0                # Fallback ATR stop if fixed mult_sl_stake_frac is 0
+    reward_risk: float = 3.0                # Fallback RR if fixed mult_tp_stake_frac is 0
     min_confidence: float = 0.60
     min_stake: float = 1.0                  # minimum stake in USD
     max_stake: float = 50.0                 # maximum stake cap in USD per trade
@@ -254,7 +201,7 @@ class RiskConfig:
     max_stake_pct_of_equity: float = 0.25
     max_tick_age_sec: float = 60.0
     min_balance: float = 10.0
-    max_stop_out_fraction: float = 0.80     # multiplier * stop% must stay < this
+    max_stop_out_fraction: float = 0.90     # multiplier * stop% must stay < this
     kill_switch_file: str = "KILL_SWITCH"
     flatten_on_kill_switch: bool = False
 
@@ -272,25 +219,29 @@ class RiskConfig:
     # Dynamic Profit Booking & Real-Time AI Trailing System (Targeting +$0.20 to +$0.50+ runners)
     # OPTIMIZED: Thresholds raised to allow winners to run and improve payoff ratio from 0.51 to 1.15+
     dynamic_profit_enabled: bool = True
-    green_shield_trigger_usd: float = 0.360  # Delay green shield so 1R=$0.13-0.18 Multipliers can reach 2.0-3.0R
-    min_profit_take_usd: float = 0.350       # Minimum profit threshold to activate dynamic lock
-    breakeven_trigger_usd: float = 0.500     # Tier 1 runner lock threshold (locks in >= 75% of peak)
-    trail_profit_fraction: float = 0.75      # Lock in at least 75% of peak profit on pullback
-    mult_trail_trigger_r: float = 2.0        # Wait for 2.0R before arming ATR trailing lock (was 1.2R = choked AvgW)
-    early_close_enabled: bool = True         # Deriv pre-expiry resale (is_valid_to_sell) for Vanilla/Turbos/Digital
+    green_shield_trigger_usd: float = 0.900  # V3 swing threshold (+0.90R) before protective shield arms
+    min_profit_take_usd: float = 0.900       # Minimum profit (+$0.90 per $1) before dynamic lock arms
+    breakeven_trigger_usd: float = 0.900     # Tier 1 runner lock threshold (+0.90 -> 65% floor)
+    trail_profit_fraction: float = 0.65      # Lock 65% of peak profit once +$0.90*stake reached
+    mult_trail_trigger_r: float = 2.0        # Wait for 2.0R before arming ATR trailing lock
+    mult_sl_stake_frac: float = 0.85         # V3 real-market Multiplier SL = 0.85 * stake
+    mult_tp_stake_frac: float = 2.50         # V3 real-market Multiplier TP = 2.50 * stake
+    mult_trail_arm_frac: float = 0.90        # V3 real-market Multiplier trail arm = +0.90 * stake
+    mult_trail_lock_frac: float = 0.65       # V3 real-market Multiplier trail floor = 65% of peak
+    early_close_enabled: bool = True         # Deriv pre-expiry resale (is_valid_to_sell) for Turbos/RF DEEP-ITM
     adaptive_bench_enabled: bool = True      # Method-aware 3-tier intraday + Shadow recovery Auto-Bench
-    early_exit_on_reversal: bool = True      # Close in green if momentum/candlestick reverses
-    max_hold_bars_in_profit: int = 8         # Allow runner room: hold up to 8 bars in profit
-    fast_exhaustion_cut: bool = True         # AI tick exhaustion on momentum breakdown
+    early_exit_on_reversal: bool = False     # Disabled in V3: avoid cutting 15m/1h swing winners early
+    max_hold_bars_in_profit: int = 8         # Allow runner room
+    fast_exhaustion_cut: bool = False        # Disabled in V3: avoid premature tick noise closes
 
-    # Dynamic Loss Management & Capital Protection (Breathing room for tick noise; stops below noise floor)
+    # Dynamic Loss Management & Capital Protection
     dynamic_loss_enabled: bool = False
-    max_loss_cut_usd: float = 0.200          # Tightened software loss cap: cuts trade at -$0.20 max
-    max_bars_in_loss: int = 5                # Stagnant loser cut: exit if trade stays in loss for 5 consecutive bars
-    early_cut_on_invalidation: bool = True   # Cut if candle breaks decisively contrary to EMA trend
-    cut_on_opposing_signal: bool = True      # Cut immediately if an opposing trade signal is detected
-    tighten_loss_bars: int = 3               # After 3 bars, tighten loss threshold
-    adverse_tick_cut: bool = False           # Disabled: 1m synthetic tick noise triggers false exits on ticks
+    max_loss_cut_usd: float = 0.850          # Aligned with server-side -0.85R SL
+    max_bars_in_loss: int = 12
+    early_cut_on_invalidation: bool = False
+    cut_on_opposing_signal: bool = False
+    tighten_loss_bars: int = 6
+    adverse_tick_cut: bool = False
 
 
 # ----------------------------------------------------------------------------
@@ -373,7 +324,7 @@ class Config:
     hybrid_isolated_risk: bool = True
     hybrid_block_cross_symbol: bool = False
     arena_unrestricted: bool = True
-    active_books: Tuple[str, ...] = ALL_BOOK_TYPES
+    active_books: Tuple[str, ...] = V3_ACTIVE_BOOKS
     per_book_daily_loss_usd: float = 3.00
     per_pair_daily_loss_usd: float = 1.00
     # --- Multi-Strategy Framework (10-Day Continuous Audit Optimized) ---
@@ -410,22 +361,27 @@ class Config:
             max_trades_per_day=int(os.getenv("MAX_TRADES_PER_DAY", str(RiskConfig.max_trades_per_day))),
             reward_risk=float(os.getenv("REWARD_RISK", RiskConfig.reward_risk)),
             max_consecutive_losses=int(os.getenv("MAX_CONSECUTIVE_LOSSES", RiskConfig.max_consecutive_losses)),
+            max_stop_out_fraction=RiskConfig.max_stop_out_fraction,
             dynamic_profit_enabled=os.getenv("DYNAMIC_PROFIT_ENABLED", "true").lower() in ("true", "1", "yes"),
             green_shield_trigger_usd=float(os.getenv("GREEN_SHIELD_TRIGGER_USD", RiskConfig.green_shield_trigger_usd)),
             min_profit_take_usd=float(os.getenv("MIN_PROFIT_TAKE_USD", RiskConfig.min_profit_take_usd)),
             breakeven_trigger_usd=float(os.getenv("BREAKEVEN_TRIGGER_USD", RiskConfig.breakeven_trigger_usd)),
             trail_profit_fraction=float(os.getenv("TRAIL_PROFIT_FRACTION", RiskConfig.trail_profit_fraction)),
             mult_trail_trigger_r=float(os.getenv("MULT_TRAIL_TRIGGER_R", RiskConfig.mult_trail_trigger_r)),
+            mult_sl_stake_frac=float(os.getenv("MULT_SL_STAKE_FRAC", RiskConfig.mult_sl_stake_frac)),
+            mult_tp_stake_frac=float(os.getenv("MULT_TP_STAKE_FRAC", RiskConfig.mult_tp_stake_frac)),
+            mult_trail_arm_frac=float(os.getenv("MULT_TRAIL_ARM_FRAC", RiskConfig.mult_trail_arm_frac)),
+            mult_trail_lock_frac=float(os.getenv("MULT_TRAIL_LOCK_FRAC", RiskConfig.mult_trail_lock_frac)),
             early_close_enabled=os.getenv("EARLY_CLOSE_ENABLED", "true").lower() in ("true", "1", "yes"),
             adaptive_bench_enabled=os.getenv("ADAPTIVE_BENCH_ENABLED", "true").lower() in ("true", "1", "yes"),
-            early_exit_on_reversal=os.getenv("EARLY_EXIT_ON_REVERSAL", "true").lower() in ("true", "1", "yes"),
+            early_exit_on_reversal=os.getenv("EARLY_EXIT_ON_REVERSAL", str(RiskConfig.early_exit_on_reversal).lower()).lower() in ("true", "1", "yes"),
             max_hold_bars_in_profit=int(os.getenv("MAX_HOLD_BARS_IN_PROFIT", RiskConfig.max_hold_bars_in_profit)),
-            fast_exhaustion_cut=os.getenv("FAST_EXHAUSTION_CUT", "true").lower() in ("true", "1", "yes"),
+            fast_exhaustion_cut=os.getenv("FAST_EXHAUSTION_CUT", str(RiskConfig.fast_exhaustion_cut).lower()).lower() in ("true", "1", "yes"),
             dynamic_loss_enabled=os.getenv("DYNAMIC_LOSS_ENABLED", str(RiskConfig.dynamic_loss_enabled).lower()).lower() in ("true", "1", "yes"),
             max_loss_cut_usd=float(os.getenv("MAX_LOSS_CUT_USD", RiskConfig.max_loss_cut_usd)),
             max_bars_in_loss=int(os.getenv("MAX_BARS_IN_LOSS", RiskConfig.max_bars_in_loss)),
-            early_cut_on_invalidation=os.getenv("EARLY_CUT_ON_INVALIDATION", "true").lower() in ("true", "1", "yes"),
-            cut_on_opposing_signal=os.getenv("CUT_ON_OPPOSING_SIGNAL", "true").lower() in ("true", "1", "yes"),
+            early_cut_on_invalidation=os.getenv("EARLY_CUT_ON_INVALIDATION", str(RiskConfig.early_cut_on_invalidation).lower()).lower() in ("true", "1", "yes"),
+            cut_on_opposing_signal=os.getenv("CUT_ON_OPPOSING_SIGNAL", str(RiskConfig.cut_on_opposing_signal).lower()).lower() in ("true", "1", "yes"),
             tighten_loss_bars=int(os.getenv("TIGHTEN_LOSS_BARS", RiskConfig.tighten_loss_bars)),
             adverse_tick_cut=os.getenv("ADVERSE_TICK_CUT", "true").lower() in ("true", "1", "yes"),
             rf_edge_guard=os.getenv("RF_EDGE_GUARD_ENABLED", "false").lower() in ("true", "1", "yes"),
@@ -457,7 +413,7 @@ class Config:
         cfg = cls(deriv=deriv, risk=risk, learning=LearningConfig(), telegram=telegram,
                   trade_mode=trade_mode, rise_fall_duration=rf_duration,
                   rise_fall_duration_unit=rf_unit,
-                  rf_allowed_assets=("synthetic", "forex", "commodities"),
+                  rf_allowed_assets=("synthetic",),
                   gemini_veto_enabled=os.getenv("GEMINI_VETO_ENABLED", "false").lower()
                   in ("true", "1", "yes"),
                   active_hours_filter_enabled=os.getenv("ACTIVE_HOURS_FILTER_ENABLED", "false").lower()

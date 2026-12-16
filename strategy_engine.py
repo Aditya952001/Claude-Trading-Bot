@@ -283,6 +283,9 @@ def compute_indicators(df: pd.DataFrame, cfg: StrategyConfig) -> pd.DataFrame:
     out["ext_trend_z"] = (ext - ext.rolling(200, min_periods=50).mean()) / \
         ext.rolling(200, min_periods=50).std().clip(lower=1e-12)
 
+    out["dc10_hi"] = h.rolling(10).max().shift(1)
+    out["dc10_lo"] = l.rolling(10).min().shift(1)
+
     _add_htf(out, cfg)
     return out
 
@@ -385,6 +388,17 @@ def calculate_dynamic_duration(symbol: str, asset_class: str, last: pd.Series, r
     return final, f"{final}m [{', '.join(reasons)}]"
 
 
+_MULT_V3_SETUP: Dict[str, str] = {
+    "CRYBTCUSD": "pullback",
+    "CRYETHUSD": "donchian10",
+    "FRXXAUUSD": "donchian10",
+    "FRXEURUSD": "pullback",
+    "FRXGBPUSD": "pullback",
+    "FRXUSDCHF": "pullback",
+}
+_TURBOS_V3_ALLOWED = frozenset({"R_25", "1HZ10V", "R_50"})
+
+
 # ----------------------------------------------------------------------------
 # Engine
 # ----------------------------------------------------------------------------
@@ -407,13 +421,21 @@ class StrategyEngine:
         if not unrestricted and symbol_excluded(symbol, contract_type):
             return self._rej(symbol, "excluded_symbol")
 
-        # Dedicated Forex Rise/Fall Strategy (skipped for Multipliers; relaxed + _decide fallback when unrestricted)
+        sym_u = symbol.upper()
+        # Reject Forex/Metals Rise/Fall completely in unrestricted mode too (sub-payout negative EV)
         if contract_type == "rise_fall" and asset_class in ("forex", "commodities"):
-            sig_fx = self.evaluate_forex(symbol, asset_class, candles, params, duration_limits, unrestricted=unrestricted)
-            if sig_fx is not None or not unrestricted:
-                return sig_fx
+            if unrestricted:
+                return self._rej(symbol, "rf_v3_stprng_only")
+            return self.evaluate_forex(symbol, asset_class, candles, params, duration_limits, unrestricted=False)
 
         df = compute_indicators(candles, self.cfg)
+        if contract_type == "multiplier" and (unrestricted or sym_u in _MULT_V3_SETUP):
+            return self._evaluate_multiplier_v3(df, symbol, asset_class)
+        if contract_type == "rise_fall":
+            if sym_u == "STPRNG":
+                return self._evaluate_stprng_v3(df, symbol, asset_class)
+            if unrestricted:
+                return self._rej(symbol, "rf_v3_stprng_only")
         if contract_type in ("turbos", "vanilla"):
             return self._evaluate_trend_option(
                 df, symbol, asset_class, contract_type,
@@ -454,6 +476,8 @@ class StrategyEngine:
                                contract_type: str, adx_min: float = 18.0,
                                unrestricted: bool = False) -> Optional[Signal]:
         """EMA alignment + walk-forward verified ADX/ATR/expiry windows for Turbos & Vanillas."""
+        if unrestricted and contract_type == "turbos" and symbol.upper() not in _TURBOS_V3_ALLOWED:
+            return self._rej(symbol, "turbos_v3_curated_only")
         last = df.iloc[-1]
         ts = df.index[-1]
         adx = float(last["adx"])
@@ -487,6 +511,76 @@ class StrategyEngine:
         return self._make_option_signal(
             symbol, asset_class, last, ts, d_str, score, conf, "trend",
             dur, "m", f"{contract_type.upper()} {dur}m EMA+ADX({adx:.1f})",
+        )
+
+    def _evaluate_multiplier_v3(self, df: pd.DataFrame, symbol: str, asset_class: str) -> Optional[Signal]:
+        """V3 Real-Market Swing Multipliers: 15m/1h EMA200 Pullback & Donchian-10 Breakout."""
+        sym_u = symbol.upper()
+        setup = _MULT_V3_SETUP.get(sym_u)
+        if not setup:
+            return self._rej(symbol, "mult_v3_curated_only")
+        if len(df) < (205 if setup == "pullback" else 30):
+            return self._rej(symbol, "mult_warmup")
+        last, prev = df.iloc[-1], df.iloc[-2]
+        ts = df.index[-1]
+        if asset_class in ("forex", "commodities") or sym_u.startswith("FRX"):
+            utc_ts = ts.tz_convert("UTC") if getattr(ts, "tzinfo", None) is not None else ts
+            if utc_ts.weekday() >= 5 or not (7 <= utc_ts.hour < 20):
+                return self._rej(symbol, "mult_session")
+
+        adx = float(last["adx"])
+        close, atr = float(last["close"]), float(last["atr"])
+        if not all(map(np.isfinite, (adx, close, atr))) or atr <= 0 or adx <= 20.0:
+            return self._rej(symbol, "mult_adx_or_nan")
+
+        direction = ""
+        if setup == "pullback":
+            ef, prev_ef = float(last["ema_fast"]), float(prev["ema_fast"])
+            et, e200, prev_c = float(last["ema_trend"]), float(last["ema_higher_tf"]), float(prev["close"])
+            if not all(map(np.isfinite, (ef, prev_ef, et, e200, prev_c))):
+                return self._rej(symbol, "mult_warmup")
+            if et > e200 and prev_c < prev_ef and close > ef:
+                direction = "long"
+            elif et < e200 and prev_c > prev_ef and close < ef:
+                direction = "short"
+            reason = f"V3 Pullback9+E200 ADX({adx:.1f})"
+        else:
+            dc_hi, dc_lo = float(last["dc10_hi"]), float(last["dc10_lo"])
+            if not (np.isfinite(dc_hi) and np.isfinite(dc_lo)):
+                return self._rej(symbol, "mult_warmup")
+            if close > dc_hi:
+                direction = "long"
+            elif close < dc_lo:
+                direction = "short"
+            reason = f"V3 Donchian10+ADX({adx:.1f})"
+
+        if not direction:
+            return self._rej(symbol, f"mult_v3_{setup}_wait")
+        score = 4.6 if direction == "long" else -4.6
+        conf = min(0.95, 0.70 + (adx - 20.0) / 50.0)
+        return self._make_option_signal(
+            symbol, asset_class, last, ts, direction, score, conf, "trend",
+            0, "m", reason,
+        )
+
+    def _evaluate_stprng_v3(self, df: pd.DataFrame, symbol: str, asset_class: str) -> Optional[Signal]:
+        """V3 Step Index 15m Momentum Continuation (RSI 58/42 + EMA9/21 alignment; +0.95 payout)."""
+        last = df.iloc[-1]
+        ts = df.index[-1]
+        rsi = float(last["rsi"])
+        ef, es, atr = float(last["ema_fast"]), float(last["ema_slow"]), float(last["atr"])
+        if not all(map(np.isfinite, (rsi, ef, es, atr))) or atr <= 0:
+            return self._rej(symbol, "rf_nan")
+        if rsi > 58.0 and ef > es:
+            d_str, score = "long", 4.5
+        elif rsi < 42.0 and ef < es:
+            d_str, score = "short", -4.5
+        else:
+            return self._rej(symbol, "stprng_v3_momentum_wait")
+        conf = min(0.92, 0.65 + abs(rsi - 50.0) / 50.0)
+        return self._make_option_signal(
+            symbol, asset_class, last, ts, d_str, score, conf, "trend",
+            15, "m", f"stpRNG 15m Momentum (RSI={rsi:.1f})",
         )
 
     def _evaluate_higher_lower(self, df: pd.DataFrame, symbol: str, asset_class: str,

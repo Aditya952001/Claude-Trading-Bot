@@ -514,30 +514,27 @@ class TradingBot:
                 info = await self.client.contracts_for(sc.symbol)
                 avail = info.get("available", [])
 
-                # 1. Multiplier
+            # 1. Multiplier
                 mult_contracts = [c for c in avail if c.get("contract_category") == "multiplier"]
-                has_mult = len(mult_contracts) > 0
+                has_mult = sc.supports_multiplier and ("multiplier" in active_books) and len(mult_contracts) > 0
                 eff_mult = sc.multiplier
                 if has_mult:
                     allowed = mult_contracts[0].get("multiplier_range", [])
                     if allowed and eff_mult not in allowed:
                         eff_mult = min(allowed, key=lambda x: abs(x - eff_mult))
                 self._arena_capabilities["multiplier"][sc.symbol] = _cap_rec(
-                    sc.symbol, sc.asset_class.value, has_mult, "" if has_mult else "unsupported", f"x{eff_mult}" if has_mult else ""
+                    sc.symbol, sc.asset_class.value, has_mult,
+                    "" if has_mult else ("v3_excluded" if not sc.supports_multiplier else "unsupported"),
+                    f"{sc.granularity // 60}m • x{eff_mult}" if has_mult else ""
                 )
 
-                # 2. Rise/Fall (respect min duration per symbol)
+                # 2. Rise/Fall (V3 strictly curated to verified 15m stpRNG edge)
                 rf_contracts = [c for c in avail if c.get("contract_category") == "callput" and c.get("contract_type") in ("CALL", "PUT")]
-                has_rf = len(rf_contracts) > 0
+                has_rf = sc.supports_rise_fall and ("rise_fall" in active_books) and len(rf_contracts) > 0
                 rf_dur_ok = has_rf and (sc.asset_class != AssetClass.FOREX or any("m" in str(c.get("min_contract_duration", "")) for c in rf_contracts))
                 rf_ok = has_rf and rf_dur_ok and (mode is TradeMode.ARENA or self._rf_asset_allowed(sc))
-                rf_reason = "" if rf_ok else ("unsupported" if not has_rf else "policy_excluded")
-                rf_dur_lbl = (
-                    "Dyn 2-15m" if mode is TradeMode.ARENA and sc.asset_class != AssetClass.FOREX
-                    else (f"Dyn 15m+" if mode is TradeMode.ARENA and sc.asset_class == AssetClass.FOREX
-                          else (f"{max(15, self.cfg.rise_fall_duration)}m" if sc.asset_class == AssetClass.FOREX
-                                else f"{self.cfg.rise_fall_duration}{self.cfg.rise_fall_duration_unit}"))
-                )
+                rf_reason = "" if rf_ok else ("v3_excluded" if not sc.supports_rise_fall else ("unsupported" if not rf_contracts else "policy_excluded"))
+                rf_dur_lbl = "15m Momentum" if (rf_ok and sc.symbol.upper() == "STPRNG") else (f"{self.cfg.rise_fall_duration}{self.cfg.rise_fall_duration_unit}")
                 self._arena_capabilities["rise_fall"][sc.symbol] = _cap_rec(
                     sc.symbol, sc.asset_class.value, rf_ok, rf_reason, f"{rf_dur_lbl} CALL/PUT" if rf_ok else ""
                 )
@@ -545,7 +542,7 @@ class TradingBot:
                 # 3. Turbos (probe min_stake <= stake & valid payout_per_point)
                 tb_contracts = [c for c in avail if c.get("contract_category") == "turbos"]
                 has_turbos = False
-                if tb_contracts and "turbos" in active_books:
+                if tb_contracts and sc.supports_turbos and "turbos" in active_books:
                     try:
                         ppp_val = "0.1"
                         try:
@@ -568,31 +565,34 @@ class TradingBot:
                             else:
                                 raise
                         pr = rp["proposal"]
-                        dist = abs(float(pr.get("barrier_spot_distance", 0.0)))
+                        det = pr.get("contract_details") or {}
+                        dist = abs(float(pr.get("barrier_spot_distance") or det.get("barrier_spot_distance") or 0.0))
                         fee = max(0.0, 1.0 - float(ppp_val) * dist)
                         has_turbos = True
                         self._pair_meta[("turbos", sc.symbol)] = {"ppp": ppp_val, "fee": fee, "dist": dist}
                         self._arena_capabilities["turbos"][sc.symbol] = _cap_rec(
-                            sc.symbol, sc.asset_class.value, True, "", f"Dyn 5-30m • {ppp_val}/pt • ${fee:.3f} fee"
+                            sc.symbol, sc.asset_class.value, True, "", f"30m • {ppp_val}/pt • ${fee:.3f} fee"
                         )
                     except Exception as exc:
                         if isinstance(exc, DerivAPIError) and exc.code == "RateLimit":
                             has_turbos = True
                             self._pair_meta[("turbos", sc.symbol)] = {"ppp": "0.1", "fee": 0.0, "dist": 0.0}
                             self._arena_capabilities["turbos"][sc.symbol] = _cap_rec(
-                                sc.symbol, sc.asset_class.value, True, "", "Dyn 5-30m • auto ppp"
+                                sc.symbol, sc.asset_class.value, True, "", "30m • auto ppp"
                             )
                         else:
                             self._arena_capabilities["turbos"][sc.symbol] = _cap_rec(
                                 sc.symbol, sc.asset_class.value, False, str(exc)[:48]
                             )
                 else:
-                    self._arena_capabilities["turbos"][sc.symbol] = _cap_rec(sc.symbol, sc.asset_class.value, False, "unsupported")
+                    self._arena_capabilities["turbos"][sc.symbol] = _cap_rec(
+                        sc.symbol, sc.asset_class.value, False, "v3_excluded" if not sc.supports_turbos else "unsupported"
+                    )
 
-                # 4. Vanilla (60m ATM, check min_stake <= stake)
+                # 4. Vanilla (disabled in V3 unless explicitly requested by active_books + supports_vanilla)
                 vn_contracts = [c for c in avail if c.get("contract_category") == "vanilla"]
                 has_vanilla = False
-                if vn_contracts and "vanilla" in active_books:
+                if vn_contracts and sc.supports_vanilla and "vanilla" in active_books:
                     try:
                         bar_str = "+0.00"
                         try:
@@ -631,36 +631,36 @@ class TradingBot:
                                 sc.symbol, sc.asset_class.value, False, str(exc)[:48]
                             )
                 else:
-                    self._arena_capabilities["vanilla"][sc.symbol] = _cap_rec(sc.symbol, sc.asset_class.value, False, "unsupported")
+                    self._arena_capabilities["vanilla"][sc.symbol] = _cap_rec(sc.symbol, sc.asset_class.value, False, "v3_disabled")
 
-                # 5. Higher/Lower (intraday <= 60m)
+                # 5. Higher/Lower
                 hl_contracts = [c for c in avail if c.get("contract_category") == "higherlower"]
-                has_hl = any(
+                has_hl = sc.supports_higher_lower and ("higher_lower" in active_books) and any(
                     str(c.get("min_contract_duration", "")).endswith(("s", "m", "t"))
                     for c in hl_contracts
                 )
                 self._arena_capabilities["higher_lower"][sc.symbol] = _cap_rec(
                     sc.symbol, sc.asset_class.value, has_hl,
-                    "" if has_hl else ("unsupported" if not hl_contracts else "min_dur >= 1d"),
+                    "" if has_hl else "v3_disabled",
                     "5m ITM barrier" if has_hl else "",
                 )
 
-                # 6. Touch/No Touch (intraday <= 60m)
+                # 6. Touch/No Touch
                 tnt_contracts = [c for c in avail if c.get("contract_category") == "touchnotouch"]
-                has_tnt = any(
+                has_tnt = sc.supports_touch_notouch and ("touch_notouch" in active_books) and any(
                     str(c.get("min_contract_duration", "")).endswith(("s", "m", "t"))
                     for c in tnt_contracts
                 )
                 self._arena_capabilities["touch_notouch"][sc.symbol] = _cap_rec(
                     sc.symbol, sc.asset_class.value, has_tnt,
-                    "" if has_tnt else ("unsupported" if not tnt_contracts else "min_dur >= 1d"),
+                    "" if has_tnt else "v3_disabled",
                     "5m TOUCH/NOTOUCH" if has_tnt else "",
                 )
 
-                # 7. Accumulator (3% growth rate, check min_stake <= stake)
+                # 7. Accumulator
                 ac_contracts = [c for c in avail if c.get("contract_category") == "accumulator"]
                 has_accu = False
-                if ac_contracts and "accumulator" in active_books:
+                if ac_contracts and sc.supports_accumulator and "accumulator" in active_books:
                     try:
                         await self.client.request({
                             "proposal": 1, "amount": round(stake, 2), "basis": "stake",
@@ -682,7 +682,7 @@ class TradingBot:
                                 sc.symbol, sc.asset_class.value, False, str(exc)[:48]
                             )
                 else:
-                    self._arena_capabilities["accumulator"][sc.symbol] = _cap_rec(sc.symbol, sc.asset_class.value, False, "unsupported")
+                    self._arena_capabilities["accumulator"][sc.symbol] = _cap_rec(sc.symbol, sc.asset_class.value, False, "v3_disabled")
 
                 any_ok = (
                     (("multiplier" in active_books) and has_mult)
@@ -740,7 +740,7 @@ class TradingBot:
 
             # Auto-purge stale orphaned contracts that expired on broker hours ago:
             # Rise/Fall contracts older than 10m (or Multipliers older than 2h) are closed!
-            if (ctype == "rise_fall" and (now_ts - en_t > 600.0)) or (ctype == "multiplier" and (now_ts - en_t > 7200.0)):
+            if (ctype == "rise_fall" and (now_ts - en_t > 1200.0)) or (ctype == "multiplier" and (now_ts - en_t > 72000.0)):
                 log.info("Closing stale orphaned trade %s (%s, age %.0fm) from SQLite memory store",
                          cid, t.get("symbol"), (now_ts - en_t) / 60.0)
                 self.store.log_close_trade(
@@ -1127,7 +1127,8 @@ class TradingBot:
                 # --- Dynamic Loss Cuts (Pillar 1 & Pillar 3) ---
                 # Skip premature <5m micro-loss cuts (<=3.5m lost -$209 at 2-21% WR vs >=6m +$104 at PF 2.2-3.2);
                 # server-side stop loss on Deriv protects open trades during the initial bars.
-                if self.cfg.risk.dynamic_loss_enabled and profit < 0 and tracker.bars_held >= 5:
+                use_v3_swing = float(getattr(self.cfg.risk, "mult_trail_arm_frac", 0.0) or 0.0) > 0
+                if (not use_v3_swing) and self.cfg.risk.dynamic_loss_enabled and profit < 0 and tracker.bars_held >= 5:
                     # Pillar 3: Stagnant loser cut (time-decay in loss)
                     if tracker.consecutive_loss_bars >= self.cfg.risk.max_bars_in_loss and profit <= -0.18:
                         tracker.selling = True
@@ -1173,26 +1174,22 @@ class TradingBot:
                             except Exception as exc:
                                 log.debug("Indicator check error for loss cut: %s", exc)
 
-                    # Boom/Crash: cap exposure at 12 bars (12m) to avoid prolonged Poisson spike risk.
-                    # Other assets keep the 60-bar structural window.
-                    is_boom_crash = symbol.startswith(("BOOM", "CRASH"))
-                    max_hold_bars = 12 if is_boom_crash else 60
-                    if tracker.bars_held >= max_hold_bars and (is_boom_crash or profit < 0.150):
-                        tracker.selling = True
-                        tracker.exit_reason = f"Max hold time reached ({tracker.bars_held} bars, PnL ${profit:+.2f})"
-                        log.info("STRUCTURAL MULTIPLIER EXIT [%s #%s]: Held for %d bars (PnL $%.2f) -> Closing to limit spike exposure!",
-                                 symbol, cid, tracker.bars_held, profit)
-                        try:
-                            await self.client.sell_contract(cid)
-                        except Exception as exc:
-                            log.warning("sell_contract #%s failed: %s", cid, exc)
-                            tracker.selling = False
-                        continue
+                # V3 Swing Time-Horizon Exit (16 bars on 1h BTC, 32 bars on 15m ETH/FX/XAU, 60 bars on 1m)
+                max_hold_bars = 16 if sc.granularity >= 3600 else (32 if sc.granularity >= 900 else 60)
+                if tracker.bars_held >= max_hold_bars and (use_v3_swing or profit < 0.150):
+                    tracker.selling = True
+                    tracker.exit_reason = f"Horizon cap reached ({tracker.bars_held} bars, PnL ${profit:+.2f})"
+                    log.info("SWING HORIZON EXIT [%s #%s]: Held %d bars (PnL $%.2f) -> Closing cleanly!",
+                             symbol, cid, tracker.bars_held, profit)
+                    try:
+                        await self.client.sell_contract(cid)
+                    except Exception as exc:
+                        log.warning("sell_contract #%s failed: %s", cid, exc)
+                        tracker.selling = False
+                    continue
 
-                # --- Dynamic Profit Takes ---
-                # OPTIMIZED: Raised threshold from $0.060 to $0.200 to allow runners to develop
-                # Target: Lift avg win from $0.09 to $0.20+, improving payoff ratio from 0.51 to 1.15+
-                if self.cfg.risk.dynamic_profit_enabled and profit >= 0.200:
+                # --- Dynamic Profit Takes (skipped in V3 swing mode where peak trailing @ +$0.90*stake governs) ---
+                if (not use_v3_swing) and self.cfg.risk.dynamic_profit_enabled and profit >= 0.200:
                     # Time-decay / stagnation: take profit after N bars in green ONLY if not actively making new highs
                     if tracker.bars_held >= self.cfg.risk.max_hold_bars_in_profit and profit < tracker.peak_profit * 0.90:
                         tracker.selling = True
@@ -1283,7 +1280,8 @@ class TradingBot:
                     self.store.set_kv("account_balance", f"{balance:,.2f} USD")
             cur_price = price if math.isfinite(price) else b_sig.price
 
-            if self.cfg.risk.cut_on_opposing_signal and book_type == "multiplier":
+            use_v3_swing = float(getattr(self.cfg.risk, "mult_trail_arm_frac", 0.0) or 0.0) > 0
+            if (not use_v3_swing) and self.cfg.risk.cut_on_opposing_signal and book_type == "multiplier":
                 for cid, tracker in list(self._active_trackers.items()):
                     if tracker.symbol == symbol and not tracker.selling and tracker.contract_type == "multiplier" and tracker.current_profit <= -0.150:
                         if (tracker.direction == "long" and b_sig.direction == "short") or (tracker.direction == "short" and b_sig.direction == "long"):
@@ -1645,18 +1643,12 @@ class TradingBot:
             max_win = float(tracker.max_payout or 0.0) - stake
             if max_win <= 0.15:
                 return False, "", ""
-            if time_left <= 120.0 and current_profit >= 0.85 * max_win:
+            # Only lock near-max ITM payouts right before expiry; PEAK RATCHET removed after -$18 Dec 16 bleed.
+            if time_left <= 60.0 and current_profit >= 0.90 * max_win:
                 return True, (
                     f"{ct.upper()} DEEP-ITM LOCK: Secured ${current_profit:+.2f} "
                     f"({current_profit/max_win*100:.0f}% of max +${max_win:.2f}, {int(time_left)}s left)"
                 ), "profit"
-            if time_left <= 180.0 and peak >= 0.78 * max_win:
-                floor = round(0.62 * max_win, 2)
-                if current_profit <= floor and current_profit >= 0.25 * max_win:
-                    return True, (
-                        f"{ct.upper()} PEAK RATCHET: Secured ${current_profit:+.2f} "
-                        f"from peak ${peak:+.2f} before late reversal"
-                    ), "profit"
         return False, "", ""
 
     def _evaluate_realtime_trade_ai(self, tracker: ActiveTradeTracker, current_profit: float,
@@ -1682,18 +1674,16 @@ class TradingBot:
         if tracker.contract_type != "multiplier":
             return self._evaluate_non_multiplier_exit(tracker, current_profit, float(now if now is not None else time.time()))
 
-        # -------------------------------------------------------------
-        # 0. BOOM/CRASH EARLY PROFIT HARVEST ($0.25 cap + tight $0.18 peak guard)
-        # -------------------------------------------------------------
-        if rc.dynamic_profit_enabled and tracker.symbol.startswith(("BOOM", "CRASH")):
-            if current_profit >= 0.250:
-                return True, (f"BOOM/CRASH EARLY HARVEST: Secured ${current_profit:+.2f} "
-                              f"(>= $0.25 target before spike)"), "profit"
-            if tracker.peak_profit >= 0.180 and current_profit >= 0.100:
-                tight_floor = round(tracker.peak_profit * 0.80, 2)
-                if current_profit <= tight_floor:
-                    return True, (f"BOOM/CRASH TIGHT LOCK: Secured ${current_profit:+.2f} "
-                                  f"(80% of peak ${tracker.peak_profit:+.2f})"), "profit"
+        stake = max(0.50, float(tracker.stake or 1.0))
+        v3_arm = float(getattr(rc, "mult_trail_arm_frac", 0.0) or 0.0)
+        if v3_arm > 0:
+            if rc.dynamic_profit_enabled and tracker.peak_profit >= v3_arm * stake and current_profit > 0:
+                lock_frac = float(getattr(rc, "mult_trail_lock_frac", 0.65) or 0.65)
+                floor = max(0.15 * stake, round(tracker.peak_profit * lock_frac, 2))
+                if current_profit <= floor:
+                    return True, (f"V3 SWING TRAIL LOCK: Secured ${current_profit:+.2f} "
+                                  f"(Floor ${floor:.2f} = {lock_frac*100:.0f}% of peak ${tracker.peak_profit:+.2f})"), "profit"
+            return False, "", ""
 
         # -------------------------------------------------------------
         # 1. ATR-SCALED R-MULTIPLE TRAILING LOCK (>= 2.0R trigger -> 70% peak lock)

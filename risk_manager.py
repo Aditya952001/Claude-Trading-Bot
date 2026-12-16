@@ -48,11 +48,11 @@ HARD_MAX_STAKE_PCT = 0.40
 # so normal drawdown noise does not sideline high-EV winners like Vanilla R_25/R_10).
 METHOD_BENCH_PROFILES: Dict[str, dict] = {
     "vanilla":       {"streak": 7, "cooldown_sec": 75 * 60, "soft_day": -5.5, "hard_day": -8.0, "roll_n": 25, "roll_ev": -0.12, "be_wr": 0.36},
-    "turbos":        {"streak": 6, "cooldown_sec": 60 * 60, "soft_day": -1.5, "hard_day": -2.5, "roll_n": 25, "roll_ev": -0.04, "be_wr": 0.48},
-    "multiplier":    {"streak": 5, "cooldown_sec": 45 * 60, "soft_day": -1.5, "hard_day": -2.5, "roll_n": 25, "roll_ev": -0.04, "be_wr": 0.42},
+    "turbos":        {"streak": 5, "cooldown_sec": 60 * 60, "soft_day": -3.0, "hard_day": -4.5, "roll_n": 25, "roll_ev": -0.04, "be_wr": 0.48},
+    "multiplier":    {"streak": 4, "cooldown_sec": 60 * 60, "soft_day": -3.0, "hard_day": -4.5, "roll_n": 20, "roll_ev": -0.05, "be_wr": 0.38},
     "touch_notouch": {"streak": 5, "cooldown_sec": 60 * 60, "soft_day": -4.5, "hard_day": -6.5, "roll_n": 30, "roll_ev": -0.08, "be_wr": 0.68},
     "higher_lower":  {"streak": 5, "cooldown_sec": 60 * 60, "soft_day": -4.0, "hard_day": -6.0, "roll_n": 30, "roll_ev": -0.09, "be_wr": 0.65},
-    "rise_fall":     {"streak": 5, "cooldown_sec": 60 * 60, "soft_day": -4.0, "hard_day": -6.0, "roll_n": 25, "roll_ev": -0.09, "be_wr": 0.53},
+    "rise_fall":     {"streak": 5, "cooldown_sec": 45 * 60, "soft_day": -4.5, "hard_day": -7.0, "roll_n": 30, "roll_ev": -0.06, "be_wr": 0.52},
     "accumulator":   {"streak": 5, "cooldown_sec": 60 * 60, "soft_day": -4.0, "hard_day": -6.0, "roll_n": 25, "roll_ev": -0.09, "be_wr": 0.58},
 }
 IST_TZ = timezone(timedelta(hours=5, minutes=30))
@@ -691,6 +691,37 @@ class RiskManager:
             )
             return RiskDecision(True, order=order)
 
+        sign = 1 if intent.direction == "long" else -1
+        sl_frac_fixed = float(getattr(self.cfg, "mult_sl_stake_frac", 0.0) or 0.0)
+        tp_frac_fixed = float(getattr(self.cfg, "mult_tp_stake_frac", 0.0) or 0.0)
+        if self.cfg.fixed_stake > 0 and sl_frac_fixed > 0:
+            max_stake = equity * self.max_stake_pct
+            if self.cfg.max_stake > 0:
+                max_stake = min(max_stake, self.cfg.max_stake)
+            stake = math.floor(min(self.cfg.fixed_stake, max_stake) * 100) / 100
+            if stake < self.cfg.min_stake:
+                return RiskDecision(False, reasons=[
+                    f"stake {stake:.2f} below minimum {self.cfg.min_stake}"])
+            eff_sl = min(self.cfg.max_stop_out_fraction, max(0.10, sl_frac_fixed))
+            eff_tp = max(eff_sl * 1.5, tp_frac_fixed or (eff_sl * self.cfg.reward_risk))
+            risk_amount = round(stake * eff_sl, 2)
+            tp_amount = round(stake * eff_tp, 2)
+            total_open = sum(p.risk_amount for p in self.open_positions.values()) + risk_amount
+            if total_open > self.max_open_risk * equity:
+                return RiskDecision(False, reasons=[
+                    f"total open risk {total_open:.2f} > cap {self.max_open_risk * equity:.2f}"])
+            mult_val = max(1, int(intent.multiplier))
+            order = ApprovedOrder(
+                symbol=intent.symbol, direction=intent.direction, stake=stake,
+                multiplier=intent.multiplier,
+                stop_loss_amount=risk_amount,
+                take_profit_amount=tp_amount,
+                risk_amount=risk_amount,
+                sl_price=intent.entry_price * (1.0 - sign * eff_sl / mult_val),
+                tp_price=intent.entry_price * (1.0 + sign * eff_tp / mult_val),
+            )
+            return RiskDecision(True, order=order)
+
         risk_amount = equity * self.max_risk * weight
         stop_dist = intent.atr * self.cfg.sl_atr_mult
         stop_pct = stop_dist / intent.entry_price
@@ -733,7 +764,6 @@ class RiskManager:
             return RiskDecision(False, reasons=[
                 f"total open risk {total_open:.2f} > cap {self.max_open_risk * equity:.2f}"])
 
-        sign = 1 if intent.direction == "long" else -1
         order = ApprovedOrder(
             symbol=intent.symbol, direction=intent.direction, stake=stake,
             multiplier=intent.multiplier,

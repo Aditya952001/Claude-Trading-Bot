@@ -112,13 +112,9 @@ def get_recent_logs(lines=45):
         return f"Error reading logs: {e}"
 
 BOOK_META = [
-    ("turbos", "🚀 Turbos", "30m EMA+ADX"),
-    ("rise_fall", "⚡ Rise / Fall", "5m CALL/PUT"),
-    ("multiplier", "🟣 Multiplier", "Drift / Forex"),
-    ("higher_lower", "🎯 Higher / Lower", "5m ITM Barrier"),
-    ("touch_notouch", "📍 Touch / No Touch", "5m Vol Regime"),
-    ("vanilla", "💎 Vanillas", "60m ATM Option"),
-    ("accumulator", "📈 Accumulators", "3% 15-Tick Cap"),
+    ("multiplier", "🟣 Multiplier", "15m/1h Real Markets"),
+    ("turbos", "🚀 Turbos", "30m R_25/1HZ10V/R_50"),
+    ("rise_fall", "⚡ Rise / Fall", "15m stpRNG Momentum"),
 ]
 
 
@@ -648,9 +644,9 @@ except ImportError:
                 return
 
             msg = ""
-            selected_tab = query.get("tab", ["turbos"])[0].lower()
+            selected_tab = query.get("tab", ["multiplier"])[0].lower()
             if selected_tab not in {k for k, _, _ in BOOK_META}:
-                selected_tab = "turbos"
+                selected_tab = "multiplier"
 
             self.send_response(200)
             self.send_header("Content-type", "text/html; charset=utf-8")
@@ -792,7 +788,7 @@ except ImportError:
                     </tr>
                     """
             else:
-                recent_rows = "<tr><td colspan='9' style='text-align:center;padding:24px;color:#94a3b8;'>⚡ No trades executed yet today. Monitoring 47 pairs on closed candles...</td></tr>"
+                recent_rows = f"<tr><td colspan='9' style='text-align:center;padding:24px;color:#94a3b8;'>⚡ No trades executed yet today. Monitoring {d.get('eligible_asset_count', 10)} curated V3 assets on closed candles...</td></tr>"
 
             # Mode Button Highlights
             arena_active = "active-mode" if active_mode == "arena" else ""
