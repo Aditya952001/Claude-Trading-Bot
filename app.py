@@ -603,12 +603,25 @@ except ImportError:
                 elif endpoint == "download_db":
                     db_path = "data/bot_memory.sqlite3"
                     if os.path.exists(db_path):
+                        import tempfile
+                        tmp_fd, tmp_bak = tempfile.mkstemp(suffix=".sqlite3")
+                        os.close(tmp_fd)
+                        try:
+                            src = sqlite3.connect(db_path, timeout=10.0)
+                            dst = sqlite3.connect(tmp_bak)
+                            src.backup(dst)
+                            dst.close()
+                            src.close()
+                            with open(tmp_bak, "rb") as f:
+                                payload = f.read()
+                        finally:
+                            if os.path.exists(tmp_bak):
+                                os.remove(tmp_bak)
                         self.send_response(200)
                         self.send_header("Content-type", "application/octet-stream")
                         self.send_header("Content-Disposition", 'attachment; filename="bot_memory_live.sqlite3"')
                         self.end_headers()
-                        with open(db_path, "rb") as f:
-                            self.wfile.write(f.read())
+                        self.wfile.write(payload)
                     else:
                         self.send_response(404)
                         self.end_headers()

@@ -140,6 +140,7 @@ class TradingBot:
                 self.store.set_kv("paused_pairs", json.dumps(sorted(PROFIT_PROFILE_PAUSED_PAIRS)))
                 for b in ALL_BOOK_TYPES:
                     self.store.set_kv(f"adaptive_bench:{b}", "{}")
+                self.store.set_kv("v2_epoch", str(time.time()))
                 self.store.set_kv("profit_profile_version", PROFIT_PROFILE_V2_VERSION)
         mult_slots = 200 if unbounded else 3
         rf_slots = 200 if unbounded else 3
@@ -1234,6 +1235,7 @@ class TradingBot:
             log.debug("[%s] Bar closed @ %.4f | Outside active trading hours (06:00–22:30 IST); skipping new entry scan", symbol, feed.last_price)
             return
 
+        price = feed.last_price
         # Settle mature virtual Shadow Probation trades first on closed candle data
         raw_df = feed.frame()
         if len(raw_df) > 0 and self._shadow_open:
@@ -1248,7 +1250,6 @@ class TradingBot:
         unrestricted = (mode is TradeMode.ARENA)
         weight = params.asset_class_weights.get(sc.asset_class.value, 1.0)
         balance = None
-        price = feed.last_price
         pending_pairs = []
 
         for book_type in self._active_books():

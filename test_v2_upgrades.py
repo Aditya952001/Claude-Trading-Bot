@@ -499,10 +499,150 @@ def test_dashboard_adaptive_badges():
     print("✓ Test 5 passed: Adaptive Cooldown, Day Bench, and Shadow Probation badges render cleanly in HTML!")
 
 
+def test_end_to_end_process_symbol_and_shadow_loop():
+    print("\n--- Test 6: End-to-End async _process_symbol + Shadow Open/Settle + v2_epoch Isolation ---")
+    import asyncio
+    from deriv_client import CandleFeed
+
+    with tempfile.TemporaryDirectory() as td:
+        dbp = os.path.join(td, "e2e.db")
+        bot = _make_bot(dbp)
+        bot.dry_run = False
+
+        # Mock async DerivClient methods for end-to-end order + POC update test
+        bought = []
+        sold = []
+        cid_gen = [50000]
+
+        class _MockSub:
+            pass
+
+        async def mock_get_balance():
+            return 7500.0
+
+        async def mock_buy(**kw):
+            cid_gen[0] += 1
+            bought.append((cid_gen[0], kw))
+            return {"contract_id": cid_gen[0], "buy_price": 1.0}
+
+        async def mock_sell(cid):
+            sold.append(cid)
+            return {"sold_for": 1.75}
+
+        async def mock_sub(cid, cb):
+            return _MockSub()
+
+        async def mock_unsub(sub):
+            return None
+
+        bot.client.get_balance = mock_get_balance
+        bot.client.buy_vanilla = mock_buy
+        bot.client.buy_turbo = mock_buy
+        bot.client.buy_higher_lower = mock_buy
+        bot.client.buy_rise_fall = mock_buy
+        bot.client.buy_touch_notouch = mock_buy
+        bot.client.buy_multiplier = mock_buy
+        bot.client.sell_contract = mock_sell
+        bot.client.subscribe_contract = mock_sub
+        bot.client.unsubscribe = mock_unsub
+
+        # 1. Insert 30 pre-V2 synced losing trades BEFORE v2_epoch -> MUST NOT bench R_25 on V2 boot!
+        v2_ep = float(bot.store.get_kv("v2_epoch") or time.time())
+        for i in range(30):
+            cid = 1000 + i
+            bot.store.log_open_trade(
+                contract_id=cid, symbol="R_25", asset_class="synced", direction="long",
+                entry_time=v2_ep - 3600 + i, entry_price=100.0, stake=1.0, multiplier=0,
+                risk_amount=1.0, contract_type="vanilla",
+            )
+            bot.store.log_close_trade(cid, 99.0, -1.0, exit_time=v2_ep - 3500 + i)
+
+        # Build live CandleFeed for R_25 & JD50 and run _process_symbol cleanly
+        df = _dummy_df(220)
+        sc_r25 = SymbolConfig(
+            "R_25", next(s.asset_class for s in bot.cfg.symbols if s.symbol == "R_25"), 200,
+            supports_multiplier=True, supports_rise_fall=True, supports_turbos=True,
+            supports_vanilla=True, supports_higher_lower=True, supports_touch_notouch=True,
+        )
+        feed_r25 = CandleFeed("R_25", 60)
+        bars = [
+            {"epoch": int(ts.timestamp()), "open": float(r["open"]), "high": float(r["high"]),
+             "low": float(r["low"]), "close": float(r["close"])}
+            for ts, r in df.iterrows()
+        ]
+        feed_r25._load_history(bars + [bars[-1]])
+        feed_r25.last_price = float(df["close"].iloc[-1])
+        bot.symbols["R_25"] = sc_r25
+        bot.feeds["R_25"] = feed_r25
+
+        # Also put another book in SHADOW probation on R_25 to force both live AND Shadow execution in _process_symbol!
+        ist_day = datetime.now(timezone(timedelta(hours=5, minutes=30))).strftime("%Y-%m-%d")
+        bot.store.set_kv("adaptive_bench:vanilla", json.dumps({
+            "R_25": {"mode": "shadow", "day": ist_day, "until": 0.0, "shadow_since": time.time() - 600, "reason": "test_shadow"}
+        }))
+
+        # Force deterministic passing indicators for vanilla (adx=21, atrp=0.40) by monkeypatching strategy.evaluate once
+        orig_eval = bot.strategy.evaluate
+        from strategy_engine import Signal
+
+        def mock_eval(sym, ac, frame, params, contract_type="rise_fall", unrestricted=False):
+            if contract_type == "vanilla":
+                return Signal(
+                    symbol=sym, asset_class=ac, direction="long", score=4.5, confidence=0.8,
+                    regime="trend", price=float(frame["close"].iloc[-1]), atr=2.0,
+                    bar_time=frame.index[-1], indicators={"adx": 21.0, "atr_pctile": 0.40},
+                    components={c: 1 for c in COMPONENTS}, duration=15, duration_unit="m",
+                )
+            if contract_type == "turbos":
+                return Signal(
+                    symbol=sym, asset_class=ac, direction="long", score=4.5, confidence=0.8,
+                    regime="trend", price=float(frame["close"].iloc[-1]), atr=2.0,
+                    bar_time=frame.index[-1], indicators={"adx": 21.0, "atr_pctile": 0.40},
+                    components={c: 1 for c in COMPONENTS}, duration=30, duration_unit="m",
+                )
+            return None
+
+        bot.strategy.evaluate = mock_eval
+
+        async def run_scenario():
+            # Pass 1: Opens Turbos LIVE (even with 30 pre-V2 losses!) AND opens Vanilla SHADOW!
+            await bot._process_symbol("R_25")
+            assert len(bought) >= 1, f"Expected LIVE Turbos order despite pre-V2 synced losses! bought={bought}"
+            assert ("vanilla", "R_25") in bot._shadow_open, "Expected Vanilla R_25 to open virtual Shadow trade!"
+
+            # Advance shadow expiry to past and run Pass 2 (MUST settle Shadow #1 cleanly without UnboundLocalError!)
+            bot._shadow_open[("vanilla", "R_25")]["expiry_ts"] = time.time() - 10.0
+            await bot._process_symbol("R_25")
+            sh_rows = bot.store.get_shadow_trades("vanilla", "R_25", since_ts=0.0, limit=5)
+            assert len(sh_rows) == 1, f"Expected 1 settled shadow trade in DB, got {sh_rows}"
+            assert ("vanilla", "R_25") in bot._shadow_open  # fresh signal on this bar opened Shadow #2!
+
+            # Pass 3: Send live POC ticks to Early-Close the open LIVE Turbos contract via is_valid_to_sell == 1!
+            live_cid = bought[0][0]
+            await bot._on_contract_update(live_cid, {
+                "proposal_open_contract": {
+                    "contract_id": live_cid, "entry_tick": 1500.0, "profit": 0.50,
+                    "bid_price": 1.50, "is_valid_to_sell": 1, "date_expiry": time.time() + 1200,
+                }
+            })
+            await bot._on_contract_update(live_cid, {
+                "proposal_open_contract": {
+                    "contract_id": live_cid, "entry_tick": 1500.0, "profit": 0.32,
+                    "bid_price": 1.32, "is_valid_to_sell": 1, "date_expiry": time.time() + 1190,
+                }
+            })
+            assert live_cid in sold, f"Expected Early-Close sell_contract for live Turbos peak pullback! sold={sold}"
+
+        asyncio.run(run_scenario())
+        bot.strategy.evaluate = orig_eval
+    print("✓ Test 6 passed: Full async _process_symbol + Shadow open/settle + pre-V2 isolation + Early Close verified!")
+
+
 if __name__ == "__main__":
     test_v2_strategy_filters()
     test_year_2126_clamp_and_selflearner_v2()
     test_adaptive_3tier_auto_bench_and_shadow_recovery()
     test_deriv_early_close_engine()
     test_dashboard_adaptive_badges()
-    print("\n🎉 ALL 5 V2 UPGRADE TEST SUITES PASSED 100%!")
+    test_end_to_end_process_symbol_and_shadow_loop()
+    print("\n🎉 ALL 6 V2 UPGRADE TEST SUITES PASSED 100%!")

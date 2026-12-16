@@ -33,7 +33,7 @@ def get_session_reset_epoch() -> float:
     return max(SESSION_RESET_EPOCH, env_ep)
 
 
-PROFIT_PROFILE_V2_VERSION: str = "profit_profile_v2_20261215"
+PROFIT_PROFILE_V2_VERSION: str = "profit_profile_v2_20261216"
 
 # Walk-forward verified V2 (34k pre+post release trades): chronic losing pairs seeded into SQLite paused_pairs
 # once per profile version; every pair stays visible and toggleable via dashboard Enable/Pause.

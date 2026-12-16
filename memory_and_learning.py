@@ -376,13 +376,15 @@ class MemoryStore:
             "last_exit_ts": float(rows[0]["exit_time"] or 0.0),
         }
 
-    def get_pair_rolling_stats(self, contract_type: str, symbol: str, limit: int = 30) -> dict:
-        """Rolling multi-day sample statistics (mean EV, std, t-stat) for adaptive probation."""
+    def get_pair_rolling_stats(self, contract_type: str, symbol: str,
+                               limit: int = 30, min_entry_ts: float = 0.0) -> dict:
+        """Rolling sample statistics (mean EV, std, t-stat) scoped after min_entry_ts (V2 cutoff / recovery)."""
         with self._lock:
             rows = self._db.execute(
-                "SELECT pnl FROM trades WHERE contract_type=? AND symbol=? AND status='closed' AND pnl IS NOT NULL "
+                "SELECT pnl FROM trades WHERE contract_type=? AND symbol=? AND status='closed' "
+                "AND pnl IS NOT NULL AND entry_time >= ? "
                 "ORDER BY COALESCE(exit_time, entry_time) DESC LIMIT ?",
-                (contract_type, symbol, int(limit)),
+                (contract_type, symbol, float(min_entry_ts or 0.0), int(limit)),
             ).fetchall()
         n = len(rows)
         if not n:

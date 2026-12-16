@@ -356,7 +356,14 @@ class RiskManager:
 
         # 4. Trigger checks (hard_day also escalates from in-flight losses settling during cooldown)
         if auto_update and rec.get("mode") in ("active", "cooldown") and getattr(self.cfg, "adaptive_bench_enabled", True):
-            stats = self._query_symbol_stats(symbol, ctype, float(rec.get("min_entry_ts") or 0.0))
+            v2_epoch = 0.0
+            if self.store and hasattr(self.store, "get_kv"):
+                try:
+                    v2_epoch = float(self.store.get_kv("v2_epoch") or 0.0)
+                except Exception:
+                    v2_epoch = 0.0
+            eff_min_ts = max(float(rec.get("min_entry_ts") or 0.0), v2_epoch)
+            stats = self._query_symbol_stats(symbol, ctype, eff_min_ts)
             consec_l = int(stats.get("consecutive_losses", 0) or 0)
             net_pnl = float(stats.get("net_pnl", 0.0) or 0.0)
             if stats.get("trades", 0) >= 3 and net_pnl <= prof["hard_day"]:
@@ -379,7 +386,10 @@ class RiskManager:
                         rec["reason"] = f"{consec_l}L streak / PnL ${net_pnl:.2f}"
                     dirty = True
                 elif (now - float(rec.get("last_promote_ts") or 0.0) >= 6 * 3600) and self.store and hasattr(self.store, "get_pair_rolling_stats"):
-                    roll = self.store.get_pair_rolling_stats(ctype, symbol, limit=prof["roll_n"])
+                    try:
+                        roll = self.store.get_pair_rolling_stats(ctype, symbol, limit=prof["roll_n"], min_entry_ts=eff_min_ts)
+                    except TypeError:
+                        roll = self.store.get_pair_rolling_stats(ctype, symbol, limit=prof["roll_n"])
                     if roll["n"] >= prof["roll_n"] and roll["avg_pnl"] <= prof["roll_ev"] and roll["t_stat"] <= -1.65:
                         rec["mode"] = "shadow"
                         rec["shadow_since"] = now
