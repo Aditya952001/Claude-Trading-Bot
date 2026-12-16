@@ -32,7 +32,7 @@ def get_session_reset_epoch() -> float:
     return max(SESSION_RESET_EPOCH, env_ep)
 
 
-PROFIT_PROFILE_V2_VERSION: str = "profit_profile_v3_20261216"
+PROFIT_PROFILE_V2_VERSION: str = "profit_profile_v3_all7_20261216"
 PROFIT_PROFILE_V3_VERSION: str = PROFIT_PROFILE_V2_VERSION
 
 # V3 removes all losing instruments and books outright rather than carrying 50 paused pairs;
@@ -70,11 +70,7 @@ ALL_BOOK_TYPES: Tuple[str, ...] = (
     "accumulator",
 )
 
-V3_ACTIVE_BOOKS: Tuple[str, ...] = (
-    "multiplier",
-    "turbos",
-    "rise_fall",
-)
+V3_ACTIVE_BOOKS: Tuple[str, ...] = ALL_BOOK_TYPES
 
 
 # ----------------------------------------------------------------------------
@@ -116,10 +112,10 @@ class SymbolConfig:
     supports_accumulator: bool = True
 
 
-# NOTE: V3 restricts live trading strictly to the 10 curated symbols and 3 proven
-# positive-expectancy strategies validated across 35d real-market OHLC & 4d live fills.
+# NOTE: V3 All-7 Portfolio — runs ALL 7 trading methods concurrently, each gated
+# strictly to its backtest-verified & 11-day W1->W2 proven assets and IST killzones.
 DEFAULT_SYMBOLS: Tuple[SymbolConfig, ...] = (
-    # Pillar 1: Real-Market Multipliers (15m / 1h Trend Pullback & Donchian Breakout)
+    # Real Macro Multipliers (15m / 1h FX+Gold 16-24 IST & Crypto 06-12/16-22 IST)
     SymbolConfig("cryBTCUSD", AssetClass.CRYPTO, multiplier=200, granularity=3600,
                  supports_multiplier=True, supports_rise_fall=False, supports_turbos=False,
                  supports_vanilla=False, supports_higher_lower=False, supports_touch_notouch=False, supports_accumulator=False),
@@ -138,20 +134,31 @@ DEFAULT_SYMBOLS: Tuple[SymbolConfig, ...] = (
     SymbolConfig("frxUSDCHF", AssetClass.FOREX, multiplier=300, granularity=900,
                  supports_multiplier=True, supports_rise_fall=False, supports_turbos=False,
                  supports_vanilla=False, supports_higher_lower=False, supports_touch_notouch=False, supports_accumulator=False),
-    # Pillar 2: Verified 30m Turbos Edge (R_25, 1HZ10V, R_50)
+    # Verified Synthetic Multi-Method Specialists (1m streams -> targeted per-method eligibility)
     SymbolConfig("R_25", AssetClass.SYNTHETIC, multiplier=200, granularity=60,
                  supports_multiplier=False, supports_rise_fall=False, supports_turbos=True,
-                 supports_vanilla=False, supports_higher_lower=False, supports_touch_notouch=False, supports_accumulator=False),
+                 supports_vanilla=True, supports_higher_lower=False, supports_touch_notouch=True, supports_accumulator=False),
     SymbolConfig("1HZ10V", AssetClass.SYNTHETIC, multiplier=400, granularity=60,
                  supports_multiplier=False, supports_rise_fall=False, supports_turbos=True,
-                 supports_vanilla=False, supports_higher_lower=False, supports_touch_notouch=False, supports_accumulator=False),
+                 supports_vanilla=False, supports_higher_lower=True, supports_touch_notouch=True, supports_accumulator=False),
     SymbolConfig("R_50", AssetClass.SYNTHETIC, multiplier=200, granularity=60,
                  supports_multiplier=False, supports_rise_fall=False, supports_turbos=True,
                  supports_vanilla=False, supports_higher_lower=False, supports_touch_notouch=False, supports_accumulator=False),
-    # Pillar 3: Verified 15m Step Index Momentum Rise/Fall (+0.95 payout)
     SymbolConfig("stpRNG", AssetClass.SYNTHETIC, multiplier=100, granularity=60,
                  supports_multiplier=False, supports_rise_fall=True, supports_turbos=False,
                  supports_vanilla=False, supports_higher_lower=False, supports_touch_notouch=False, supports_accumulator=False),
+    SymbolConfig("R_10", AssetClass.SYNTHETIC, multiplier=400, granularity=60,
+                 supports_multiplier=False, supports_rise_fall=False, supports_turbos=False,
+                 supports_vanilla=True, supports_higher_lower=True, supports_touch_notouch=False, supports_accumulator=False),
+    SymbolConfig("1HZ75V", AssetClass.SYNTHETIC, multiplier=100, granularity=60,
+                 supports_multiplier=False, supports_rise_fall=False, supports_turbos=False,
+                 supports_vanilla=False, supports_higher_lower=True, supports_touch_notouch=False, supports_accumulator=False),
+    SymbolConfig("1HZ100V", AssetClass.SYNTHETIC, multiplier=100, granularity=60,
+                 supports_multiplier=False, supports_rise_fall=False, supports_turbos=False,
+                 supports_vanilla=False, supports_higher_lower=False, supports_touch_notouch=True, supports_accumulator=False),
+    SymbolConfig("R_75", AssetClass.SYNTHETIC, multiplier=100, granularity=60,
+                 supports_multiplier=False, supports_rise_fall=False, supports_turbos=False,
+                 supports_vanilla=False, supports_higher_lower=False, supports_touch_notouch=False, supports_accumulator=True),
 )
 
 

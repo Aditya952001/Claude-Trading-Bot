@@ -397,6 +397,17 @@ _MULT_V3_SETUP: Dict[str, str] = {
     "FRXUSDCHF": "pullback",
 }
 _TURBOS_V3_ALLOWED = frozenset({"R_25", "1HZ10V", "R_50"})
+_VANILLA_V3_ALLOWED = frozenset({"R_25", "R_10"})
+_HL_V3_ALLOWED = frozenset({"1HZ75V", "1HZ10V", "R_10"})
+_TNT_V3_ALLOWED = frozenset({"1HZ100V", "1HZ10V", "R_25"})
+_ACCU_V3_ALLOWED = frozenset({"R_75"})
+
+
+def _ist_dt(ts: pd.Timestamp) -> pd.Timestamp:
+    """Convert candle timestamp cleanly to Asia/Kolkata for session killzone checks."""
+    if getattr(ts, "tzinfo", None) is None:
+        return ts.tz_localize("UTC").tz_convert("Asia/Kolkata")
+    return ts.tz_convert("Asia/Kolkata")
 
 
 # ----------------------------------------------------------------------------
@@ -475,16 +486,40 @@ class StrategyEngine:
     def _evaluate_trend_option(self, df: pd.DataFrame, symbol: str, asset_class: str,
                                contract_type: str, adx_min: float = 18.0,
                                unrestricted: bool = False) -> Optional[Signal]:
-        """EMA alignment + walk-forward verified ADX/ATR/expiry windows for Turbos & Vanillas."""
-        if unrestricted and contract_type == "turbos" and symbol.upper() not in _TURBOS_V3_ALLOWED:
-            return self._rej(symbol, "turbos_v3_curated_only")
+        """EMA alignment + backtested IST killzone, ADX & ATR gates for Turbos & Vanillas."""
+        sym_u = symbol.upper()
         last = df.iloc[-1]
         ts = df.index[-1]
+        hr_ist = _ist_dt(ts).hour
         adx = float(last["adx"])
         atrp = float(last.get("atr_pctile", 0.50))
         ef, es, et = float(last["ema_fast"]), float(last["ema_slow"]), float(last["ema_trend"])
         if not all(map(np.isfinite, (adx, atrp, ef, es, et, float(last["atr"])))) or float(last["atr"]) <= 0:
             return self._rej(symbol, f"{contract_type}_nan")
+
+        if unrestricted and contract_type == "turbos":
+            if sym_u not in _TURBOS_V3_ALLOWED:
+                return self._rej(symbol, "turbos_v3_curated_only")
+            if (6 <= hr_ist < 9) or (15 <= hr_ist < 18):
+                return self._rej(symbol, "turbos_dead_zone")
+        if unrestricted and contract_type == "vanilla":
+            if sym_u not in _VANILLA_V3_ALLOWED:
+                return self._rej(symbol, "vanilla_v3_curated_only")
+            if adx < 16.0 or adx > 26.0:
+                return self._rej(symbol, "vanilla_adx_band")
+            in_ny_overlap = (18 <= hr_ist < 21)
+            if sym_u == "R_10" and not in_ny_overlap:
+                return self._rej(symbol, "vanilla_r10_ny_only")
+            if sym_u == "R_25" and not (in_ny_overlap or hr_ist < 9 or atrp >= 0.75):
+                return self._rej(symbol, "vanilla_r25_window")
+            if not (ef > es > et):
+                return self._rej(symbol, "vanilla_long_only")
+            conf = min(0.95, 0.65 + (adx - 16.0) / 60.0)
+            return self._make_option_signal(
+                symbol, asset_class, last, ts, "long", 4.5, conf, "trend",
+                15, "m", f"VANILLA 15m NY/Vol CALL (IST={hr_ist:02d}, ADX={adx:.1f})",
+            )
+
         if adx <= adx_min:
             return self._rej(symbol, f"{contract_type}_adx")
         if unrestricted:
@@ -492,8 +527,6 @@ class StrategyEngine:
                 return self._rej(symbol, f"{contract_type}_low_atr")
             if 0.55 < atrp <= 0.80:
                 return self._rej(symbol, f"{contract_type}_atr_chop_band")
-            if contract_type == "vanilla" and adx > 25.0:
-                return self._rej(symbol, "vanilla_adx_high")
             if contract_type == "turbos" and adx > 24.0:
                 return self._rej(symbol, "turbos_adx_high")
         if ef > es > et:
@@ -502,11 +535,7 @@ class StrategyEngine:
             d_str, score = "short", -4.5
         else:
             return self._rej(symbol, f"{contract_type}_ema")
-        if contract_type == "turbos":
-            dur = 30 if unrestricted else (5 if (adx >= 34 or atrp >= 0.70) else (10 if adx >= 26 else (15 if adx >= 21 else 30)))
-        else:
-            # 15m ATM Vanilla improves EV 16x over 5m/10m across 1,627 live trades
-            dur = 15 if unrestricted else (5 if (adx >= 32 or atrp >= 0.70) else (10 if adx >= 23 else 15))
+        dur = 30 if (contract_type == "turbos" and unrestricted) else (15 if contract_type == "vanilla" else (5 if (adx >= 34 or atrp >= 0.70) else (10 if adx >= 26 else (15 if adx >= 21 else 30))))
         conf = min(0.95, 0.65 + (adx - adx_min) / 60.0)
         return self._make_option_signal(
             symbol, asset_class, last, ts, d_str, score, conf, "trend",
@@ -523,9 +552,14 @@ class StrategyEngine:
             return self._rej(symbol, "mult_warmup")
         last, prev = df.iloc[-1], df.iloc[-2]
         ts = df.index[-1]
+        ist_ts = _ist_dt(ts)
         if asset_class in ("forex", "commodities") or sym_u.startswith("FRX"):
-            utc_ts = ts.tz_convert("UTC") if getattr(ts, "tzinfo", None) is not None else ts
-            if utc_ts.weekday() >= 5 or not (7 <= utc_ts.hour < 20):
+            # Verified Expert FX/Gold Killzone: Weekdays 16:00-24:00 IST (PF 2.89, 67.6% WR, 5/5 green wks)
+            if ist_ts.weekday() >= 5 or not (16 <= ist_ts.hour <= 23):
+                return self._rej(symbol, "mult_session")
+        else:
+            # Verified Crypto Killzones: 06:00-12:00 & 16:00-22:00 IST (PF 1.59, 6/6 consecutive green wks)
+            if not ((6 <= ist_ts.hour < 12) or (16 <= ist_ts.hour < 22)):
                 return self._rej(symbol, "mult_session")
 
         adx = float(last["adx"])
@@ -587,7 +621,12 @@ class StrategyEngine:
                                params: StrategyParams,
                                duration_limits: Optional[Tuple[int, int]],
                                unrestricted: bool = False) -> Optional[Signal]:
-        """Higher/Lower ITM barrier setup gated to calm ADX<25 & ATR%<0.45 with 2-3m expiry."""
+        """Higher/Lower ITM LONG-only barrier gated to calm 1HZ75V, 1HZ10V (18-24 IST) & R_10."""
+        sym_u = symbol.upper()
+        if unrestricted and sym_u not in _HL_V3_ALLOWED:
+            return self._rej(symbol, "hl_v3_curated_only")
+        if unrestricted and sym_u == "1HZ10V" and not (18 <= _ist_dt(df.index[-1]).hour <= 23):
+            return self._rej(symbol, "hl_1hz10v_evening_only")
         sig = self._decide(df, len(df) - 1, symbol, asset_class, params, "higher_lower", duration_limits, unrestricted=unrestricted)
         if not sig:
             return None
@@ -612,14 +651,25 @@ class StrategyEngine:
 
     def _evaluate_touch_notouch(self, df: pd.DataFrame, symbol: str, asset_class: str,
                                 unrestricted: bool = False) -> Optional[Signal]:
-        """Volatility-expansion ONETOUCH setup (short NOTOUCH disabled in profit profile due to -$22.15 bleed)."""
+        """Killzone-gated ONETOUCH for 1HZ100V (00-09/18-24 IST), 1HZ10V (00-09 IST), and R_25 (ADX<20)."""
+        sym_u = symbol.upper()
         last = df.iloc[-1]
         ts = df.index[-1]
+        hr_ist = _ist_dt(ts).hour
         atr = float(last["atr"])
         atrp = float(last["atr_pctile"])
         adx = float(last.get("adx", 20.0))
         if not np.isfinite(atr) or atr <= 0 or not np.isfinite(atrp):
             return self._rej(symbol, "tnt_nan")
+        if unrestricted:
+            if sym_u not in _TNT_V3_ALLOWED:
+                return self._rej(symbol, "tnt_v3_curated_only")
+            if sym_u == "1HZ10V" and not (hr_ist < 9):
+                return self._rej(symbol, "tnt_1hz10v_night_only")
+            if sym_u == "1HZ100V" and not (hr_ist < 9 or 18 <= hr_ist <= 23):
+                return self._rej(symbol, "tnt_1hz100v_killzone_only")
+            if sym_u == "R_25" and adx >= 20.0:
+                return self._rej(symbol, "tnt_r25_low_adx_only")
         hi_th = 0.60 if unrestricted else 0.75
         lo_th = 0.25
         off = max(0.02, round(atr * 0.50, 2))
@@ -655,9 +705,11 @@ class StrategyEngine:
 
     def _evaluate_accumulator(self, df: pd.DataFrame, symbol: str, asset_class: str,
                               unrestricted: bool = False) -> Optional[Signal]:
-        """Enter Accumulators strictly in compressed low-ADX range (ADX < 18, ATR% <= 0.45; PF 1.94 verified)."""
+        """Enter Accumulators strictly on calm-regime R_75 (ADX<18, ATR%<=0.35, 09-18 IST or weekend)."""
+        sym_u = symbol.upper()
         last = df.iloc[-1]
         ts = df.index[-1]
+        ist_ts = _ist_dt(ts)
         atr = float(last["atr"])
         atrp = float(last["atr_pctile"])
         adx = float(last.get("adx", 20.0))
@@ -665,17 +717,22 @@ class StrategyEngine:
         rng = float(last["high"]) - float(last["low"])
         if not all(map(np.isfinite, (atr, atrp, adx, pb))) or atr <= 0:
             return self._rej(symbol, "accu_nan")
+        if unrestricted:
+            if sym_u not in _ACCU_V3_ALLOWED:
+                return self._rej(symbol, "accu_v3_r75_only")
+            if not ((9 <= ist_ts.hour < 18) or ist_ts.weekday() >= 5):
+                return self._rej(symbol, "accu_session")
         max_adx = 18.0 if unrestricted else 25.0
         if adx >= max_adx or not (0.20 <= pb <= 0.80):
             return self._rej(symbol, "accu_trend_extreme")
-        max_atrp = 0.45 if unrestricted else 0.40
+        max_atrp = 0.35 if unrestricted else 0.40
         max_rng = 1.2
         if atrp > max_atrp or rng > max_rng * atr:
             return self._rej(symbol, "accu_high_vol")
-        ticks_target = 20 if atrp < 0.25 else 16
+        ticks_target = 20 if atrp < 0.25 else 15
         return self._make_option_signal(
             symbol, asset_class, last, ts, "long", 3.8, 0.70, "range",
-            ticks_target, "t", f"ACCU {ticks_target}t calm (atrp={atrp:.2f}, adx={adx:.1f})", contract_variant="ACCU",
+            ticks_target, "t", f"ACCU R_75 {ticks_target}t calm (atrp={atrp:.2f}, adx={adx:.1f})", contract_variant="ACCU",
         )
 
     def evaluate_forex(self, symbol: str, asset_class: str, candles: pd.DataFrame,

@@ -115,6 +115,10 @@ BOOK_META = [
     ("multiplier", "🟣 Multiplier", "15m/1h Real Markets"),
     ("turbos", "🚀 Turbos", "30m R_25/1HZ10V/R_50"),
     ("rise_fall", "⚡ Rise / Fall", "15m stpRNG Momentum"),
+    ("vanilla", "💎 Vanillas", "15m NY/Vol R_25/R_10"),
+    ("touch_notouch", "📍 Touch / No Touch", "Killzone 1HZ100V/10V/R25"),
+    ("higher_lower", "🎯 Higher / Lower", "3m Calm LONG"),
+    ("accumulator", "📈 Accumulators", "Calm 3% R_75"),
 ]
 
 

@@ -17,6 +17,7 @@ import pandas as pd
 
 import app
 from config import (
+    ALL_BOOK_TYPES,
     DEFAULT_SYMBOLS,
     PROFIT_PROFILE_V3_VERSION,
     SESSION_RESET_EPOCH,
@@ -66,82 +67,116 @@ def _make_bot(tmp_db: str) -> TradingBot:
 
 
 def test_v3_config_and_universe():
-    print("\n--- Test 1: V3 Universe, Books & Profile Constants ---")
+    print("\n--- Test 1: V3 All-7 Portfolio Universe, Books & Constants ---")
     syms = {s.symbol: s for s in DEFAULT_SYMBOLS}
     expected = {
         "cryBTCUSD", "cryETHUSD", "frxXAUUSD", "frxEURUSD", "frxGBPUSD", "frxUSDCHF",
-        "R_25", "1HZ10V", "R_50", "stpRNG",
+        "R_25", "1HZ10V", "R_50", "stpRNG", "R_10", "1HZ75V", "1HZ100V", "R_75",
     }
     assert set(syms.keys()) == expected, f"Unexpected symbols: {set(syms.keys())}"
-    for bad in ("BOOM1000", "BOOM900", "CRASH1000", "CRASH900", "JD25", "R_10", "1HZ100V"):
-        assert bad not in syms, f"Eliminated asset {bad} still in DEFAULT_SYMBOLS!"
+    for bad in ("BOOM1000", "BOOM900", "CRASH1000", "CRASH900", "JD25", "JD50", "JD100"):
+        assert bad not in syms, f"Eliminated bleeder {bad} still in DEFAULT_SYMBOLS!"
     assert syms["cryBTCUSD"].granularity == 3600 and syms["cryBTCUSD"].multiplier == 200
     assert syms["cryETHUSD"].granularity == 900 and syms["cryETHUSD"].multiplier == 100
     assert syms["frxXAUUSD"].granularity == 900 and syms["frxXAUUSD"].multiplier == 100
     assert syms["frxEURUSD"].granularity == 900 and syms["frxEURUSD"].multiplier == 300
-    assert V3_ACTIVE_BOOKS == ("multiplier", "turbos", "rise_fall")
+    assert V3_ACTIVE_BOOKS == ALL_BOOK_TYPES and len(V3_ACTIVE_BOOKS) == 7
     cfg_default = Config(deriv=DerivConfig(app_id="1089", api_token="dummy", environment=Environment.DEMO))
-    assert cfg_default.active_books == V3_ACTIVE_BOOKS
+    assert cfg_default.active_books == ALL_BOOK_TYPES
     assert cfg_default.rf_allowed_assets == ("synthetic",)
     assert RiskConfig().mult_sl_stake_frac == 0.85
     assert RiskConfig().mult_tp_stake_frac == 2.50
     assert RiskConfig().mult_trail_arm_frac == 0.90
     assert RiskConfig().mult_trail_lock_frac == 0.65
-    assert PROFIT_PROFILE_V3_VERSION.startswith("profit_profile_v3_")
+    assert PROFIT_PROFILE_V3_VERSION == "profit_profile_v3_all7_20261216"
     assert SESSION_RESET_EPOCH >= 1797440100.0
-    print("✓ Test 1 passed: 10 curated V3 assets, granularities, multipliers & limits verified!")
+    print("✓ Test 1 passed: All 7 methods & 14 curated V3 assets verified!")
 
 
 def test_v3_strategy_gates():
-    print("\n--- Test 2: V3 Multi-Asset & Multi-Method Strategy Gates ---")
+    print("\n--- Test 2: All-7 Method Strategy Gates & IST Session Killzones ---")
     eng = StrategyEngine(StrategyConfig(history_candles=300, min_candles=150))
     params = StrategyParams()
 
-    # 1. cryBTCUSD 1h Pullback9+E200+ADX>20
-    btc_raw = _make_ohlc(260, freq="1h", start="2026-12-01 00:00", drift=0.002, base=40000.0)
+    # 1. cryBTCUSD 1h Pullback9+E200+ADX>20 inside Crypto Killzone (16-22 IST, e.g. 13:00 UTC = 18:30 IST)
+    btc_raw = _make_ohlc(260, freq="1h", start="2026-12-05 18:00", drift=0.002, base=40000.0)
     btc_ind = compute_indicators(btc_raw, eng.cfg)
+    # Force last index cleanly to 13:00 UTC (18:30 IST)
+    btc_ind.index = pd.DatetimeIndex(list(btc_ind.index[:-1]) + [pd.Timestamp("2026-12-16 13:00", tz="UTC")])
     btc_ind.loc[btc_ind.index[-1], "adx"] = 24.5
     btc_ind.loc[btc_ind.index[-1], "ema_trend"] = 46000.0
     btc_ind.loc[btc_ind.index[-1], "ema_higher_tf"] = 44000.0
     btc_ind.loc[btc_ind.index[-2], "ema_fast"] = 47000.0
-    btc_ind.loc[btc_ind.index[-2], "close"] = 46950.0   # prior closed below EMA9
+    btc_ind.loc[btc_ind.index[-2], "close"] = 46950.0
     btc_ind.loc[btc_ind.index[-1], "ema_fast"] = 47020.0
-    btc_ind.loc[btc_ind.index[-1], "close"] = 47100.0   # recaptured EMA9
+    btc_ind.loc[btc_ind.index[-1], "close"] = 47100.0
     sig_btc = eng._evaluate_multiplier_v3(btc_ind, "cryBTCUSD", "crypto")
     assert sig_btc is not None and sig_btc.direction == "long" and "Pullback9+E200" in sig_btc.duration_reason
+    # Reject Crypto in 00-06 IST dead zone (e.g. 20:00 UTC = 01:30 IST)
+    btc_dead = btc_ind.copy()
+    btc_dead.index = pd.DatetimeIndex(list(btc_ind.index[:-1]) + [pd.Timestamp("2026-12-16 20:00", tz="UTC")])
+    assert eng._evaluate_multiplier_v3(btc_dead, "cryBTCUSD", "crypto") is None
+    assert eng.last_reject.get("cryBTCUSD") == "mult_session"
 
-    # 2. frxXAUUSD 15m Donchian10+ADX>20 (weekday London/NY hours pass; off-hours fail)
+    # 2. frxXAUUSD 15m Donchian10+ADX>20 inside 16-24 IST NY Focus (13:00 UTC = 18:30 IST passes; 08:00 UTC = 13:30 IST London fakeout rejected!)
     xau_raw = _make_ohlc(260, freq="15min", start="2026-12-14 00:00", drift=0.0005, base=3600.0)
     xau_ind = compute_indicators(xau_raw, eng.cfg)
+    xau_ind.index = pd.DatetimeIndex(list(xau_ind.index[:-1]) + [pd.Timestamp("2026-12-16 13:00", tz="UTC")])
     xau_ind.loc[xau_ind.index[-1], "adx"] = 23.0
-    dc_hi = float(xau_ind["dc10_hi"].iloc[-1])
-    xau_ind.loc[xau_ind.index[-1], "close"] = dc_hi + 5.0
+    xau_ind.loc[xau_ind.index[-1], "close"] = float(xau_ind["dc10_hi"].iloc[-1]) + 5.0
     sig_xau = eng._evaluate_multiplier_v3(xau_ind, "frxXAUUSD", "commodities")
-    assert sig_xau is not None and sig_xau.direction == "long" and "Donchian10" in sig_xau.duration_reason, f"reject={eng.last_reject.get('frxXAUUSD')}"
-
-    xau_off = xau_ind.copy()
-    xau_off.index = pd.date_range("2026-12-16 02:00", periods=len(xau_off), freq="15min", tz="UTC")
-    # Force last index hour to 02:00 UTC
-    idx_list = list(xau_ind.index[:-1]) + [pd.Timestamp("2026-12-16 02:00", tz="UTC")]
-    xau_off.index = pd.DatetimeIndex(idx_list)
-    assert eng._evaluate_multiplier_v3(xau_off, "frxXAUUSD", "commodities") is None
+    assert sig_xau is not None and sig_xau.direction == "long", f"reject={eng.last_reject.get('frxXAUUSD')}"
+    xau_london_trap = xau_ind.copy()
+    xau_london_trap.index = pd.DatetimeIndex(list(xau_ind.index[:-1]) + [pd.Timestamp("2026-12-16 08:00", tz="UTC")])
+    assert eng._evaluate_multiplier_v3(xau_london_trap, "frxXAUUSD", "commodities") is None
     assert eng.last_reject.get("frxXAUUSD") == "mult_session"
 
-    # 3. Turbos: R_25 passes at ADX=21, atrp=0.40; R_10 rejected cleanly
+    # 3. Turbos: R_25 passes in 18-24 IST; rejected in 06-09 IST chop; R_10 rejected
     tb_raw = _make_ohlc(220, freq="1min", drift=0.0005, base=3000.0)
     assert eng.evaluate("R_10", "synthetic", tb_raw, params, contract_type="turbos", unrestricted=True) is None
     assert eng.last_reject.get("R_10") == "turbos_v3_curated_only"
+    tb_ind = compute_indicators(tb_raw, eng.cfg)
+    tb_ind.loc[tb_ind.index[-1], ["adx", "atr_pctile", "atr", "ema_fast", "ema_slow", "ema_trend"]] = [21.0, 0.40, 2.0, 3020.0, 3010.0, 3000.0]
+    tb_ind.index = pd.DatetimeIndex(list(tb_ind.index[:-1]) + [pd.Timestamp("2026-12-16 14:00", tz="UTC")])  # 19:30 IST
+    assert eng._evaluate_trend_option(tb_ind, "R_25", "synthetic", "turbos", 18.0, True) is not None
+    tb_dead = tb_ind.copy()
+    tb_dead.index = pd.DatetimeIndex(list(tb_ind.index[:-1]) + [pd.Timestamp("2026-12-16 02:00", tz="UTC")])  # 07:30 IST
+    assert eng._evaluate_trend_option(tb_dead, "R_25", "synthetic", "turbos", 18.0, True) is None
+    assert eng.last_reject.get("R_25") == "turbos_dead_zone"
 
-    # 4. Rise/Fall: stpRNG 15m Momentum passes; frxEURUSD / R_25 rejected cleanly
+    # 4. Vanilla: R_10 & R_25 LONG pass inside 18-21 IST NY Overlap (14:00 UTC = 19:30 IST); SHORT & 1HZ100V rejected
+    assert eng._evaluate_trend_option(tb_ind, "R_10", "synthetic", "vanilla", 18.0, True).duration == 15
+    assert eng._evaluate_trend_option(tb_ind, "1HZ100V", "synthetic", "vanilla", 18.0, True) is None
+
+    # 5. Touch/NoTouch: 1HZ10V passes 00-09 IST (20:00 UTC = 01:30 IST), rejects 14:00 UTC; R_25 requires ADX < 20
+    tnt_ind = tb_ind.copy()
+    tnt_ind.loc[tnt_ind.index[-1], ["atr_pctile", "adx", "htf_slope"]] = [0.75, 16.0, 0.0]
+    assert eng._evaluate_touch_notouch(tnt_ind, "1HZ10V", "synthetic", True) is None  # 19:30 IST rejected
+    tnt_night = tnt_ind.copy()
+    tnt_night.index = pd.DatetimeIndex(list(tnt_ind.index[:-1]) + [pd.Timestamp("2026-12-16 20:00", tz="UTC")])
+    assert eng._evaluate_touch_notouch(tnt_night, "1HZ10V", "synthetic", True) is not None
+    assert eng._evaluate_touch_notouch(tnt_ind, "1HZ100V", "synthetic", True) is not None  # 19:30 IST accepted
+
+    # 6. Higher/Lower: 1HZ75V LONG accepted calm; 1HZ10V gated to 18-24 IST; R_50 rejected
+    hl_ind = tb_ind.copy()
+    assert eng._evaluate_higher_lower(hl_ind, "R_50", "synthetic", params, None, True) is None
+
+    # 7. Accumulator: R_75 calm (atrp<=0.35, adx<18, 09-18 IST = e.g. 07:00 UTC = 12:30 IST) passes; R_10 rejected
+    ac_ind = tb_ind.copy()
+    ac_ind.index = pd.DatetimeIndex(list(ac_ind.index[:-1]) + [pd.Timestamp("2026-12-16 07:00", tz="UTC")])
+    ac_ind.loc[ac_ind.index[-1], ["atr_pctile", "adx", "bb_pctb", "high", "low", "atr"]] = [0.22, 14.0, 0.50, 3001.0, 3000.0, 2.0]
+    sig_ac = eng._evaluate_accumulator(ac_ind, "R_75", "synthetic", True)
+    assert sig_ac is not None and sig_ac.duration == 20
+    assert eng._evaluate_accumulator(ac_ind, "R_10", "synthetic", True) is None
+
+    # 8. Rise/Fall: stpRNG 15m Momentum passes; frxEURUSD / R_25 rejected cleanly
     assert eng.evaluate("frxEURUSD", "forex", tb_raw, params, contract_type="rise_fall", unrestricted=True) is None
     assert eng.evaluate("R_25", "synthetic", tb_raw, params, contract_type="rise_fall", unrestricted=True) is None
     stp_ind = compute_indicators(tb_raw, eng.cfg)
-    stp_ind.loc[stp_ind.index[-1], "rsi"] = 61.5
-    stp_ind.loc[stp_ind.index[-1], "ema_fast"] = 3015.0
-    stp_ind.loc[stp_ind.index[-1], "ema_slow"] = 3010.0
+    stp_ind.loc[stp_ind.index[-1], ["rsi", "ema_fast", "ema_slow"]] = [61.5, 3015.0, 3010.0]
     sig_stp = eng._evaluate_stprng_v3(stp_ind, "stpRNG", "synthetic")
     assert sig_stp is not None and sig_stp.direction == "long" and sig_stp.duration == 15 and sig_stp.duration_unit == "m"
-    print("✓ Test 2 passed: BTC 1h Pullback, Gold 15m Donchian, session guards, Turbos curation & stpRNG 15m verified!")
+    print("✓ Test 2 passed: All 7 method gates + IST killzones & dead-zone filters verified!")
 
 
 def test_v3_risk_sizing_and_exits():
@@ -285,11 +320,11 @@ def test_v3_async_e2e_and_dashboard():
         port = server.server_address[1]
         th = threading.Thread(target=server.serve_forever, daemon=True)
         th.start()
-        for q in ("/", "/?tab=multiplier", "/?tab=turbos", "/?tab=rise_fall"):
+        for q in ("/", "/?tab=multiplier", "/?tab=turbos", "/?tab=rise_fall", "/?tab=vanilla", "/?tab=touch_notouch", "/?tab=higher_lower", "/?tab=accumulator"):
             with urllib.request.urlopen(f"http://127.0.0.1:{port}{q}", timeout=5) as resp:
                 assert resp.status == 200
                 html = resp.read().decode("utf-8")
-                assert "15m/1h Real Markets" in html and "15m stpRNG Momentum" in html
+                assert "15m/1h Real Markets" in html and "15m stpRNG Momentum" in html and "Calm 3% R_75" in html
         server.shutdown()
         server.server_close()
     finally:

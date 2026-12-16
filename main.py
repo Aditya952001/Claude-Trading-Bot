@@ -599,7 +599,7 @@ class TradingBot:
                             rp = await self.client.request({
                                 "proposal": 1, "amount": round(stake, 2), "basis": "stake",
                                 "contract_type": "VANILLALONGCALL", "currency": self.cfg.deriv.currency,
-                                "underlying_symbol": sc.symbol, "duration": 60, "duration_unit": "m",
+                                "underlying_symbol": sc.symbol, "duration": 15, "duration_unit": "m",
                                 "barrier": bar_str,
                             })
                         except DerivAPIError as exc:
@@ -609,7 +609,7 @@ class TradingBot:
                                 rp = await self.client.request({
                                     "proposal": 1, "amount": round(stake, 2), "basis": "stake",
                                     "contract_type": "VANILLALONGCALL", "currency": self.cfg.deriv.currency,
-                                    "underlying_symbol": sc.symbol, "duration": 60, "duration_unit": "m",
+                                    "underlying_symbol": sc.symbol, "duration": 15, "duration_unit": "m",
                                     "barrier": bar_str,
                                 })
                             else:
@@ -617,21 +617,21 @@ class TradingBot:
                         has_vanilla = True
                         self._pair_meta[("vanilla", sc.symbol)] = {"barrier": bar_str}
                         self._arena_capabilities["vanilla"][sc.symbol] = _cap_rec(
-                            sc.symbol, sc.asset_class.value, True, "", f"Dyn 5-15m ATM ({bar_str})"
+                            sc.symbol, sc.asset_class.value, True, "", f"15m NY/Vol LONG ({bar_str})"
                         )
                     except Exception as exc:
                         if isinstance(exc, DerivAPIError) and exc.code == "RateLimit":
                             has_vanilla = True
                             self._pair_meta[("vanilla", sc.symbol)] = {"barrier": "+0.00"}
                             self._arena_capabilities["vanilla"][sc.symbol] = _cap_rec(
-                                sc.symbol, sc.asset_class.value, True, "", "Dyn 5-15m ATM (auto)"
+                                sc.symbol, sc.asset_class.value, True, "", "15m NY/Vol LONG (auto)"
                             )
                         else:
                             self._arena_capabilities["vanilla"][sc.symbol] = _cap_rec(
                                 sc.symbol, sc.asset_class.value, False, str(exc)[:48]
                             )
                 else:
-                    self._arena_capabilities["vanilla"][sc.symbol] = _cap_rec(sc.symbol, sc.asset_class.value, False, "v3_disabled")
+                    self._arena_capabilities["vanilla"][sc.symbol] = _cap_rec(sc.symbol, sc.asset_class.value, False, "v3_excluded")
 
                 # 5. Higher/Lower
                 hl_contracts = [c for c in avail if c.get("contract_category") == "higherlower"]
@@ -641,8 +641,8 @@ class TradingBot:
                 )
                 self._arena_capabilities["higher_lower"][sc.symbol] = _cap_rec(
                     sc.symbol, sc.asset_class.value, has_hl,
-                    "" if has_hl else "v3_disabled",
-                    "5m ITM barrier" if has_hl else "",
+                    "" if has_hl else "v3_excluded",
+                    "2-3m Calm ITM LONG" if has_hl else "",
                 )
 
                 # 6. Touch/No Touch
@@ -653,8 +653,8 @@ class TradingBot:
                 )
                 self._arena_capabilities["touch_notouch"][sc.symbol] = _cap_rec(
                     sc.symbol, sc.asset_class.value, has_tnt,
-                    "" if has_tnt else "v3_disabled",
-                    "5m TOUCH/NOTOUCH" if has_tnt else "",
+                    "" if has_tnt else "v3_excluded",
+                    "Killzone ONETOUCH" if has_tnt else "",
                 )
 
                 # 7. Accumulator
@@ -669,20 +669,20 @@ class TradingBot:
                         })
                         has_accu = True
                         self._arena_capabilities["accumulator"][sc.symbol] = _cap_rec(
-                            sc.symbol, sc.asset_class.value, True, "", "3% growth • 15t target"
+                            sc.symbol, sc.asset_class.value, True, "", "3% Calm • 15-20t ($0.80 TP)"
                         )
                     except Exception as exc:
                         if isinstance(exc, DerivAPIError) and exc.code == "RateLimit":
                             has_accu = True
                             self._arena_capabilities["accumulator"][sc.symbol] = _cap_rec(
-                                sc.symbol, sc.asset_class.value, True, "", "3% growth • 16t/20t"
+                                sc.symbol, sc.asset_class.value, True, "", "3% Calm • 15-20t"
                             )
                         else:
                             self._arena_capabilities["accumulator"][sc.symbol] = _cap_rec(
                                 sc.symbol, sc.asset_class.value, False, str(exc)[:48]
                             )
                 else:
-                    self._arena_capabilities["accumulator"][sc.symbol] = _cap_rec(sc.symbol, sc.asset_class.value, False, "v3_disabled")
+                    self._arena_capabilities["accumulator"][sc.symbol] = _cap_rec(sc.symbol, sc.asset_class.value, False, "v3_excluded")
 
                 any_ok = (
                     (("multiplier" in active_books) and has_mult)
@@ -1482,7 +1482,7 @@ class TradingBot:
             )
         if ct == "accumulator":
             return await self.client.buy_accumulator(
-                symbol=o.symbol, stake=o.stake, growth_rate=0.03, take_profit=0.85,
+                symbol=o.symbol, stake=o.stake, growth_rate=0.03, take_profit=round(0.80 * o.stake, 2),
             )
         raise ValueError(f"Unsupported contract type: {ct}")
 
