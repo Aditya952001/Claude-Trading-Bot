@@ -665,17 +665,17 @@ class TradingBot:
                         await self.client.request({
                             "proposal": 1, "amount": round(stake, 2), "basis": "stake",
                             "contract_type": "ACCU", "currency": self.cfg.deriv.currency,
-                            "underlying_symbol": sc.symbol, "growth_rate": 0.03,
+                            "underlying_symbol": sc.symbol, "growth_rate": 0.02,
                         })
                         has_accu = True
                         self._arena_capabilities["accumulator"][sc.symbol] = _cap_rec(
-                            sc.symbol, sc.asset_class.value, True, "", "3% Calm • 15-20t ($0.80 TP)"
+                            sc.symbol, sc.asset_class.value, True, "", "2% Calm • 20t ($0.80 TP)"
                         )
                     except Exception as exc:
                         if isinstance(exc, DerivAPIError) and exc.code == "RateLimit":
                             has_accu = True
                             self._arena_capabilities["accumulator"][sc.symbol] = _cap_rec(
-                                sc.symbol, sc.asset_class.value, True, "", "3% Calm • 15-20t"
+                                sc.symbol, sc.asset_class.value, True, "", "2% Calm • 20t"
                             )
                         else:
                             self._arena_capabilities["accumulator"][sc.symbol] = _cap_rec(
@@ -1482,7 +1482,7 @@ class TradingBot:
             )
         if ct == "accumulator":
             return await self.client.buy_accumulator(
-                symbol=o.symbol, stake=o.stake, growth_rate=0.03, take_profit=round(0.80 * o.stake, 2),
+                symbol=o.symbol, stake=o.stake, growth_rate=0.02, take_profit=round(0.80 * o.stake, 2),
             )
         raise ValueError(f"Unsupported contract type: {ct}")
 
@@ -1614,15 +1614,15 @@ class TradingBot:
         peak = float(tracker.peak_profit or 0.0)
 
         if ct == "vanilla":
-            if peak >= 0.85 * stake:
-                floor = max(0.40 * stake, round(peak * 0.72, 2))
+            if peak >= 1.60 * stake:
+                floor = max(0.80 * stake, round(peak * 0.65, 2))
                 if current_profit <= floor:
                     return True, (
                         f"VANILLA PEAK TRAIL: Locked ${current_profit:+.2f} "
-                        f"(72% of peak ${peak:+.2f}, bid=${tracker.bid_price:.2f})"
+                        f"(65% of peak ${peak:+.2f}, bid=${tracker.bid_price:.2f})"
                     ), "profit"
-            if time_left <= 180.0 and peak >= 0.65 * stake and current_profit >= 0.35 * stake:
-                if current_profit <= round(peak * 0.75, 2):
+            if time_left <= 150.0 and peak >= 0.70 * stake and current_profit >= 0.35 * stake:
+                if current_profit <= round(peak * 0.70, 2):
                     return True, (
                         f"VANILLA LATE DECAY SHIELD: Secured ${current_profit:+.2f} "
                         f"with {int(time_left)}s left (peak ${peak:+.2f})"
@@ -1643,8 +1643,14 @@ class TradingBot:
             max_win = float(tracker.max_payout or 0.0) - stake
             if max_win <= 0.15:
                 return False, "", ""
-            # Only lock near-max ITM payouts right before expiry; PEAK RATCHET removed after -$18 Dec 16 bleed.
-            if time_left <= 60.0 and current_profit >= 0.90 * max_win:
+            elapsed = max(0.0, now - float(tracker.entry_time or now))
+            if elapsed < 30.0:
+                return False, "", ""
+            # Higher/Lower (-0.40 ATR) secures >= 85% max win once <= 120s left (after initial 30s settles);
+            # Rise/Fall guards deep-ITM payouts inside final 60s without premature ratcheting.
+            win_pct = 0.85 if ct == "higher_lower" else 0.90
+            time_cap = 120.0 if ct == "higher_lower" else 60.0
+            if time_left <= time_cap and current_profit >= win_pct * max_win:
                 return True, (
                     f"{ct.upper()} DEEP-ITM LOCK: Secured ${current_profit:+.2f} "
                     f"({current_profit/max_win*100:.0f}% of max +${max_win:.2f}, {int(time_left)}s left)"
@@ -1661,18 +1667,21 @@ class TradingBot:
         if tracker.selling:
             return False, "", ""
 
-        # Always capture live profit extremes on EVERY contract type (unlocks loss_post_mortems telemetry)
+        now_ts = float(now if now is not None else time.time())
+        elapsed_sec = max(0.0, now_ts - float(tracker.entry_time or now_ts))
+        # Guard peak_profit/min_profit against Deriv initial pre-settlement POC spikes (<8s on non-multipliers)
         tracker.current_profit = current_profit
-        if current_profit > tracker.peak_profit:
-            tracker.peak_profit = current_profit
-        if current_profit < tracker.min_profit:
-            tracker.min_profit = current_profit
+        if tracker.contract_type == "multiplier" or elapsed_sec >= 8.0:
+            if current_profit > tracker.peak_profit:
+                tracker.peak_profit = current_profit
+            if current_profit < tracker.min_profit:
+                tracker.min_profit = current_profit
         tracker.recent_profits.append(current_profit)
         if len(tracker.recent_profits) > 8:
             tracker.recent_profits.pop(0)
 
         if tracker.contract_type != "multiplier":
-            return self._evaluate_non_multiplier_exit(tracker, current_profit, float(now if now is not None else time.time()))
+            return self._evaluate_non_multiplier_exit(tracker, current_profit, now_ts)
 
         stake = max(0.50, float(tracker.stake or 1.0))
         v3_arm = float(getattr(rc, "mult_trail_arm_frac", 0.0) or 0.0)

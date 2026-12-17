@@ -112,13 +112,13 @@ def get_recent_logs(lines=45):
         return f"Error reading logs: {e}"
 
 BOOK_META = [
-    ("multiplier", "🟣 Multiplier", "15m/1h Real Markets"),
-    ("turbos", "🚀 Turbos", "30m R_25/1HZ10V/R_50"),
-    ("rise_fall", "⚡ Rise / Fall", "15m stpRNG Momentum"),
-    ("vanilla", "💎 Vanillas", "15m NY/Vol R_25/R_10"),
-    ("touch_notouch", "📍 Touch / No Touch", "Killzone 1HZ100V/10V/R25"),
-    ("higher_lower", "🎯 Higher / Lower", "3m Calm LONG"),
-    ("accumulator", "📈 Accumulators", "Calm 3% R_75"),
+    ("multiplier", "🟣 Multiplier", "15m/1h Real Markets ($1)"),
+    ("turbos", "🚀 Turbos", "30m R_25 / R_50"),
+    ("rise_fall", "⚡ Rise / Fall", "15m stpRNG ADX>=18"),
+    ("vanilla", "💎 Vanillas", "15m Killzone R_25"),
+    ("touch_notouch", "📍 Touch / No Touch", "LONG 1HZ100V/10V + R_25"),
+    ("higher_lower", "🎯 Higher / Lower", "3m Calm R_10 LONG"),
+    ("accumulator", "📈 Accumulators", "Calm 2% R_75"),
 ]
 
 

@@ -32,7 +32,7 @@ def get_session_reset_epoch() -> float:
     return max(SESSION_RESET_EPOCH, env_ep)
 
 
-PROFIT_PROFILE_V2_VERSION: str = "profit_profile_v3_all7_20261216"
+PROFIT_PROFILE_V2_VERSION: str = "profit_profile_v4_20261217"
 PROFIT_PROFILE_V3_VERSION: str = PROFIT_PROFILE_V2_VERSION
 
 # V3 removes all losing instruments and books outright rather than carrying 50 paused pairs;
@@ -112,8 +112,8 @@ class SymbolConfig:
     supports_accumulator: bool = True
 
 
-# NOTE: V3 All-7 Portfolio — runs ALL 7 trading methods concurrently, each gated
-# strictly to its backtest-verified & 11-day W1->W2 proven assets and IST killzones.
+# NOTE: V4 All-7 Portfolio — keeps Multiplier at $1 fixed stake, adds USDJPY/AUDUSD,
+# drops 1HZ75V, restricts HL to R_10, Turbos to R_25/R_50, Vanilla to R_25, and R_75 Accu to 2%.
 DEFAULT_SYMBOLS: Tuple[SymbolConfig, ...] = (
     # Real Macro Multipliers (15m / 1h FX+Gold 16-24 IST & Crypto 06-12/16-22 IST)
     SymbolConfig("cryBTCUSD", AssetClass.CRYPTO, multiplier=200, granularity=3600,
@@ -134,13 +134,19 @@ DEFAULT_SYMBOLS: Tuple[SymbolConfig, ...] = (
     SymbolConfig("frxUSDCHF", AssetClass.FOREX, multiplier=300, granularity=900,
                  supports_multiplier=True, supports_rise_fall=False, supports_turbos=False,
                  supports_vanilla=False, supports_higher_lower=False, supports_touch_notouch=False, supports_accumulator=False),
+    SymbolConfig("frxUSDJPY", AssetClass.FOREX, multiplier=300, granularity=900,
+                 supports_multiplier=True, supports_rise_fall=False, supports_turbos=False,
+                 supports_vanilla=False, supports_higher_lower=False, supports_touch_notouch=False, supports_accumulator=False),
+    SymbolConfig("frxAUDUSD", AssetClass.FOREX, multiplier=300, granularity=900,
+                 supports_multiplier=True, supports_rise_fall=False, supports_turbos=False,
+                 supports_vanilla=False, supports_higher_lower=False, supports_touch_notouch=False, supports_accumulator=False),
     # Verified Synthetic Multi-Method Specialists (1m streams -> targeted per-method eligibility)
     SymbolConfig("R_25", AssetClass.SYNTHETIC, multiplier=200, granularity=60,
                  supports_multiplier=False, supports_rise_fall=False, supports_turbos=True,
                  supports_vanilla=True, supports_higher_lower=False, supports_touch_notouch=True, supports_accumulator=False),
     SymbolConfig("1HZ10V", AssetClass.SYNTHETIC, multiplier=400, granularity=60,
-                 supports_multiplier=False, supports_rise_fall=False, supports_turbos=True,
-                 supports_vanilla=False, supports_higher_lower=True, supports_touch_notouch=True, supports_accumulator=False),
+                 supports_multiplier=False, supports_rise_fall=False, supports_turbos=False,
+                 supports_vanilla=False, supports_higher_lower=False, supports_touch_notouch=True, supports_accumulator=False),
     SymbolConfig("R_50", AssetClass.SYNTHETIC, multiplier=200, granularity=60,
                  supports_multiplier=False, supports_rise_fall=False, supports_turbos=True,
                  supports_vanilla=False, supports_higher_lower=False, supports_touch_notouch=False, supports_accumulator=False),
@@ -148,9 +154,6 @@ DEFAULT_SYMBOLS: Tuple[SymbolConfig, ...] = (
                  supports_multiplier=False, supports_rise_fall=True, supports_turbos=False,
                  supports_vanilla=False, supports_higher_lower=False, supports_touch_notouch=False, supports_accumulator=False),
     SymbolConfig("R_10", AssetClass.SYNTHETIC, multiplier=400, granularity=60,
-                 supports_multiplier=False, supports_rise_fall=False, supports_turbos=False,
-                 supports_vanilla=True, supports_higher_lower=True, supports_touch_notouch=False, supports_accumulator=False),
-    SymbolConfig("1HZ75V", AssetClass.SYNTHETIC, multiplier=100, granularity=60,
                  supports_multiplier=False, supports_rise_fall=False, supports_turbos=False,
                  supports_vanilla=False, supports_higher_lower=True, supports_touch_notouch=False, supports_accumulator=False),
     SymbolConfig("1HZ100V", AssetClass.SYNTHETIC, multiplier=100, granularity=60,
@@ -233,7 +236,7 @@ class RiskConfig:
     mult_trail_trigger_r: float = 2.0        # Wait for 2.0R before arming ATR trailing lock
     mult_sl_stake_frac: float = 0.85         # V3 real-market Multiplier SL = 0.85 * stake
     mult_tp_stake_frac: float = 2.50         # V3 real-market Multiplier TP = 2.50 * stake
-    mult_trail_arm_frac: float = 0.90        # V3 real-market Multiplier trail arm = +0.90 * stake
+    mult_trail_arm_frac: float = 0.85        # V4 real-market Multiplier trail arm = +0.85 * stake (was 0.90)
     mult_trail_lock_frac: float = 0.65       # V3 real-market Multiplier trail floor = 65% of peak
     early_close_enabled: bool = True         # Deriv pre-expiry resale (is_valid_to_sell) for Turbos/RF DEEP-ITM
     adaptive_bench_enabled: bool = True      # Method-aware 3-tier intraday + Shadow recovery Auto-Bench
