@@ -113,11 +113,11 @@ def get_recent_logs(lines=45):
 
 BOOK_META = [
     ("multiplier", "🟣 Multiplier", "15m/1h Real Markets ($1)"),
-    ("turbos", "🚀 Turbos", "30m R_25 / R_50"),
-    ("rise_fall", "⚡ Rise / Fall", "15m stpRNG ADX>=18"),
-    ("vanilla", "💎 Vanillas", "15m Killzone R_25"),
-    ("touch_notouch", "📍 Touch / No Touch", "LONG 1HZ100V/10V + R_25"),
-    ("higher_lower", "🎯 Higher / Lower", "3m Calm R_10 LONG"),
+    ("turbos", "🚀 Turbos", "30m R_50 / R_25 (ADX<=21)"),
+    ("rise_fall", "⚡ Rise / Fall", "15m stpRNG (Excl 09-18)"),
+    ("vanilla", "💎 Vanillas", "15m 06-09/18-21 R_25"),
+    ("touch_notouch", "📍 Touch / No Touch", "5m R_25 / 1HZ10V (>=1.4x)"),
+    ("higher_lower", "🎯 Higher / Lower", "3m Calm R_10 (ADX<21)"),
     ("accumulator", "📈 Accumulators", "Calm 2% R_75"),
 ]
 

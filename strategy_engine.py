@@ -401,7 +401,7 @@ _MULT_V3_SETUP: Dict[str, str] = {
 _TURBOS_V3_ALLOWED = frozenset({"R_25", "R_50"})
 _VANILLA_V3_ALLOWED = frozenset({"R_25"})
 _HL_V3_ALLOWED = frozenset({"R_10"})
-_TNT_V3_ALLOWED = frozenset({"1HZ100V", "1HZ10V", "R_25"})
+_TNT_V3_ALLOWED = frozenset({"1HZ10V", "R_25"})
 _ACCU_V3_ALLOWED = frozenset({"R_75"})
 
 
@@ -502,18 +502,22 @@ class StrategyEngine:
         if unrestricted and contract_type == "turbos":
             if sym_u not in _TURBOS_V3_ALLOWED:
                 return self._rej(symbol, "turbos_v3_curated_only")
-            if (hr_ist < 3) or (6 <= hr_ist < 9) or (15 <= hr_ist < 18):
+            if (hr_ist < 3) or (6 <= hr_ist < 9) or (15 <= hr_ist < 18) or (21 <= hr_ist < 24):
                 return self._rej(symbol, "turbos_dead_zone")
         if unrestricted and contract_type == "vanilla":
             if sym_u not in _VANILLA_V3_ALLOWED:
                 return self._rej(symbol, "vanilla_v3_curated_only")
             if adx < 16.0 or adx > 26.0:
                 return self._rej(symbol, "vanilla_adx_band")
-            # Strictly R_25 03-09 & 18-21 IST (+$43.8 in 12d DB vs -$40.2 outside; drop atrp chop bypass & R_10)
-            if not ((3 <= hr_ist < 9) or (18 <= hr_ist < 21)):
+            # Strictly R_25 06-09 & 18-21 IST (+$9.80 71h / +$2.85 7d OHLC) + anti-overextension guard
+            if not ((6 <= hr_ist < 9) or (18 <= hr_ist < 21)):
                 return self._rej(symbol, "vanilla_r25_window")
             if not (ef > es > et):
                 return self._rej(symbol, "vanilla_long_only")
+            rsi_v = float(last.get("rsi", 50.0))
+            ext_z = float(last.get("ext_trend_z", 0.0) or 0.0)
+            if not (np.isfinite(rsi_v) and np.isfinite(ext_z)) or rsi_v >= 64.0 or ext_z >= 1.40:
+                return self._rej(symbol, "vanilla_overextended")
             conf = min(0.95, 0.65 + (adx - 16.0) / 60.0)
             return self._make_option_signal(
                 symbol, asset_class, last, ts, "long", 4.5, conf, "trend",
@@ -527,8 +531,10 @@ class StrategyEngine:
                 return self._rej(symbol, f"{contract_type}_low_atr")
             if 0.55 < atrp <= 0.80:
                 return self._rej(symbol, f"{contract_type}_atr_chop_band")
-            if contract_type == "turbos" and adx > 24.0:
-                return self._rej(symbol, "turbos_adx_high")
+            if contract_type == "turbos":
+                max_tb_adx = 21.0 if sym_u == "R_25" else 24.0
+                if adx > max_tb_adx:
+                    return self._rej(symbol, "turbos_adx_high")
         if ef > es > et:
             d_str, score = "long", 4.5
         elif ef < es < et:
@@ -598,11 +604,11 @@ class StrategyEngine:
         )
 
     def _evaluate_stprng_v3(self, df: pd.DataFrame, symbol: str, asset_class: str) -> Optional[Signal]:
-        """V4 Step Index 15m Momentum Continuation (ADX>=18, RSI 58/42 + EMA9/21, excl 00-03 & 15-18 IST)."""
+        """V5 Step Index 15m Momentum Continuation (ADX>=18, RSI 58/42 + EMA9/21, excl 00-03 & 09-18 IST)."""
         last = df.iloc[-1]
         ts = df.index[-1]
         hr_ist = _ist_dt(ts).hour
-        if (hr_ist < 3) or (15 <= hr_ist < 18):
+        if (hr_ist < 3) or (9 <= hr_ist < 18):
             return self._rej(symbol, "stprng_v4_dead_zone")
         rsi = float(last["rsi"])
         adx = float(last.get("adx", 0.0))
@@ -638,7 +644,7 @@ class StrategyEngine:
             return self._rej(symbol, "hl_short_disabled")
         adx = float(sig.indicators.get("adx", 25.0))
         atrp = float(sig.indicators.get("atr_pctile", 0.50))
-        if unrestricted and (adx >= 25.0 or atrp >= 0.45):
+        if unrestricted and (adx >= 21.0 or atrp >= 0.35):
             return self._rej(symbol, "hl_high_vol_trend")
         off = max(0.01, round(sig.atr * 0.40, 2))
         bar_str = f"-{off:.2f}" if sig.direction == "long" else f"+{off:.2f}"
@@ -655,7 +661,7 @@ class StrategyEngine:
 
     def _evaluate_touch_notouch(self, df: pd.DataFrame, symbol: str, asset_class: str,
                                 unrestricted: bool = False) -> Optional[Signal]:
-        """Killzone-gated ONETOUCH for 1HZ100V (00-09/18-24 IST), 1HZ10V (00-09 IST), and R_25 (ADX<20)."""
+        """Killzone-gated 5m ONETOUCH for R_25 (0.75*ATR, ADX<20) and 1HZ10V (0.55*ATR LONG, 00-09 IST)."""
         sym_u = symbol.upper()
         last = df.iloc[-1]
         ts = df.index[-1]
@@ -670,18 +676,17 @@ class StrategyEngine:
                 return self._rej(symbol, "tnt_v3_curated_only")
             if sym_u == "1HZ10V" and not (hr_ist < 9):
                 return self._rej(symbol, "tnt_1hz10v_night_only")
-            if sym_u == "1HZ100V" and not (hr_ist < 9 or 18 <= hr_ist <= 23):
-                return self._rej(symbol, "tnt_1hz100v_killzone_only")
             if sym_u == "R_25" and adx >= 20.0:
                 return self._rej(symbol, "tnt_r25_low_adx_only")
         hi_th = 0.60 if unrestricted else 0.75
         lo_th = 0.25
-        off = max(0.02, round(atr * 0.50, 2))
+        atr_mult = (0.75 if sym_u == "R_25" else 0.55) if unrestricted else 0.50
+        off = max(0.02, round(atr * atr_mult, 2))
         if atrp >= hi_th:
             variant = "ONETOUCH"
             direction = "long" if float(last["close"]) >= float(last["ema_fast"]) else "short"
             if unrestricted:
-                if sym_u in ("1HZ100V", "1HZ10V") and direction != "long":
+                if sym_u == "1HZ10V" and direction != "long":
                     return self._rej(symbol, "tnt_short_disabled")
                 if sym_u == "R_25" and (hr_ist < 3 or (direction == "short" and 15 <= hr_ist < 18)):
                     return self._rej(symbol, "tnt_r25_dead_zone")
@@ -696,10 +701,10 @@ class StrategyEngine:
                 if adx > 18.0 and htf_aligned:
                     return self._rej(symbol, "tnt_aligned_trend_chop")
             bar_str = f"+{off:.2f}" if direction == "long" else f"-{off:.2f}"
-            dur = 3 if (atrp >= 0.85 or adx >= 32) else (5 if atrp >= 0.72 else 8)
+            dur = 5 if unrestricted else (3 if (atrp >= 0.85 or adx >= 32) else (5 if atrp >= 0.72 else 8))
             return self._make_option_signal(
                 symbol, asset_class, last, ts, direction, 4.0, 0.72, "high_vol",
-                dur, "m", f"ONETOUCH {dur}m (atrp={atrp:.2f})", contract_variant=variant, barrier=bar_str,
+                dur, "m", f"ONETOUCH {dur}m ({atr_mult:.2f}x ATR, atrp={atrp:.2f})", contract_variant=variant, barrier=bar_str,
             )
         if (not unrestricted) and atrp <= lo_th:
             variant = "NOTOUCH"

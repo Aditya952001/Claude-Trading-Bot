@@ -86,6 +86,13 @@ def _safe_exit_ts(poc: dict, entry_time: float = 0.0) -> float:
     return now
 
 
+def _is_fx_weekend_closed(now_ts: Optional[float] = None) -> bool:
+    """Return True during Deriv Forex/Gold weekend market closure (Fri 21:40 UTC -> Sun 21:55 UTC)."""
+    dt = datetime.fromtimestamp(float(now_ts if now_ts is not None else time.time()), tz=timezone.utc)
+    wd, hm = dt.weekday(), (dt.hour, dt.minute)
+    return (wd == 4 and hm >= (21, 40)) or (wd == 5) or (wd == 6 and hm < (21, 55))
+
+
 def setup_logging(log_dir: str, level: str) -> None:
     import sys
     fmt = logging.Formatter("%(asctime)s %(levelname)-7s %(name)-14s %(message)s")
@@ -228,6 +235,8 @@ class TradingBot:
         self._last_bar_close_minute: int = -1
         self._last_candle_resync_time: float = time.time()
         self._last_feed_watchdog_time: float = time.time()
+        self._feed_backoff_until: Dict[str, float] = {}
+        self._weekend_flattened: bool = False
 
         self.symbols: Dict[str, SymbolConfig] = {}
         self.feeds: Dict[str, CandleFeed] = {}
@@ -1410,7 +1419,10 @@ class TradingBot:
                     }))
                 await self._track_contract(cid)
             except DerivAPIError as exc:
-                log.error("Order rejected by Deriv [%s %s]: %s", o.contract_type, o.symbol, exc)
+                if exc.code == "LowPayoutGuard":
+                    log.info("Order skipped by V5 payout guard [%s %s]: %s", o.contract_type, o.symbol, exc.message)
+                else:
+                    log.error("Order rejected by Deriv [%s %s]: %s", o.contract_type, o.symbol, exc)
             except Exception as exc:
                 log.error("Unexpected error opening %s order on %s: %s", o.contract_type, o.symbol, exc)
             finally:
@@ -1478,7 +1490,7 @@ class TradingBot:
             return await self.client.buy_touch_notouch(
                 symbol=o.symbol, contract_type=getattr(sig, "contract_variant", "") or "ONETOUCH",
                 stake=o.stake, duration=o.duration, duration_unit=o.duration_unit,
-                barrier=getattr(sig, "barrier", "") or "+0.50",
+                barrier=getattr(sig, "barrier", "") or "+0.50", min_payout_mult=1.40,
             )
         if ct == "accumulator":
             return await self.client.buy_accumulator(
@@ -2212,8 +2224,19 @@ class TradingBot:
                     self._last_audit_report_time = time.time()
                     await self._emit_engine_audit_report()
 
-                # Periodic broker reconciliation: sync recently settled broker trades every 60 seconds
-                if time.time() - getattr(self, "_last_broker_trade_sync", 0.0) >= 60.0:
+                # Weekend FX pre-close flatten (Fri >= 21:40 UTC): prevent leaving Forex/Gold open across weekend gaps
+                if not self.dry_run:
+                    if _is_fx_weekend_closed():
+                        if not self._weekend_flattened:
+                            self._weekend_flattened = True
+                            await self._flatten_weekend_fx()
+                    else:
+                        if self._weekend_flattened:
+                            self._weekend_flattened = False
+                            self._feed_backoff_until.clear()
+
+                # Periodic broker reconciliation: sync recently settled broker trades every 5 minutes (avoids RateLimit)
+                if time.time() - getattr(self, "_last_broker_trade_sync", 0.0) >= 300.0:
                     self._last_broker_trade_sync = time.time()
                     await self._sync_recent_broker_trades()
                     try:
@@ -2366,11 +2389,33 @@ class TradingBot:
             merged.update(book.open_positions)
         return merged
 
+    async def _flatten_weekend_fx(self) -> None:
+        """Close open Forex/Gold positions ahead of Friday weekend close to avoid multi-day gap risk."""
+        for cid, tracker in list(self._active_trackers.items()):
+            sc = self.symbols.get(tracker.symbol)
+            if not sc or sc.asset_class not in (AssetClass.FOREX, AssetClass.COMMODITIES) or tracker.selling:
+                continue
+            tracker.selling = True
+            tracker.exit_reason = "Weekend FX pre-close flatten"
+            log.info("WEEKEND FX FLATTEN [%s #%s]: Closing before weekend market close (PnL $%+.2f)",
+                     tracker.symbol, cid, tracker.current_profit)
+            try:
+                await self.client.sell_contract(cid)
+            except Exception as exc:
+                log.warning("Weekend flatten skipped for %s #%s (%s)", tracker.symbol, cid, exc)
+                tracker.selling = False
+
     async def _recover_stale_feeds(self) -> None:
-        """Re-subscribe any symbol whose live WebSocket OHLC stream stopped ticking."""
+        """Re-subscribe any open-market symbol whose live WebSocket OHLC stream stopped ticking."""
+        now = time.time()
+        fx_closed = _is_fx_weekend_closed(now)
         for sym, feed in list(self.feeds.items()):
             sc = self.symbols.get(sym)
             if not sc:
+                continue
+            if fx_closed and sc.asset_class in (AssetClass.FOREX, AssetClass.COMMODITIES):
+                continue
+            if now < self._feed_backoff_until.get(sym, 0.0):
                 continue
             stale_limit = max(180.0, float(feed.granularity) * 2.5)
             age = feed.ohlc_age_sec
@@ -2392,16 +2437,29 @@ class TradingBot:
                 feed.last_ohlc_ts = time.time()
                 self._sym_subs[sym] = new_sub
                 self._feed_subs.append(new_sub)
+                self._feed_backoff_until.pop(sym, None)
                 log.info("✓ DEAD FEED RECOVERED [%s]: Live OHLC subscription restored (%d bars)", sym, len(feed.frame()))
             except Exception as exc:
-                log.warning("Dead-feed recovery failed for %s (%s); will retry next cycle", sym, exc)
+                msg = str(exc)
+                if "MarketIsClosed" in msg or "closed" in msg.lower():
+                    self._feed_backoff_until[sym] = time.time() + 1800.0
+                    log.info("Closed market detected for %s (%s); pausing feed watchdog 30m", sym, msg)
+                else:
+                    log.warning("Dead-feed recovery failed for %s (%s); will retry next cycle", sym, exc)
 
     async def _resync_all_candle_history(self) -> None:
         """Background task that re-fetches 249 finalized exchange candles directly from Deriv's REST API.
         Eliminates WebSocket incremental tick-delta drift and keeps all indicators pristine."""
         log.info("🔄 HOURLY CANDLE RE-SYNC: Refreshing pristine exchange candles for all active symbols...")
         resynced = 0
+        now = time.time()
+        fx_closed = _is_fx_weekend_closed(now)
         for sym, feed in list(self.feeds.items()):
+            sc = self.symbols.get(sym)
+            if sc and fx_closed and sc.asset_class in (AssetClass.FOREX, AssetClass.COMMODITIES):
+                continue
+            if now < self._feed_backoff_until.get(sym, 0.0):
+                continue
             try:
                 res = await self.client.request({
                     "ticks_history": sym,

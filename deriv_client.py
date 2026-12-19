@@ -373,11 +373,20 @@ class DerivClient:
     # ------------------------------------------------------------------ #
     # Trading
     # ------------------------------------------------------------------ #
-    async def _proposal_and_buy(self, prop_payload: dict) -> dict:
-        """Execute Deriv's 2-step Proposal -> Buy flow and return buy details."""
+    async def _proposal_and_buy(self, prop_payload: dict, min_payout_mult: float = 0.0) -> dict:
+        """Execute Deriv's 2-step Proposal -> Buy flow and enforce optional minimum payout guard."""
         prop = await self._request(prop_payload)
-        proposal_id = prop["proposal"]["id"]
-        ask_price = prop["proposal"]["ask_price"]
+        proposal = prop["proposal"]
+        proposal_id = proposal["id"]
+        ask_price = float(proposal["ask_price"])
+        payout = float(proposal.get("payout") or 0.0)
+        if min_payout_mult > 0.0:
+            min_req = round(ask_price * float(min_payout_mult), 2)
+            if payout < min_req:
+                raise DerivAPIError(
+                    "LowPayoutGuard",
+                    f"Payout ${payout:.2f} below {min_payout_mult:.2f}x minimum (${min_req:.2f}) for {prop_payload.get('underlying_symbol')}",
+                )
         buy_msg = await self._request({"buy": proposal_id, "price": ask_price})
         return buy_msg["buy"]
 
@@ -481,7 +490,7 @@ class DerivClient:
 
     async def buy_touch_notouch(self, *, symbol: str, contract_type: str, stake: float,
                                 duration: int = 5, duration_unit: str = "m",
-                                barrier: str = "+0.50") -> dict:
+                                barrier: str = "+0.50", min_payout_mult: float = 0.0) -> dict:
         """Open a Touch/No Touch contract (ONETOUCH / NOTOUCH)."""
         prop_payload = {
             "proposal": 1,
@@ -494,7 +503,7 @@ class DerivClient:
             "duration_unit": duration_unit,
             "barrier": str(barrier),
         }
-        return await self._proposal_and_buy(prop_payload)
+        return await self._proposal_and_buy(prop_payload, min_payout_mult=min_payout_mult)
 
     async def buy_accumulator(self, *, symbol: str, stake: float,
                               growth_rate: float = 0.03,

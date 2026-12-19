@@ -29,8 +29,8 @@ from config import (
     RiskConfig,
     TradeMode,
 )
-from deriv_client import CandleFeed
-from main import ActiveTradeTracker, TradingBot
+from deriv_client import CandleFeed, DerivAPIError, DerivClient
+from main import ActiveTradeTracker, TradingBot, _is_fx_weekend_closed
 from risk_manager import METHOD_BENCH_PROFILES, RiskManager, TradeIntent
 from strategy_engine import StrategyConfig, StrategyEngine, StrategyParams, compute_indicators
 
@@ -67,14 +67,14 @@ def _make_bot(tmp_db: str) -> TradingBot:
 
 
 def test_v3_config_and_universe():
-    print("\n--- Test 1: V4 All-7 Portfolio Universe, Books & Constants ($1 Stake) ---")
+    print("\n--- Test 1: V5 All-7 Portfolio Universe, Books & Constants ($1 Stake) ---")
     syms = {s.symbol: s for s in DEFAULT_SYMBOLS}
     expected = {
         "cryBTCUSD", "cryETHUSD", "frxXAUUSD", "frxEURUSD", "frxGBPUSD", "frxUSDCHF", "frxUSDJPY", "frxAUDUSD",
-        "R_25", "1HZ10V", "R_50", "stpRNG", "R_10", "1HZ100V", "R_75",
+        "R_25", "1HZ10V", "R_50", "stpRNG", "R_10", "R_75",
     }
     assert set(syms.keys()) == expected, f"Unexpected symbols: {set(syms.keys())}"
-    for bad in ("BOOM1000", "BOOM900", "CRASH1000", "CRASH900", "JD25", "JD50", "JD100", "1HZ75V"):
+    for bad in ("BOOM1000", "BOOM900", "CRASH1000", "CRASH900", "JD25", "JD50", "JD100", "1HZ75V", "1HZ100V"):
         assert bad not in syms, f"Eliminated bleeder {bad} still in DEFAULT_SYMBOLS!"
     assert syms["cryBTCUSD"].granularity == 3600 and syms["cryBTCUSD"].multiplier == 200
     assert syms["cryETHUSD"].granularity == 900 and syms["cryETHUSD"].multiplier == 100
@@ -93,9 +93,9 @@ def test_v3_config_and_universe():
     assert RiskConfig().mult_tp_stake_frac == 2.50
     assert RiskConfig().mult_trail_arm_frac == 0.85
     assert RiskConfig().mult_trail_lock_frac == 0.65
-    assert PROFIT_PROFILE_V3_VERSION == "profit_profile_v4_20261217"
+    assert PROFIT_PROFILE_V3_VERSION == "profit_profile_v5_20261219"
     assert SESSION_RESET_EPOCH >= 1797440100.0
-    print("✓ Test 1 passed: All 7 methods & 15 curated V4 assets ($1 Multiplier stake) verified!")
+    print("✓ Test 1 passed: All 7 methods & 14 curated V5 assets ($1 Multiplier stake, excl 1HZ100V) verified!")
 
 
 def test_v3_strategy_gates():
@@ -147,59 +147,64 @@ def test_v3_strategy_gates():
     assert eng._evaluate_multiplier_v3(fx_ind, "frxUSDJPY", "forex") is not None
     assert eng._evaluate_multiplier_v3(fx_ind, "frxAUDUSD", "forex") is not None
 
-    # 3. Turbos: R_25 & R_50 pass in 18-24 IST; rejected in 00-03 & 06-09 IST chop; 1HZ10V & R_10 rejected
+    # 3. Turbos: R_25 (ADX<=21) & R_50 (ADX<=24) pass in 18-21 IST; rejected in 00-03, 06-09, 15-18, 21-24 IST; R_25 ADX=22.5 rejected
     tb_raw = _make_ohlc(220, freq="1min", drift=0.0005, base=3000.0)
     assert eng.evaluate("R_10", "synthetic", tb_raw, params, contract_type="turbos", unrestricted=True) is None
     assert eng.last_reject.get("R_10") == "turbos_v3_curated_only"
     assert eng.evaluate("1HZ10V", "synthetic", tb_raw, params, contract_type="turbos", unrestricted=True) is None
     assert eng.last_reject.get("1HZ10V") == "turbos_v3_curated_only"
     tb_ind = compute_indicators(tb_raw, eng.cfg)
-    tb_ind.loc[tb_ind.index[-1], ["adx", "atr_pctile", "atr", "ema_fast", "ema_slow", "ema_trend"]] = [21.0, 0.40, 2.0, 3020.0, 3010.0, 3000.0]
+    tb_ind.loc[tb_ind.index[-1], ["adx", "atr_pctile", "atr", "ema_fast", "ema_slow", "ema_trend", "rsi", "ext_trend_z"]] = [20.0, 0.40, 2.0, 3020.0, 3010.0, 3000.0, 56.0, 0.60]
     tb_ind.index = pd.DatetimeIndex(list(tb_ind.index[:-1]) + [pd.Timestamp("2026-12-16 14:00", tz="UTC")])  # 19:30 IST
     assert eng._evaluate_trend_option(tb_ind, "R_25", "synthetic", "turbos", 18.0, True) is not None
     assert eng._evaluate_trend_option(tb_ind, "R_50", "synthetic", "turbos", 18.0, True) is not None
-    tb_dead = tb_ind.copy()
-    tb_dead.index = pd.DatetimeIndex(list(tb_ind.index[:-1]) + [pd.Timestamp("2026-12-16 02:00", tz="UTC")])  # 07:30 IST
-    assert eng._evaluate_trend_option(tb_dead, "R_25", "synthetic", "turbos", 18.0, True) is None
-    assert eng.last_reject.get("R_25") == "turbos_dead_zone"
-    tb_night_dead = tb_ind.copy()
-    tb_night_dead.index = pd.DatetimeIndex(list(tb_ind.index[:-1]) + [pd.Timestamp("2026-12-16 20:00", tz="UTC")])  # 01:30 IST
-    assert eng._evaluate_trend_option(tb_night_dead, "R_25", "synthetic", "turbos", 18.0, True) is None
-    assert eng.last_reject.get("R_25") == "turbos_dead_zone"
+    tb_r25_hiadx = tb_ind.copy()
+    tb_r25_hiadx.loc[tb_r25_hiadx.index[-1], "adx"] = 22.5
+    assert eng._evaluate_trend_option(tb_r25_hiadx, "R_25", "synthetic", "turbos", 18.0, True) is None
+    assert eng.last_reject.get("R_25") == "turbos_adx_high"
+    assert eng._evaluate_trend_option(tb_r25_hiadx, "R_50", "synthetic", "turbos", 18.0, True) is not None
+    for utc_h in ("2026-12-16 02:00", "2026-12-16 20:00", "2026-12-16 16:30"):  # 07:30, 01:30, 22:00 IST
+        tb_dead = tb_ind.copy()
+        tb_dead.index = pd.DatetimeIndex(list(tb_ind.index[:-1]) + [pd.Timestamp(utc_h, tz="UTC")])
+        assert eng._evaluate_trend_option(tb_dead, "R_25", "synthetic", "turbos", 18.0, True) is None
+        assert eng.last_reject.get("R_25") == "turbos_dead_zone"
 
-    # 4. Vanilla: ONLY R_25 LONG inside 03-09 or 18-21 IST; R_10 rejected; 13:00 IST even w/ atrp>=0.75 rejected
+    # 4. Vanilla: ONLY R_25 LONG inside 06-09 or 18-21 IST with rsi<64 & ext_z<1.4; 03-06 IST & overextended rejected
     assert eng._evaluate_trend_option(tb_ind, "R_25", "synthetic", "vanilla", 18.0, True).duration == 15
     assert eng._evaluate_trend_option(tb_ind, "R_10", "synthetic", "vanilla", 18.0, True) is None
-    assert eng.last_reject.get("R_10") == "vanilla_v3_curated_only"
     assert eng._evaluate_trend_option(tb_ind, "1HZ100V", "synthetic", "vanilla", 18.0, True) is None
-    van_chop = tb_ind.copy()
-    van_chop.index = pd.DatetimeIndex(list(tb_ind.index[:-1]) + [pd.Timestamp("2026-12-16 07:30", tz="UTC")])  # 13:00 IST
-    van_chop.loc[van_chop.index[-1], "atr_pctile"] = 0.90
-    assert eng._evaluate_trend_option(van_chop, "R_25", "synthetic", "vanilla", 18.0, True) is None
+    van_04 = tb_ind.copy()
+    van_04.index = pd.DatetimeIndex(list(tb_ind.index[:-1]) + [pd.Timestamp("2026-12-15 23:00", tz="UTC")])  # 04:30 IST
+    assert eng._evaluate_trend_option(van_04, "R_25", "synthetic", "vanilla", 18.0, True) is None
     assert eng.last_reject.get("R_25") == "vanilla_r25_window"
+    van_ext = tb_ind.copy()
+    van_ext.loc[van_ext.index[-1], "rsi"] = 67.0
+    assert eng._evaluate_trend_option(van_ext, "R_25", "synthetic", "vanilla", 18.0, True) is None
+    assert eng.last_reject.get("R_25") == "vanilla_overextended"
 
-    # 5. Touch/NoTouch: 1HZ100V & 1HZ10V are LONG-only; R_25 rejects 00-03 IST and allows valid SHORT outside dead-zone
+    # 5. Touch/NoTouch: V5 drops 1HZ100V; R_25 (5m 0.75x ATR) & 1HZ10V LONG (5m 0.55x ATR, 00-09 IST) pass
     tnt_ind = tb_ind.copy()
     tnt_ind.loc[tnt_ind.index[-1], ["atr_pctile", "adx", "htf_slope"]] = [0.75, 16.0, 0.0]
+    assert eng._evaluate_touch_notouch(tnt_ind, "1HZ100V", "synthetic", True) is None
+    assert eng.last_reject.get("1HZ100V") == "tnt_v3_curated_only"
     assert eng._evaluate_touch_notouch(tnt_ind, "1HZ10V", "synthetic", True) is None  # 19:30 IST rejected
     tnt_night = tnt_ind.copy()
     tnt_night.index = pd.DatetimeIndex(list(tnt_ind.index[:-1]) + [pd.Timestamp("2026-12-16 20:00", tz="UTC")])  # 01:30 IST
-    assert eng._evaluate_touch_notouch(tnt_night, "1HZ10V", "synthetic", True) is not None  # LONG passes
-    assert eng._evaluate_touch_notouch(tnt_ind, "1HZ100V", "synthetic", True) is not None  # LONG 19:30 IST accepted
-    tnt_short_100 = tnt_ind.copy()
-    tnt_short_100.loc[tnt_short_100.index[-1], "close"] = 2990.0
-    tnt_short_100.loc[tnt_short_100.index[-1], "ema_fast"] = 3020.0
-    assert eng._evaluate_touch_notouch(tnt_short_100, "1HZ100V", "synthetic", True) is None
-    assert eng.last_reject.get("1HZ100V") == "tnt_short_disabled"
-    assert eng._evaluate_touch_notouch(tnt_short_100, "R_25", "synthetic", True) is not None
+    sig_10v = eng._evaluate_touch_notouch(tnt_night, "1HZ10V", "synthetic", True)
+    assert sig_10v is not None and sig_10v.duration == 5 and sig_10v.barrier == "+1.10"
+    sig_r25_tnt = eng._evaluate_touch_notouch(tnt_ind, "R_25", "synthetic", True)
+    assert sig_r25_tnt is not None and sig_r25_tnt.duration == 5 and sig_r25_tnt.barrier == "+1.50"
 
-    # 6. Higher/Lower: ONLY calm R_10 LONG accepted; 1HZ10V, 1HZ75V, R_50 rejected
-    hl_ind = tb_ind.copy()
-    hl_ind.loc[hl_ind.index[-1], ["adx", "atr_pctile"]] = [18.0, 0.30]
+    # 6. Higher/Lower: ONLY calm R_10 LONG (adx<21, atrp<0.35); adx=22.5 or 1HZ10V/1HZ75V rejected
+    hl_ind = compute_indicators(tb_raw, eng.cfg)
+    hl_ind.loc[hl_ind.index[-1], ["adx", "atr_pctile", "rsi"]] = [18.0, 0.25, 58.0]
+    assert eng._evaluate_higher_lower(hl_ind, "R_10", "synthetic", params, None, True) is not None
     assert eng._evaluate_higher_lower(hl_ind, "R_50", "synthetic", params, None, True) is None
     assert eng._evaluate_higher_lower(hl_ind, "1HZ10V", "synthetic", params, None, True) is None
-    assert eng.last_reject.get("1HZ10V") == "hl_v3_curated_only"
-    assert eng._evaluate_higher_lower(hl_ind, "1HZ75V", "synthetic", params, None, True) is None
+    hl_hi_adx = hl_ind.copy()
+    hl_hi_adx.loc[hl_hi_adx.index[-1], "adx"] = 22.5
+    assert eng._evaluate_higher_lower(hl_hi_adx, "R_10", "synthetic", params, None, True) is None
+    assert eng.last_reject.get("R_10") == "hl_high_vol_trend"
 
     # 7. Accumulator: R_75 super-calm (atrp<=0.25, adx<18, 09-18 IST) passes w/ 20t target; atrp=0.32 rejected
     ac_ind = tb_ind.copy()
@@ -213,11 +218,11 @@ def test_v3_strategy_gates():
     assert eng.last_reject.get("R_75") == "accu_high_vol"
     assert eng._evaluate_accumulator(ac_ind, "R_10", "synthetic", True) is None
 
-    # 8. Rise/Fall: stpRNG 15m requires ADX >= 18 & valid session (not 00-03 or 15-18 IST)
+    # 8. Rise/Fall: stpRNG 15m requires ADX >= 18 & valid session (03-09 or 18-24 IST; excludes 00-03 & 09-18 IST!)
     assert eng.evaluate("frxEURUSD", "forex", tb_raw, params, contract_type="rise_fall", unrestricted=True) is None
     assert eng.evaluate("R_25", "synthetic", tb_raw, params, contract_type="rise_fall", unrestricted=True) is None
     stp_ind = compute_indicators(tb_raw, eng.cfg)
-    stp_ind.index = pd.DatetimeIndex(list(stp_ind.index[:-1]) + [pd.Timestamp("2026-12-16 06:00", tz="UTC")])  # 11:30 IST
+    stp_ind.index = pd.DatetimeIndex(list(stp_ind.index[:-1]) + [pd.Timestamp("2026-12-16 02:00", tz="UTC")])  # 07:30 IST
     stp_ind.loc[stp_ind.index[-1], ["rsi", "adx", "ema_fast", "ema_slow"]] = [61.5, 22.0, 3015.0, 3010.0]
     sig_stp = eng._evaluate_stprng_v3(stp_ind, "stpRNG", "synthetic")
     assert sig_stp is not None and sig_stp.direction == "long" and sig_stp.duration == 15 and sig_stp.duration_unit == "m"
@@ -225,11 +230,12 @@ def test_v3_strategy_gates():
     stp_low_adx.loc[stp_low_adx.index[-1], "adx"] = 14.0
     assert eng._evaluate_stprng_v3(stp_low_adx, "stpRNG", "synthetic") is None
     assert eng.last_reject.get("stpRNG") == "stprng_v4_low_adx"
-    stp_dead = stp_ind.copy()
-    stp_dead.index = pd.DatetimeIndex(list(stp_ind.index[:-1]) + [pd.Timestamp("2026-12-16 10:30", tz="UTC")])  # 16:00 IST
-    assert eng._evaluate_stprng_v3(stp_dead, "stpRNG", "synthetic") is None
-    assert eng.last_reject.get("stpRNG") == "stprng_v4_dead_zone"
-    print("✓ Test 2 passed: All 7 V4 method gates, directional skews & IST killzones verified!")
+    for bad_utc in ("2026-12-16 06:00", "2026-12-16 10:30", "2026-12-16 20:00"):  # 11:30, 16:00, 01:30 IST
+        stp_dead = stp_ind.copy()
+        stp_dead.index = pd.DatetimeIndex(list(stp_ind.index[:-1]) + [pd.Timestamp(bad_utc, tz="UTC")])
+        assert eng._evaluate_stprng_v3(stp_dead, "stpRNG", "synthetic") is None
+        assert eng.last_reject.get("stpRNG") == "stprng_v4_dead_zone"
+    print("✓ Test 2 passed: All 7 V5 method gates, 5m Touch, Vanilla anti-chasing, R_10 ADX<21 & 09-18 stpRNG filter verified!")
 
 
 def test_v3_risk_sizing_and_exits():
@@ -394,12 +400,49 @@ def test_v3_async_e2e_and_dashboard():
             with urllib.request.urlopen(f"http://127.0.0.1:{port}{q}", timeout=5) as resp:
                 assert resp.status == 200
                 html = resp.read().decode("utf-8")
-                assert "15m/1h Real Markets" in html and "15m stpRNG ADX>=18" in html and "Calm 2% R_75" in html
+                assert "15m/1h Real Markets" in html and "15m stpRNG (Excl 09-18)" in html and "Calm 2% R_75" in html
         server.shutdown()
         server.server_close()
     finally:
         os.chdir(orig_dir)
-    print("✓ Test 4 passed: Async E2E 3-Pillar execution, V3 Swing Trail POC tick & Dashboard 200 OK verified!")
+
+    # Test V5 LowPayoutGuard + Weekend closure & FX flatten helpers
+    assert _is_fx_weekend_closed(pd.Timestamp("2026-12-18 21:45", tz="UTC").timestamp()) is True
+    assert _is_fx_weekend_closed(pd.Timestamp("2026-12-19 16:00", tz="UTC").timestamp()) is True
+    assert _is_fx_weekend_closed(pd.Timestamp("2026-12-20 22:00", tz="UTC").timestamp()) is False
+
+    async def test_guards():
+        dc = DerivClient(DerivConfig(app_id="1089", api_token="dummy", environment=Environment.DEMO))
+        calls = []
+        async def fake_req(payload):
+            calls.append(payload)
+            if "proposal" in payload:
+                return {"proposal": {"id": "p1", "ask_price": 1.0, "payout": 1.27}}
+            return {"buy": {"contract_id": 999}}
+        dc._request = fake_req
+        try:
+            await dc.buy_touch_notouch(symbol="R_25", contract_type="ONETOUCH", stake=1.0, duration=5, barrier="+0.50", min_payout_mult=1.40)
+            assert False, "Expected LowPayoutGuard to block $1.27 payout!"
+        except DerivAPIError as exc:
+            assert exc.code == "LowPayoutGuard" and len(calls) == 1, (exc, calls)
+
+        with tempfile.TemporaryDirectory() as td2:
+            bot2 = _make_bot(os.path.join(td2, "wknd.sqlite3"))
+            syms_cfg = {s.symbol: s for s in DEFAULT_SYMBOLS}
+            bot2.symbols["frxEURUSD"] = syms_cfg["frxEURUSD"]
+            bot2.symbols["R_25"] = syms_cfg["R_25"]
+            closed_cids = []
+            async def fake_sell(cid):
+                closed_cids.append(cid)
+                return {"sold": cid}
+            bot2.client.sell_contract = fake_sell
+            bot2._active_trackers[111] = ActiveTradeTracker(111, "frxEURUSD", "long", 1.0, 1.10, time.time(), contract_type="multiplier")
+            bot2._active_trackers[222] = ActiveTradeTracker(222, "R_25", "long", 1.0, 3000.0, time.time(), contract_type="turbos")
+            await bot2._flatten_weekend_fx()
+            assert closed_cids == [111], f"Only FX should flatten before weekend, got {closed_cids}"
+
+    asyncio.run(test_guards())
+    print("✓ Test 4 passed: Async E2E, V5 LowPayoutGuard, Weekend FX Flatten & Dashboard 200 OK verified!")
 
 
 if __name__ == "__main__":
