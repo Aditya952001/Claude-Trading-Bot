@@ -48,12 +48,12 @@ HARD_MAX_STAKE_PCT = 0.40
 # so normal drawdown noise does not sideline high-EV winners like Vanilla R_25/R_10).
 METHOD_BENCH_PROFILES: Dict[str, dict] = {
     "vanilla":       {"streak": 7, "cooldown_sec": 75 * 60, "soft_day": -5.5, "hard_day": -8.0, "roll_n": 25, "roll_ev": -0.12, "be_wr": 0.36},
-    "turbos":        {"streak": 5, "cooldown_sec": 60 * 60, "soft_day": -3.0, "hard_day": -4.5, "roll_n": 25, "roll_ev": -0.04, "be_wr": 0.48},
+    "turbos":        {"streak": 5, "cooldown_sec": 60 * 60, "soft_day": -3.0, "hard_day": -4.5, "roll_n": 25, "roll_ev": -0.04, "be_wr": 0.55},
     "multiplier":    {"streak": 4, "cooldown_sec": 60 * 60, "soft_day": -3.0, "hard_day": -4.5, "roll_n": 20, "roll_ev": -0.05, "be_wr": 0.38},
-    "touch_notouch": {"streak": 5, "cooldown_sec": 60 * 60, "soft_day": -4.5, "hard_day": -6.5, "roll_n": 30, "roll_ev": -0.08, "be_wr": 0.68},
-    "higher_lower":  {"streak": 5, "cooldown_sec": 60 * 60, "soft_day": -4.0, "hard_day": -6.0, "roll_n": 30, "roll_ev": -0.09, "be_wr": 0.65},
+    "touch_notouch": {"streak": 7, "cooldown_sec": 60 * 60, "soft_day": -4.5, "hard_day": -6.5, "roll_n": 30, "roll_ev": -0.08, "be_wr": 0.48},
+    "higher_lower":  {"streak": 7, "cooldown_sec": 60 * 60, "soft_day": -4.0, "hard_day": -6.0, "roll_n": 30, "roll_ev": -0.09, "be_wr": 0.42},
     "rise_fall":     {"streak": 5, "cooldown_sec": 45 * 60, "soft_day": -4.5, "hard_day": -7.0, "roll_n": 30, "roll_ev": -0.06, "be_wr": 0.52},
-    "accumulator":   {"streak": 5, "cooldown_sec": 60 * 60, "soft_day": -4.0, "hard_day": -6.0, "roll_n": 25, "roll_ev": -0.09, "be_wr": 0.58},
+    "accumulator":   {"streak": 6, "cooldown_sec": 60 * 60, "soft_day": -4.0, "hard_day": -6.0, "roll_n": 25, "roll_ev": -0.09, "be_wr": 0.49},
 }
 IST_TZ = timezone(timedelta(hours=5, minutes=30))
 SHADOW_PROMOTE_MIN_TRADES = 4

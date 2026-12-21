@@ -531,10 +531,11 @@ class TradingBot:
                     allowed = mult_contracts[0].get("multiplier_range", [])
                     if allowed and eff_mult not in allowed:
                         eff_mult = min(allowed, key=lambda x: abs(x - eff_mult))
+                mult_min = 5 if (sc.symbol.upper() in ("R_50", "R_75") and sc.granularity == 60) else max(1, sc.granularity // 60)
                 self._arena_capabilities["multiplier"][sc.symbol] = _cap_rec(
                     sc.symbol, sc.asset_class.value, has_mult,
                     "" if has_mult else ("v3_excluded" if not sc.supports_multiplier else "unsupported"),
-                    f"{sc.granularity // 60}m • x{eff_mult}" if has_mult else ""
+                    f"{mult_min}m • x{eff_mult}" if has_mult else ""
                 )
 
                 # 2. Rise/Fall (V3 strictly curated to verified 15m stpRNG edge)
@@ -543,7 +544,7 @@ class TradingBot:
                 rf_dur_ok = has_rf and (sc.asset_class != AssetClass.FOREX or any("m" in str(c.get("min_contract_duration", "")) for c in rf_contracts))
                 rf_ok = has_rf and rf_dur_ok and (mode is TradeMode.ARENA or self._rf_asset_allowed(sc))
                 rf_reason = "" if rf_ok else ("v3_excluded" if not sc.supports_rise_fall else ("unsupported" if not rf_contracts else "policy_excluded"))
-                rf_dur_lbl = "15m Momentum" if (rf_ok and sc.symbol.upper() == "STPRNG") else (f"{self.cfg.rise_fall_duration}{self.cfg.rise_fall_duration_unit}")
+                rf_dur_lbl = "5m Calm MR" if (rf_ok and sc.symbol.upper() == "STPRNG") else (f"{self.cfg.rise_fall_duration}{self.cfg.rise_fall_duration_unit}")
                 self._arena_capabilities["rise_fall"][sc.symbol] = _cap_rec(
                     sc.symbol, sc.asset_class.value, rf_ok, rf_reason, f"{rf_dur_lbl} CALL/PUT" if rf_ok else ""
                 )
@@ -564,7 +565,7 @@ class TradingBot:
                         except DerivAPIError as exc:
                             if "payout per points are" in str(exc):
                                 choices = [x.strip().rstrip(".") for x in str(exc).split("are")[-1].split(",")]
-                                ppp_val = choices[-1]
+                                ppp_val = choices[min(2, len(choices) // 2)]
                                 rp = await self.client.request({
                                     "proposal": 1, "amount": round(stake, 2), "basis": "stake",
                                     "contract_type": "TURBOSLONG", "currency": self.cfg.deriv.currency,
@@ -608,7 +609,7 @@ class TradingBot:
                             rp = await self.client.request({
                                 "proposal": 1, "amount": round(stake, 2), "basis": "stake",
                                 "contract_type": "VANILLALONGCALL", "currency": self.cfg.deriv.currency,
-                                "underlying_symbol": sc.symbol, "duration": 15, "duration_unit": "m",
+                                "underlying_symbol": sc.symbol, "duration": 30, "duration_unit": "m",
                                 "barrier": bar_str,
                             })
                         except DerivAPIError as exc:
@@ -618,7 +619,7 @@ class TradingBot:
                                 rp = await self.client.request({
                                     "proposal": 1, "amount": round(stake, 2), "basis": "stake",
                                     "contract_type": "VANILLALONGCALL", "currency": self.cfg.deriv.currency,
-                                    "underlying_symbol": sc.symbol, "duration": 15, "duration_unit": "m",
+                                    "underlying_symbol": sc.symbol, "duration": 30, "duration_unit": "m",
                                     "barrier": bar_str,
                                 })
                             else:
@@ -626,14 +627,14 @@ class TradingBot:
                         has_vanilla = True
                         self._pair_meta[("vanilla", sc.symbol)] = {"barrier": bar_str}
                         self._arena_capabilities["vanilla"][sc.symbol] = _cap_rec(
-                            sc.symbol, sc.asset_class.value, True, "", f"15m NY/Vol LONG ({bar_str})"
+                            sc.symbol, sc.asset_class.value, True, "", f"30m CALL/PUT ({bar_str})"
                         )
                     except Exception as exc:
                         if isinstance(exc, DerivAPIError) and exc.code == "RateLimit":
                             has_vanilla = True
                             self._pair_meta[("vanilla", sc.symbol)] = {"barrier": "+0.00"}
                             self._arena_capabilities["vanilla"][sc.symbol] = _cap_rec(
-                                sc.symbol, sc.asset_class.value, True, "", "15m NY/Vol LONG (auto)"
+                                sc.symbol, sc.asset_class.value, True, "", "30m CALL/PUT (auto)"
                             )
                         else:
                             self._arena_capabilities["vanilla"][sc.symbol] = _cap_rec(
@@ -651,7 +652,7 @@ class TradingBot:
                 self._arena_capabilities["higher_lower"][sc.symbol] = _cap_rec(
                     sc.symbol, sc.asset_class.value, has_hl,
                     "" if has_hl else "v3_excluded",
-                    "2-3m Calm ITM LONG" if has_hl else "",
+                    "5m +0.60x OTM Calm MR" if has_hl else "",
                 )
 
                 # 6. Touch/No Touch
@@ -660,10 +661,15 @@ class TradingBot:
                     str(c.get("min_contract_duration", "")).endswith(("s", "m", "t"))
                     for c in tnt_contracts
                 )
+                _tnt_lbl = {
+                    "R_25": "3m ONETOUCH (>=2.05x)",
+                    "1HZ100V": "5m NOTOUCH (>=1.52x)",
+                    "R_10": "2m NOTOUCH (>=1.95x)",
+                }
                 self._arena_capabilities["touch_notouch"][sc.symbol] = _cap_rec(
                     sc.symbol, sc.asset_class.value, has_tnt,
                     "" if has_tnt else "v3_excluded",
-                    "Killzone ONETOUCH" if has_tnt else "",
+                    _tnt_lbl.get(sc.symbol, "ONETOUCH/NOTOUCH") if has_tnt else "",
                 )
 
                 # 7. Accumulator
@@ -674,17 +680,17 @@ class TradingBot:
                         await self.client.request({
                             "proposal": 1, "amount": round(stake, 2), "basis": "stake",
                             "contract_type": "ACCU", "currency": self.cfg.deriv.currency,
-                            "underlying_symbol": sc.symbol, "growth_rate": 0.02,
+                            "underlying_symbol": sc.symbol, "growth_rate": 0.03,
                         })
                         has_accu = True
                         self._arena_capabilities["accumulator"][sc.symbol] = _cap_rec(
-                            sc.symbol, sc.asset_class.value, True, "", "2% Calm • 20t ($0.80 TP)"
+                            sc.symbol, sc.asset_class.value, True, "", "3% Calm • 25t ($1.09 TP)"
                         )
                     except Exception as exc:
                         if isinstance(exc, DerivAPIError) and exc.code == "RateLimit":
                             has_accu = True
                             self._arena_capabilities["accumulator"][sc.symbol] = _cap_rec(
-                                sc.symbol, sc.asset_class.value, True, "", "2% Calm • 20t"
+                                sc.symbol, sc.asset_class.value, True, "", "3% Calm • 25t"
                             )
                         else:
                             self._arena_capabilities["accumulator"][sc.symbol] = _cap_rec(
@@ -961,16 +967,21 @@ class TradingBot:
             log.info("Re-attached to open contract %s (%s, %s)",
                      cid, tracker.symbol, tracker.contract_type)
 
+    def _history_count_for(self, sym: str, gran: int) -> int:
+        """Fetch deeper 1m history for 5m-resampled synthetic multipliers (R_50 EMA200 / R_75 Donchian10)."""
+        return 1250 if (sym.upper() in ("R_50", "R_75") and gran == 60) else self.cfg.strategy.history_candles
+
     async def _subscribe_symbol_feed(self, sym: str, sc: SymbolConfig) -> bool:
         """Subscribe candle stream for `sym`; returns True if symbol remains active."""
-        feed = CandleFeed(sym, sc.granularity, on_bar_close=self._on_bar_close)
+        hist_count = self._history_count_for(sym, sc.granularity)
+        feed = CandleFeed(sym, sc.granularity, max_bars=max(600, hist_count + 200), on_bar_close=self._on_bar_close)
         subscribed = False
         rate_limited_out = False
         for attempt in range(4):
             try:
                 await asyncio.sleep(0.65)
                 sub = await self.client.subscribe_candles(
-                    sym, sc.granularity, self.cfg.strategy.history_candles, feed.handle
+                    sym, sc.granularity, hist_count, feed.handle
                 )
                 self.feeds[sym] = feed
                 self._feed_subs.append(sub)
@@ -1448,17 +1459,17 @@ class TradingBot:
                 return await self.client.buy_turbo(
                     symbol=o.symbol, direction=o.direction, stake=o.stake,
                     duration=o.duration, duration_unit=o.duration_unit,
-                    payout_per_point=ppp, take_profit=0.75,
+                    payout_per_point=ppp, take_profit=round(1.20 * o.stake, 2),
                 )
             except DerivAPIError as exc:
                 if "payout per points are" in str(exc):
                     choices = [x.strip().rstrip(".") for x in str(exc).split("are")[-1].split(",")]
-                    fallback_ppp = choices[-1]
+                    fallback_ppp = choices[min(2, len(choices) // 2)]
                     self._pair_meta.setdefault(("turbos", o.symbol), {})["ppp"] = fallback_ppp
                     return await self.client.buy_turbo(
                         symbol=o.symbol, direction=o.direction, stake=o.stake,
                         duration=o.duration, duration_unit=o.duration_unit,
-                        payout_per_point=fallback_ppp, take_profit=0.75,
+                        payout_per_point=fallback_ppp, take_profit=round(1.20 * o.stake, 2),
                     )
                 raise
         if ct == "vanilla":
@@ -1481,20 +1492,22 @@ class TradingBot:
                     )
                 raise
         if ct == "higher_lower":
+            hl_min_mult = float(getattr(sig, "min_payout_mult", 0.0) or 0.0) or 1.40
             return await self.client.buy_higher_lower(
                 symbol=o.symbol, direction=o.direction, stake=o.stake,
                 duration=o.duration, duration_unit=o.duration_unit,
-                barrier=getattr(sig, "barrier", "") or "-0.10",
+                barrier=getattr(sig, "barrier", "") or "-0.10", min_payout_mult=hl_min_mult,
             )
         if ct == "touch_notouch":
+            tnt_min_mult = float(getattr(sig, "min_payout_mult", 0.0) or 0.0) or 1.40
             return await self.client.buy_touch_notouch(
                 symbol=o.symbol, contract_type=getattr(sig, "contract_variant", "") or "ONETOUCH",
                 stake=o.stake, duration=o.duration, duration_unit=o.duration_unit,
-                barrier=getattr(sig, "barrier", "") or "+0.50", min_payout_mult=1.40,
+                barrier=getattr(sig, "barrier", "") or "+0.50", min_payout_mult=tnt_min_mult,
             )
         if ct == "accumulator":
             return await self.client.buy_accumulator(
-                symbol=o.symbol, stake=o.stake, growth_rate=0.02, take_profit=round(0.80 * o.stake, 2),
+                symbol=o.symbol, stake=o.stake, growth_rate=0.03, take_profit=round(1.15 * o.stake, 2),
             )
         raise ValueError(f"Unsupported contract type: {ct}")
 
@@ -1536,18 +1549,30 @@ class TradingBot:
         dur_sec = float(duration) * (60.0 if duration_unit == "m" else (2.0 if duration_unit == "t" else 1.0))
         dur_sec = max(60.0, min(1800.0, dur_sec or 300.0))
         atr = max(1e-6, float(getattr(sig, "atr", 0.0) or 1e-4))
-        off = 0.50 * atr
+        variant = (getattr(sig, "contract_variant", "") or "ONETOUCH").upper()
+        try:
+            bar_off = float(getattr(sig, "barrier", "") or 0.0)
+        except (TypeError, ValueError):
+            bar_off = 0.0
+        if bar_off == 0.0:
+            off = 0.50 * atr
+            bar_off = off if sig.direction == "long" else -off
+        min_mult = float(getattr(sig, "min_payout_mult", 0.0) or 0.0)
+        est_profit = round(max(0.42, min_mult - 1.0), 2) if min_mult > 1.0 else 0.42
         self._shadow_open[(book_type, sig.symbol)] = {
             "symbol": sig.symbol,
             "contract_type": book_type,
             "direction": sig.direction,
+            "variant": variant,
+            "barrier_sign": 1 if bar_off >= 0 else -1,
+            "est_profit": est_profit,
             "entry_price": float(entry_price),
             "atr": atr,
             "opened_at": now,
             "expiry_ts": now + dur_sec,
             "max_high": float(entry_price),
             "min_low": float(entry_price),
-            "touch_target": float(entry_price) + (off if sig.direction == "long" else -off),
+            "touch_target": float(entry_price) + bar_off,
         }
         log.info("👻 SHADOW OPEN [%s] %s %s @ %.4f (dur=%.0fs, $0 risk probation)",
                  book_type.upper(), sig.symbol, sig.direction.upper(), entry_price, dur_sec)
@@ -1561,9 +1586,10 @@ class TradingBot:
                 continue
             rec["max_high"] = max(rec["max_high"], bar_high)
             rec["min_low"] = min(rec["min_low"], bar_low)
+            bsign = rec.get("barrier_sign", 1 if rec["direction"] == "long" else -1)
             touched = (
                 rec["max_high"] >= rec["touch_target"]
-                if rec["direction"] == "long" else
+                if bsign >= 0 else
                 rec["min_low"] <= rec["touch_target"]
             )
             if bt == "touch_notouch" and touched:
@@ -1578,19 +1604,23 @@ class TradingBot:
             atr = rec["atr"]
             dir_move = (close_p - ep) if rec["direction"] == "long" else (ep - close_p)
             if bt == "touch_notouch":
-                pnl = 0.42 if touched else -1.00
+                est_p = float(rec.get("est_profit", 0.42))
+                if rec.get("variant") == "NOTOUCH":
+                    pnl = -1.00 if touched else est_p
+                else:
+                    pnl = est_p if touched else -1.00
             elif bt == "higher_lower":
-                pnl = 0.52 if dir_move > -0.35 * atr else -1.00
+                pnl = 1.40 if dir_move > 0.55 * atr else -1.00
             elif bt == "rise_fall":
                 pnl = 0.88 if dir_move > 0 else -1.00
             elif bt == "vanilla":
                 pnl = round(max(-1.00, min(4.00, (dir_move / atr) * 0.90)), 2)
             elif bt == "turbos":
-                pnl = round(max(-0.28, min(0.75, (dir_move / atr) * 0.25)), 2)
+                pnl = round(max(-0.28, min(1.20, (dir_move / atr) * 0.25)), 2)
             elif bt == "multiplier":
                 pnl = round(max(-0.20, min(0.45, (dir_move / atr) * 0.16)), 2)
             else:
-                pnl = 0.65 if dir_move >= -0.25 * atr else -1.00
+                pnl = 1.09 if dir_move >= -0.25 * atr else -1.00
 
             if self.store and hasattr(self.store, "log_shadow_trade"):
                 self.store.log_shadow_trade(
@@ -1660,8 +1690,8 @@ class TradingBot:
                 return False, "", ""
             # Higher/Lower (-0.40 ATR) secures >= 85% max win once <= 120s left (after initial 30s settles);
             # Rise/Fall guards deep-ITM payouts inside final 60s without premature ratcheting.
-            win_pct = 0.85 if ct == "higher_lower" else 0.90
-            time_cap = 120.0 if ct == "higher_lower" else 60.0
+            win_pct = 0.90
+            time_cap = 60.0
             if time_left <= time_cap and current_profit >= win_pct * max_win:
                 return True, (
                     f"{ct.upper()} DEEP-ITM LOCK: Secured ${current_profit:+.2f} "
@@ -1800,8 +1830,9 @@ class TradingBot:
                     tracker.peak_profit = max(tracker.peak_profit, profit)
                     tracker.min_profit = min(tracker.min_profit, profit)
                     ticks_now = int(poc.get("tick_passed") or 0)
-                    target_ticks = int(getattr(tracker, "target_ticks", 15) or 15)
-                    if (ticks_now >= target_ticks and profit > 0) or profit >= 0.85:
+                    target_ticks = int(getattr(tracker, "target_ticks", 25) or 25)
+                    stake_f = max(0.50, float(tracker.stake or 1.0))
+                    if (ticks_now >= target_ticks and profit > 0) or profit >= round(1.15 * stake_f, 2):
                         tracker.selling = True
                         tracker.exit_reason = f"ACCU target harvest ({ticks_now}/{target_ticks} ticks)"
                         log.info("ACCU PROFIT HARVEST [%s #%s]: tick_passed=%d/%d profit=$%+.2f -> Closing cleanly!",
@@ -2432,7 +2463,7 @@ class TradingBot:
             try:
                 await asyncio.sleep(0.5)
                 new_sub = await self.client.subscribe_candles(
-                    sym, sc.granularity, self.cfg.strategy.history_candles, feed.handle,
+                    sym, sc.granularity, self._history_count_for(sym, sc.granularity), feed.handle,
                 )
                 feed.last_ohlc_ts = time.time()
                 self._sym_subs[sym] = new_sub
@@ -2464,7 +2495,7 @@ class TradingBot:
                 res = await self.client.request({
                     "ticks_history": sym,
                     "adjust_start_time": 1,
-                    "count": 249,
+                    "count": self._history_count_for(sym, feed.granularity),
                     "end": "latest",
                     "style": "candles",
                     "granularity": feed.granularity

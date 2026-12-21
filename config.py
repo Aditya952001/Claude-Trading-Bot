@@ -32,7 +32,7 @@ def get_session_reset_epoch() -> float:
     return max(SESSION_RESET_EPOCH, env_ep)
 
 
-PROFIT_PROFILE_V2_VERSION: str = "profit_profile_v5_20261219"
+PROFIT_PROFILE_V2_VERSION: str = "profit_profile_v5_1_20261221"
 PROFIT_PROFILE_V3_VERSION: str = PROFIT_PROFILE_V2_VERSION
 
 # V3 removes all losing instruments and books outright rather than carrying 50 paused pairs;
@@ -115,8 +115,8 @@ class SymbolConfig:
 # NOTE: V4 All-7 Portfolio — keeps Multiplier at $1 fixed stake, adds USDJPY/AUDUSD,
 # drops 1HZ75V, restricts HL to R_10, Turbos to R_25/R_50, Vanilla to R_25, and R_75 Accu to 2%.
 DEFAULT_SYMBOLS: Tuple[SymbolConfig, ...] = (
-    # Real Macro Multipliers (15m / 1h FX+Gold 16-24 IST & Crypto 06-12/16-22 IST)
-    SymbolConfig("cryBTCUSD", AssetClass.CRYPTO, multiplier=200, granularity=3600,
+    # Real Macro Multipliers (5m/15m FX+Gold 12-24 IST & Crypto 24/7 / Killzones)
+    SymbolConfig("cryBTCUSD", AssetClass.CRYPTO, multiplier=200, granularity=300,
                  supports_multiplier=True, supports_rise_fall=False, supports_turbos=False,
                  supports_vanilla=False, supports_higher_lower=False, supports_touch_notouch=False, supports_accumulator=False),
     SymbolConfig("cryETHUSD", AssetClass.CRYPTO, multiplier=100, granularity=900,
@@ -144,20 +144,20 @@ DEFAULT_SYMBOLS: Tuple[SymbolConfig, ...] = (
     SymbolConfig("R_25", AssetClass.SYNTHETIC, multiplier=200, granularity=60,
                  supports_multiplier=False, supports_rise_fall=False, supports_turbos=True,
                  supports_vanilla=True, supports_higher_lower=False, supports_touch_notouch=True, supports_accumulator=False),
-    SymbolConfig("1HZ10V", AssetClass.SYNTHETIC, multiplier=400, granularity=60,
-                 supports_multiplier=False, supports_rise_fall=False, supports_turbos=False,
+    SymbolConfig("1HZ100V", AssetClass.SYNTHETIC, multiplier=100, granularity=60,
+                 supports_multiplier=False, supports_rise_fall=False, supports_turbos=True,
                  supports_vanilla=False, supports_higher_lower=False, supports_touch_notouch=True, supports_accumulator=False),
     SymbolConfig("R_50", AssetClass.SYNTHETIC, multiplier=200, granularity=60,
-                 supports_multiplier=False, supports_rise_fall=False, supports_turbos=True,
-                 supports_vanilla=False, supports_higher_lower=False, supports_touch_notouch=False, supports_accumulator=False),
+                 supports_multiplier=True, supports_rise_fall=False, supports_turbos=True,
+                 supports_vanilla=False, supports_higher_lower=True, supports_touch_notouch=False, supports_accumulator=False),
     SymbolConfig("stpRNG", AssetClass.SYNTHETIC, multiplier=100, granularity=60,
                  supports_multiplier=False, supports_rise_fall=True, supports_turbos=False,
                  supports_vanilla=False, supports_higher_lower=False, supports_touch_notouch=False, supports_accumulator=False),
     SymbolConfig("R_10", AssetClass.SYNTHETIC, multiplier=400, granularity=60,
                  supports_multiplier=False, supports_rise_fall=False, supports_turbos=False,
-                 supports_vanilla=False, supports_higher_lower=True, supports_touch_notouch=False, supports_accumulator=False),
+                 supports_vanilla=False, supports_higher_lower=False, supports_touch_notouch=True, supports_accumulator=False),
     SymbolConfig("R_75", AssetClass.SYNTHETIC, multiplier=100, granularity=60,
-                 supports_multiplier=False, supports_rise_fall=False, supports_turbos=False,
+                 supports_multiplier=True, supports_rise_fall=False, supports_turbos=False,
                  supports_vanilla=False, supports_higher_lower=False, supports_touch_notouch=False, supports_accumulator=True),
 )
 
@@ -179,7 +179,7 @@ class StrategyConfig:
     adx_trend_threshold: float = 20.0
     high_vol_atr_percentile: float = 0.90
     trade_high_vol: bool = True
-    history_candles: int = 300
+    history_candles: int = 350
     min_candles: int = 150
 
 

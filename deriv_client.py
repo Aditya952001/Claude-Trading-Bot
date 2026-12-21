@@ -472,7 +472,7 @@ class DerivClient:
 
     async def buy_higher_lower(self, *, symbol: str, direction: str, stake: float,
                                duration: int = 5, duration_unit: str = "m",
-                               barrier: str = "+0.00") -> dict:
+                               barrier: str = "+0.00", min_payout_mult: float = 0.0) -> dict:
         """Open a Higher/Lower digital option (HIGHER / LOWER)."""
         ctype = "HIGHER" if direction == "long" else "LOWER"
         prop_payload = {
@@ -486,7 +486,7 @@ class DerivClient:
             "duration_unit": duration_unit,
             "barrier": str(barrier),
         }
-        return await self._proposal_and_buy(prop_payload)
+        return await self._proposal_and_buy(prop_payload, min_payout_mult=min_payout_mult)
 
     async def buy_touch_notouch(self, *, symbol: str, contract_type: str, stake: float,
                                 duration: int = 5, duration_unit: str = "m",
