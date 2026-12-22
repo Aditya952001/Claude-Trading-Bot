@@ -32,7 +32,7 @@ def get_session_reset_epoch() -> float:
     return max(SESSION_RESET_EPOCH, env_ep)
 
 
-PROFIT_PROFILE_V2_VERSION: str = "profit_profile_v5_1_20261221"
+PROFIT_PROFILE_V2_VERSION: str = "profit_profile_v6_20261222"
 PROFIT_PROFILE_V3_VERSION: str = PROFIT_PROFILE_V2_VERSION
 
 # V3 removes all losing instruments and books outright rather than carrying 50 paused pairs;
@@ -70,7 +70,13 @@ ALL_BOOK_TYPES: Tuple[str, ...] = (
     "accumulator",
 )
 
-V3_ACTIVE_BOOKS: Tuple[str, ...] = ALL_BOOK_TYPES
+V6_ACTIVE_BOOKS: Tuple[str, ...] = (
+    "vanilla",
+    "multiplier",
+    "touch_notouch",
+)
+
+V3_ACTIVE_BOOKS: Tuple[str, ...] = V6_ACTIVE_BOOKS
 
 
 # ----------------------------------------------------------------------------
@@ -112,10 +118,12 @@ class SymbolConfig:
     supports_accumulator: bool = True
 
 
-# NOTE: V4 All-7 Portfolio — keeps Multiplier at $1 fixed stake, adds USDJPY/AUDUSD,
-# drops 1HZ75V, restricts HL to R_10, Turbos to R_25/R_50, Vanilla to R_25, and R_75 Accu to 2%.
+# NOTE: V6 Real-Money Sniper Portfolio — focuses exclusively on validated OOS edges:
+#   - VANILLA: 30m R_25 (CALL + strict low-ADX/strong-body PUT inside 06-12|18-24 IST)
+#   - TOUCH_NOTOUCH: ONETOUCH ONLY (R_25 ADX<20 excl 09-15 IST + 1HZ10V 06-12 IST ADX<22)
+#   - MULTIPLIER: R_75 M5 Donchian20 x50 + high-ADX Crypto/Gold/FX swings
 DEFAULT_SYMBOLS: Tuple[SymbolConfig, ...] = (
-    # Real Macro Multipliers (5m/15m FX+Gold 12-24 IST & Crypto 24/7 / Killzones)
+    # Real Macro Multipliers (5m BTC ADX>=25 24/7, 15m ETH Donchian20, 15m XAU EMA/ADX>=25 & FX 12-24 IST)
     SymbolConfig("cryBTCUSD", AssetClass.CRYPTO, multiplier=200, granularity=300,
                  supports_multiplier=True, supports_rise_fall=False, supports_turbos=False,
                  supports_vanilla=False, supports_higher_lower=False, supports_touch_notouch=False, supports_accumulator=False),
@@ -140,25 +148,16 @@ DEFAULT_SYMBOLS: Tuple[SymbolConfig, ...] = (
     SymbolConfig("frxAUDUSD", AssetClass.FOREX, multiplier=300, granularity=900,
                  supports_multiplier=True, supports_rise_fall=False, supports_turbos=False,
                  supports_vanilla=False, supports_higher_lower=False, supports_touch_notouch=False, supports_accumulator=False),
-    # Verified Synthetic Multi-Method Specialists (1m streams -> targeted per-method eligibility)
+    # Verified Synthetic V6 Specialists (R_25 Vanilla+Onetouch, R_75 M5 Multiplier, 1HZ10V Morning Onetouch)
     SymbolConfig("R_25", AssetClass.SYNTHETIC, multiplier=200, granularity=60,
-                 supports_multiplier=False, supports_rise_fall=False, supports_turbos=True,
+                 supports_multiplier=False, supports_rise_fall=False, supports_turbos=False,
                  supports_vanilla=True, supports_higher_lower=False, supports_touch_notouch=True, supports_accumulator=False),
-    SymbolConfig("1HZ100V", AssetClass.SYNTHETIC, multiplier=100, granularity=60,
-                 supports_multiplier=False, supports_rise_fall=False, supports_turbos=True,
-                 supports_vanilla=False, supports_higher_lower=False, supports_touch_notouch=True, supports_accumulator=False),
-    SymbolConfig("R_50", AssetClass.SYNTHETIC, multiplier=200, granularity=60,
-                 supports_multiplier=True, supports_rise_fall=False, supports_turbos=True,
-                 supports_vanilla=False, supports_higher_lower=True, supports_touch_notouch=False, supports_accumulator=False),
-    SymbolConfig("stpRNG", AssetClass.SYNTHETIC, multiplier=100, granularity=60,
-                 supports_multiplier=False, supports_rise_fall=True, supports_turbos=False,
+    SymbolConfig("R_75", AssetClass.SYNTHETIC, multiplier=50, granularity=60,
+                 supports_multiplier=True, supports_rise_fall=False, supports_turbos=False,
                  supports_vanilla=False, supports_higher_lower=False, supports_touch_notouch=False, supports_accumulator=False),
-    SymbolConfig("R_10", AssetClass.SYNTHETIC, multiplier=400, granularity=60,
+    SymbolConfig("1HZ10V", AssetClass.SYNTHETIC, multiplier=400, granularity=60,
                  supports_multiplier=False, supports_rise_fall=False, supports_turbos=False,
                  supports_vanilla=False, supports_higher_lower=False, supports_touch_notouch=True, supports_accumulator=False),
-    SymbolConfig("R_75", AssetClass.SYNTHETIC, multiplier=100, granularity=60,
-                 supports_multiplier=True, supports_rise_fall=False, supports_turbos=False,
-                 supports_vanilla=False, supports_higher_lower=False, supports_touch_notouch=False, supports_accumulator=True),
 )
 
 
@@ -330,8 +329,9 @@ class Config:
     # allow-lists (comma separated). Empty means "all capable symbols".
     hybrid_isolated_risk: bool = True
     hybrid_block_cross_symbol: bool = False
-    arena_unrestricted: bool = True
-    active_books: Tuple[str, ...] = V3_ACTIVE_BOOKS
+    arena_unrestricted: bool = False
+    active_books: Tuple[str, ...] = V6_ACTIVE_BOOKS
+    global_daily_loss_usd: float = 4.00
     per_book_daily_loss_usd: float = 3.00
     per_pair_daily_loss_usd: float = 1.00
     # --- Multi-Strategy Framework (10-Day Continuous Audit Optimized) ---
@@ -417,10 +417,25 @@ class Config:
             notify_trade_open=tg_open,
         )
 
+        raw_books = os.getenv("ACTIVE_BOOKS", "").strip()
+        if raw_books:
+            parsed_books = tuple(
+                b.strip().lower() for b in raw_books.split(",")
+                if b.strip().lower() in ALL_BOOK_TYPES
+            )
+            active_books = parsed_books or V6_ACTIVE_BOOKS
+        else:
+            active_books = V6_ACTIVE_BOOKS
+        arena_unrestricted = os.getenv("ARENA_UNRESTRICTED", "false").lower() in ("true", "1", "yes")
+        global_daily_loss_usd = float(os.getenv("GLOBAL_DAILY_LOSS_USD", "4.00"))
+
         cfg = cls(deriv=deriv, risk=risk, learning=LearningConfig(), telegram=telegram,
                   trade_mode=trade_mode, rise_fall_duration=rf_duration,
                   rise_fall_duration_unit=rf_unit,
                   rf_allowed_assets=("synthetic",),
+                  arena_unrestricted=arena_unrestricted,
+                  active_books=active_books,
+                  global_daily_loss_usd=global_daily_loss_usd,
                   gemini_veto_enabled=os.getenv("GEMINI_VETO_ENABLED", "false").lower()
                   in ("true", "1", "yes"),
                   active_hours_filter_enabled=os.getenv("ACTIVE_HOURS_FILTER_ENABLED", "false").lower()

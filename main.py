@@ -122,7 +122,9 @@ class TradingBot:
         self.strategy = StrategyEngine(cfg.strategy)
         self.store = MemoryStore(cfg.learning.db_path)
         is_demo = (cfg.deriv.environment is Environment.DEMO)
-        unbounded = (is_demo and cfg.trade_mode is TradeMode.ARENA)
+        unbounded = (is_demo and cfg.trade_mode is TradeMode.ARENA and bool(getattr(cfg, "arena_unrestricted", False)))
+        self._unbounded_demo = unbounded
+        self._last_global_veto_min = -1
         self.learner = SelfLearner(self.store, cfg.learning, allow_regime_blocks=not unbounded)
         if self.store and hasattr(self.store, "set_kv"):
             reset_ep = get_session_reset_epoch()
@@ -341,6 +343,21 @@ class TradingBot:
                 return book
         return None
 
+    def _global_daily_loss_hit(self) -> bool:
+        """Halt ALL books once combined realized daily PnL hits -global_daily_loss_usd."""
+        if getattr(self, "_unbounded_demo", False):
+            return False
+        lim = float(getattr(self.cfg, "global_daily_loss_usd", 0.0) or 0.0)
+        if lim <= 0:
+            return False
+        seen = set()
+        total_pnl = 0.0
+        for book in self.risk_books.values():
+            if id(book) not in seen:
+                seen.add(id(book))
+                total_pnl += float(getattr(book, "realized_pnl_today", 0.0) or 0.0)
+        return total_pnl <= -lim
+
     def _risk_snapshot(self) -> dict:
         """Aggregate status across all active isolated books."""
         unique_books = []
@@ -358,10 +375,12 @@ class TradingBot:
             base["open"] = sum(s["open"] for _, s in unique_books)
             base["consecutive_losses"] = max(s["consecutive_losses"] for _, s in unique_books)
             base["halted"] = all(s["halted"] for _, s in unique_books)
-            base["daily_limit_hit"] = all(s["daily_limit_hit"] for _, s in unique_books)
+            base["daily_limit_hit"] = all(s["daily_limit_hit"] for _, s in unique_books) or self._global_daily_loss_hit()
             base["daily_profit_target_hit"] = False
             for name, s in unique_books:
                 base[name] = s
+        else:
+            base["daily_limit_hit"] = bool(base.get("daily_limit_hit")) or self._global_daily_loss_hit()
         return base
 
     async def preflight(self) -> None:
@@ -627,14 +646,14 @@ class TradingBot:
                         has_vanilla = True
                         self._pair_meta[("vanilla", sc.symbol)] = {"barrier": bar_str}
                         self._arena_capabilities["vanilla"][sc.symbol] = _cap_rec(
-                            sc.symbol, sc.asset_class.value, True, "", f"30m CALL/PUT ({bar_str})"
+                            sc.symbol, sc.asset_class.value, True, "", f"30m CALL / Strict PUT ({bar_str})"
                         )
                     except Exception as exc:
                         if isinstance(exc, DerivAPIError) and exc.code == "RateLimit":
                             has_vanilla = True
                             self._pair_meta[("vanilla", sc.symbol)] = {"barrier": "+0.00"}
                             self._arena_capabilities["vanilla"][sc.symbol] = _cap_rec(
-                                sc.symbol, sc.asset_class.value, True, "", "30m CALL/PUT (auto)"
+                                sc.symbol, sc.asset_class.value, True, "", "30m CALL / Strict PUT (auto)"
                             )
                         else:
                             self._arena_capabilities["vanilla"][sc.symbol] = _cap_rec(
@@ -662,9 +681,8 @@ class TradingBot:
                     for c in tnt_contracts
                 )
                 _tnt_lbl = {
-                    "R_25": "3m ONETOUCH (>=2.05x)",
-                    "1HZ100V": "5m NOTOUCH (>=1.52x)",
-                    "R_10": "2m NOTOUCH (>=1.95x)",
+                    "R_25": "3m ONETOUCH (ADX<20, >=2.05x)",
+                    "1HZ10V": "3m ONETOUCH (06-12 IST, >=1.40x)",
                 }
                 self._arena_capabilities["touch_notouch"][sc.symbol] = _cap_rec(
                     sc.symbol, sc.asset_class.value, has_tnt,
@@ -1265,6 +1283,15 @@ class TradingBot:
         # Evaluate every active book that supports this symbol on the shared bar feed
         mode = self.cfg.trade_mode
         unrestricted = (mode is TradeMode.ARENA)
+        if self._global_daily_loss_hit():
+            cur_min = int(time.time() // 60)
+            if cur_min != getattr(self, "_last_global_veto_min", -1):
+                self._last_global_veto_min = cur_min
+                snap = self._risk_snapshot()
+                log.warning("🛑 GLOBAL CIRCUIT BREAKER: Portfolio PnL %+.2f USD <= -$%.2f limit -> Halting new entries today!",
+                            float(snap.get("realized_pnl_today", 0.0) or 0.0),
+                            float(getattr(self.cfg, "global_daily_loss_usd", 4.0) or 4.0))
+            return
         weight = params.asset_class_weights.get(sc.asset_class.value, 1.0)
         balance = None
         pending_pairs = []

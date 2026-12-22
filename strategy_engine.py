@@ -287,6 +287,8 @@ def compute_indicators(df: pd.DataFrame, cfg: StrategyConfig) -> pd.DataFrame:
 
     out["dc10_hi"] = h.rolling(10).max().shift(1)
     out["dc10_lo"] = l.rolling(10).min().shift(1)
+    out["dc20_hi"] = h.rolling(20).max().shift(1)
+    out["dc20_lo"] = l.rolling(20).min().shift(1)
 
     _add_htf(out, cfg)
     return out
@@ -392,28 +394,25 @@ def calculate_dynamic_duration(symbol: str, asset_class: str, last: pd.Series, r
 
 _MULT_V3_SETUP: Dict[str, str] = {
     "CRYBTCUSD": "ema9x21",
-    "CRYETHUSD": "donchian10",
-    "FRXXAUUSD": "donchian10",
+    "CRYETHUSD": "donchian20",
+    "FRXXAUUSD": "ema9x21",
     "FRXEURUSD": "pullback",
     "FRXGBPUSD": "pullback",
     "FRXUSDCHF": "pullback",
     "FRXUSDJPY": "pullback",
     "FRXAUDUSD": "pullback",
-    "R_50": "pullback",
-    "R_75": "donchian10",
+    "R_75": "donchian20",
 }
 _TURBOS_V3_ALLOWED = frozenset({"R_25", "R_50", "1HZ100V"})
 _VANILLA_V3_ALLOWED = frozenset({"R_25"})
 _HL_V3_ALLOWED = frozenset({"R_50"})
-_TNT_V3_ALLOWED = frozenset({"R_25", "R_10", "1HZ100V"})
-# 11-day (16,000-bar, zero-bias roll180) Walk-Forward Touch/No Touch setups (4/4 quarters green):
-#   R_25    -> 3m ONETOUCH (1.00x rollMed ATR, atrp>=0.60 & ADX<20, excl 09-15 IST)
-#   1HZ100V -> 5m NOTOUCH  (1.25x rollMed ATR, super-calm atrp<=0.35 & bb 0.35-0.65 & ADX<18, opp-side)
-#   R_10    -> 2m NOTOUCH  (0.50x rollMed ATR, calm atrp<=0.25 & ADX<18, opp-side)
+_TNT_V3_ALLOWED = frozenset({"R_25", "1HZ10V"})
+# V6 Walk-Forward Verified ONETOUCH-Only Setups (NOTOUCH removed due to negative live expectancy):
+#   R_25   -> 3m ONETOUCH (1.00x rollMed ATR, atrp>=0.60 & ADX<20, excl 09-15 IST)
+#   1HZ10V -> 3m ONETOUCH (0.50x rollMed ATR, atrp>=0.45 & ADX<22, 06-12 IST window)
 _TNT_V5_SPECS: Dict[str, dict] = {
     "R_25": {"variant": "ONETOUCH", "dur": 3, "mult": 1.00, "min_payout": 2.05},
-    "1HZ100V": {"variant": "NOTOUCH", "dur": 5, "mult": 1.25, "min_payout": 1.52},
-    "R_10": {"variant": "NOTOUCH", "dur": 2, "mult": 0.50, "min_payout": 1.95},
+    "1HZ10V": {"variant": "ONETOUCH", "dur": 3, "mult": 0.50, "min_payout": 1.40},
 }
 _ACCU_V3_ALLOWED = frozenset({"R_75"})
 
@@ -530,13 +529,13 @@ class StrategyEngine:
         if unrestricted and contract_type == "turbos":
             if sym_u not in _TURBOS_V3_ALLOWED:
                 return self._rej(symbol, "turbos_v3_curated_only")
-        if unrestricted and contract_type == "vanilla":
+        if contract_type == "vanilla":
             if sym_u not in _VANILLA_V3_ALLOWED:
                 return self._rej(symbol, "vanilla_v3_curated_only")
-            if adx < 16.0 or adx > 26.0:
+            if adx < 16.0 or adx >= 24.0:
                 return self._rej(symbol, "vanilla_adx_band")
-            # Verified R_25 30m CALL+PUT excl 09-15 IST chop (+$77.00 11d 4/4 Qtrs, PF 1.63)
-            if 9 <= hr_ist < 15:
+            # V6 Verified R_25 30m windows: 06-12 & 18-24 IST (PF 1.33, 10/16d; blocks overnight/chop deadzones)
+            if not ((6 <= hr_ist < 12) or (18 <= hr_ist < 24)):
                 return self._rej(symbol, "vanilla_r25_window")
             if ef > es > et:
                 v_dir, v_score = "long", 4.5
@@ -548,11 +547,18 @@ class StrategyEngine:
             ext_z = float(last.get("ext_trend_z", 0.0) or 0.0)
             if not (np.isfinite(rsi_v) and np.isfinite(ext_z)) or not (36.0 < rsi_v < 64.0) or abs(ext_z) >= 1.40:
                 return self._rej(symbol, "vanilla_overextended")
+            body_ratio = float(last.get("body_ratio", 0.50))
+            if not np.isfinite(body_ratio):
+                body_ratio = 0.0
+            if v_dir == "long" and body_ratio < 0.40:
+                return self._rej(symbol, "vanilla_weak_candle")
+            if v_dir == "short" and (adx >= 22.0 or body_ratio < 0.50):
+                return self._rej(symbol, "vanilla_put_strict")
             conf = min(0.95, 0.65 + (adx - 16.0) / 60.0)
             v_lbl = "CALL" if v_dir == "long" else "PUT"
             return self._make_option_signal(
                 symbol, asset_class, last, ts, v_dir, v_score, conf, "trend",
-                30, "m", f"VANILLA 30m R_25 {v_lbl} (IST={hr_ist:02d}, ADX={adx:.1f})",
+                30, "m", f"VANILLA 30m R_25 {v_lbl} (IST={hr_ist:02d}, ADX={adx:.1f}, body={body_ratio:.2f})",
             )
 
         if adx <= adx_min:
@@ -604,8 +610,15 @@ class StrategyEngine:
 
         adx = float(last["adx"])
         close, atr = float(last["close"]), float(last["atr"])
-        min_adx = 22.0 if setup == "ema9x21" else 20.0
-        if not all(map(np.isfinite, (adx, close, atr))) or atr <= 0 or adx <= min_adx:
+        if sym_u in ("CRYBTCUSD", "FRXXAUUSD"):
+            min_adx = 25.0
+        elif sym_u.startswith("FRX"):
+            min_adx = 24.0
+        elif setup == "donchian20" and sym_u == "R_75":
+            min_adx = 18.0
+        else:
+            min_adx = 22.0
+        if not all(map(np.isfinite, (adx, close, atr))) or atr <= 0 or adx < min_adx:
             return self._rej(symbol, "mult_adx_or_nan")
 
         direction = ""
@@ -618,7 +631,7 @@ class StrategyEngine:
                 direction = "long"
             elif et < e200 and prev_c > prev_ef and close < ef:
                 direction = "short"
-            reason = f"V5 Pullback9+E200 ADX({adx:.1f})"
+            reason = f"V6 Pullback9+E200 ADX({adx:.1f})"
         elif setup == "ema9x21":
             ef, es, et = float(last["ema_fast"]), float(last["ema_slow"]), float(last["ema_trend"])
             p_ef, p_es = float(prev["ema_fast"]), float(prev["ema_slow"])
@@ -628,7 +641,17 @@ class StrategyEngine:
                 direction = "long"
             elif p_ef >= p_es and ef < es and close < et:
                 direction = "short"
-            reason = f"V5 EMA9x21+E50 ADX({adx:.1f})"
+            reason = f"V6 EMA9x21+E50 ADX({adx:.1f})"
+        elif setup == "donchian20":
+            dc_hi, dc_lo = float(last["dc20_hi"]), float(last["dc20_lo"])
+            et = float(last["ema_trend"])
+            if not (np.isfinite(dc_hi) and np.isfinite(dc_lo) and np.isfinite(et)):
+                return self._rej(symbol, "mult_warmup")
+            if close > dc_hi and close > et:
+                direction = "long"
+            elif close < dc_lo and close < et:
+                direction = "short"
+            reason = f"V6 Donchian20+E50 ADX({adx:.1f})"
         else:
             dc_hi, dc_lo = float(last["dc10_hi"]), float(last["dc10_lo"])
             if not (np.isfinite(dc_hi) and np.isfinite(dc_lo)):
@@ -637,7 +660,7 @@ class StrategyEngine:
                 direction = "long"
             elif close < dc_lo:
                 direction = "short"
-            reason = f"V5 Donchian10+ADX({adx:.1f})"
+            reason = f"V6 Donchian10+ADX({adx:.1f})"
 
         if not direction:
             return self._rej(symbol, f"mult_v3_{setup}_wait")
@@ -730,7 +753,7 @@ class StrategyEngine:
 
     def _evaluate_touch_notouch(self, df: pd.DataFrame, symbol: str, asset_class: str,
                                 unrestricted: bool = False) -> Optional[Signal]:
-        """Walk-forward curated Touch / No Touch: R_25 high-vol ONETOUCH plus R_10 & 1HZ100V calm NOTOUCH."""
+        """V6 Curated Touch: Strictly ONETOUCH on R_25 (ADX<20, atrp>=0.60, excl 09-15 IST) & 1HZ10V (06-12 IST, ADX<22)."""
         sym_u = symbol.upper()
         last = df.iloc[-1]
         ts = df.index[-1]
@@ -739,64 +762,39 @@ class StrategyEngine:
         atr = float(last["atr"])
         atrp = float(last["atr_pctile"])
         adx = float(last.get("adx", 20.0))
-        bb = float(last.get("bb_pctb", 0.50))
         if not np.isfinite(atr) or atr <= 0 or not np.isfinite(atrp) or not np.isfinite(price) or price <= 0:
             return self._rej(symbol, "tnt_nan")
 
-        if unrestricted:
-            spec = _TNT_V5_SPECS.get(sym_u)
-            if spec is None:
-                return self._rej(symbol, "tnt_v3_curated_only")
-            atr_med_pct = float(last.get("atr_pct_med", float("nan")))
-            smooth_atr = (price * atr_med_pct) if (np.isfinite(atr_med_pct) and atr_med_pct > 0) else atr
-            off = max(0.02, round(smooth_atr * float(spec["mult"]), 2))
-            direction = "long" if price >= float(last["ema_fast"]) else "short"
+        spec = _TNT_V5_SPECS.get(sym_u)
+        if spec is None:
+            return self._rej(symbol, "tnt_v3_curated_only")
+        atr_med_pct = float(last.get("atr_pct_med", float("nan")))
+        smooth_atr = (price * atr_med_pct) if (np.isfinite(atr_med_pct) and atr_med_pct > 0) else atr
+        off = max(0.02, round(smooth_atr * float(spec["mult"]), 2))
+        direction = "long" if price >= float(last["ema_fast"]) else "short"
 
-            if spec["variant"] == "ONETOUCH":
-                if 9 <= hr_ist < 15:
-                    return self._rej(symbol, "tnt_r25_dead_zone")
-                if adx >= 20.0:
-                    return self._rej(symbol, "tnt_r25_low_adx_only")
-                if atrp < 0.60:
-                    return self._rej(symbol, "tnt_neutral_vol")
-                bar_str = f"+{off:.2f}" if direction == "long" else f"-{off:.2f}"
-                dur = int(spec["dur"])
-                return self._make_option_signal(
-                    symbol, asset_class, last, ts, direction, 4.0, 0.72, "high_vol", dur, "m",
-                    f"ONETOUCH {dur}m {sym_u} ({spec['mult']:.2f}x rollMed, atrp={atrp:.2f})",
-                    contract_variant="ONETOUCH", barrier=bar_str, min_payout_mult=float(spec["min_payout"]),
-                )
+        if sym_u == "R_25":
+            if 9 <= hr_ist < 15:
+                return self._rej(symbol, "tnt_r25_dead_zone")
+            if adx >= 20.0:
+                return self._rej(symbol, "tnt_r25_low_adx_only")
+            if atrp < 0.60:
+                return self._rej(symbol, "tnt_neutral_vol")
+        elif sym_u == "1HZ10V":
+            if not (6 <= hr_ist < 12):
+                return self._rej(symbol, "tnt_1hz10v_window")
+            if adx >= 22.0:
+                return self._rej(symbol, "tnt_1hz10v_low_adx")
+            if atrp < 0.45:
+                return self._rej(symbol, "tnt_neutral_vol")
 
-            # NOTOUCH (1HZ100V super-calm BB-mid & R_10 calm): place barrier opposite fast drift
-            is_calm = (atrp <= 0.35 and adx < 18.0 and (0.35 < bb < 0.65)) if sym_u == "1HZ100V" else (atrp <= 0.25 and adx < 18.0)
-            if not is_calm:
-                return self._rej(symbol, "tnt_notouch_not_calm")
-            bar_str = f"-{off:.2f}" if direction == "long" else f"+{off:.2f}"
-            dur = int(spec["dur"])
-            return self._make_option_signal(
-                symbol, asset_class, last, ts, direction, 4.0, 0.72, "range", dur, "m",
-                f"NOTOUCH {dur}m {sym_u} ({spec['mult']:.2f}x rollMed, atrp={atrp:.2f})",
-                contract_variant="NOTOUCH", barrier=bar_str, min_payout_mult=float(spec["min_payout"]),
-            )
-
-        # Standard / non-Arena fallback
-        off = max(0.02, round(atr * 0.50, 2))
-        if atrp >= 0.75:
-            direction = "long" if price >= float(last["ema_fast"]) else "short"
-            bar_str = f"+{off:.2f}" if direction == "long" else f"-{off:.2f}"
-            dur = 3 if (atrp >= 0.85 or adx >= 32) else (5 if atrp >= 0.72 else 8)
-            return self._make_option_signal(
-                symbol, asset_class, last, ts, direction, 4.0, 0.72, "high_vol",
-                dur, "m", f"ONETOUCH {dur}m (0.50x ATR, atrp={atrp:.2f})", contract_variant="ONETOUCH", barrier=bar_str,
-            )
-        if atrp <= 0.25:
-            bar_str = f"+{off:.2f}"
-            dur = 8 if atrp <= 0.15 else (5 if atrp <= 0.28 else 3)
-            return self._make_option_signal(
-                symbol, asset_class, last, ts, "long", 4.0, 0.72, "range",
-                dur, "m", f"NOTOUCH {dur}m (atrp={atrp:.2f})", contract_variant="NOTOUCH", barrier=bar_str,
-            )
-        return self._rej(symbol, "tnt_neutral_vol")
+        bar_str = f"+{off:.2f}" if direction == "long" else f"-{off:.2f}"
+        dur = int(spec["dur"])
+        return self._make_option_signal(
+            symbol, asset_class, last, ts, direction, 4.0, 0.72, "high_vol", dur, "m",
+            f"ONETOUCH {dur}m {sym_u} ({spec['mult']:.2f}x rollMed, ADX={adx:.1f}, atrp={atrp:.2f})",
+            contract_variant="ONETOUCH", barrier=bar_str, min_payout_mult=float(spec["min_payout"]),
+        )
 
     def _evaluate_accumulator(self, df: pd.DataFrame, symbol: str, asset_class: str,
                               unrestricted: bool = False) -> Optional[Signal]:
