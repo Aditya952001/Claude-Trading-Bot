@@ -113,7 +113,7 @@ def test_v3_config_and_universe():
     assert RiskConfig().mult_trail_arm_frac == 0.85
     assert RiskConfig().mult_trail_lock_frac == 0.65
     assert PROFIT_PROFILE_V3_VERSION == "profit_profile_v6_20261222"
-    assert SESSION_RESET_EPOCH >= 1797440100.0
+    assert SESSION_RESET_EPOCH >= 1797945180.0
     print("✓ Test 1 passed: V6 Sniper portfolio (Vanilla R_25 + ONETOUCH R_25/1HZ10V + Swing Mult) verified!")
 
 

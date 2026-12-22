@@ -138,11 +138,13 @@ class TradingBot:
                     try:
                         with self.store._lock, self.store._db:
                             self.store._db.execute(
-                                "DELETE FROM trades WHERE entry_time >= ? AND entry_time < ?",
+                                "DELETE FROM trades WHERE status='closed' AND entry_time >= ? AND entry_time < ?",
                                 (midnight_ist, reset_ep),
                             )
                     except Exception:
                         pass
+                for b in ALL_BOOK_TYPES:
+                    self.store.set_kv(f"risk_state:{b}", "")
                 self.store.set_kv("paused_pairs", json.dumps(sorted(PROFIT_PROFILE_PAUSED_PAIRS)))
                 self.store.set_kv("profit_profile_reset_key", reset_tag)
             if self.store.get_kv("profit_profile_version") != PROFIT_PROFILE_V2_VERSION:

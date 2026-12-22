@@ -22,8 +22,9 @@ except ImportError:  # pragma: no cover
 LIVE_CONFIRMATION_PHRASE = "I_UNDERSTAND_THE_RISKS"
 
 
-# Clean reset cutoff (2026-12-16 night IST) so legacy pre-V3 losses do not mix with V3 Profit Engine.
-SESSION_RESET_EPOCH: float = 1797440100.0
+# Clean reset cutoff (2026-12-22 18:43 IST) so earlier pre-V6 daily losses do not lock V6 tonight;
+# normal 00:00 IST daily limits resume automatically tomorrow (2026-12-23 onward).
+SESSION_RESET_EPOCH: float = 1797945180.0
 
 
 def get_session_reset_epoch() -> float:
