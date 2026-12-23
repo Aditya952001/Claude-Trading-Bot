@@ -447,7 +447,7 @@ def test_v3_async_e2e_and_dashboard():
         asyncio.run(run())
         bot.strategy.evaluate = orig_eval
 
-    # Test Active-Only Dashboard HTML + Past Day Performance selector (?day=YYYY-MM-DD) + Reset Isolation
+    # Test Active-Only Dashboard HTML + Option A Flexible Date/Range Analytics + Scope Reconciliation
     orig_dir = os.getcwd()
     with tempfile.TemporaryDirectory() as td_dash:
         os.makedirs(os.path.join(td_dash, "data"), exist_ok=True)
@@ -460,16 +460,32 @@ def test_v3_async_e2e_and_dashboard():
             now_ist = datetime.now(timezone.utc).astimezone(ist)
             midnight_ist = now_ist.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc).timestamp()
             yest_dt = now_ist - timedelta(days=1)
+            d2_dt = now_ist - timedelta(days=2)
             yest_iso = yest_dt.strftime("%Y-%m-%d")
+            d2_iso = d2_dt.strftime("%Y-%m-%d")
             yest_ts = midnight_ist - 7200
+            d2_ts = midnight_ist - 86400 - 3600
             pre_reset_ts = midnight_ist + 1800
             post_reset_ts = max(time.time() - 30.0, SESSION_RESET_EPOCH + 10.0)
             with store._lock, store._db:
+                # 2 days ago: Vanilla +$3.10
+                store._db.execute(
+                    "INSERT INTO trades (contract_id, symbol, contract_type, direction, stake, entry_price, entry_time, exit_time, pnl, status, regime) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    (7000, "R_25", "vanilla", "long", 1.0, 100.0, d2_ts, d2_ts + 300, 3.10, "closed", "trend"),
+                )
+                # Yesterday: Active Multiplier +$2.40 AND Retired Touch/No Touch -$5.00
                 store._db.execute(
                     "INSERT INTO trades (contract_id, symbol, contract_type, direction, stake, entry_price, entry_time, exit_time, pnl, status, regime) "
                     "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                     (7001, "R_75", "multiplier", "long", 1.0, 100.0, yest_ts, yest_ts + 300, 2.40, "closed", "trend"),
                 )
+                store._db.execute(
+                    "INSERT INTO trades (contract_id, symbol, contract_type, direction, stake, entry_price, entry_time, exit_time, pnl, status, regime) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    (7004, "R_25", "touch_notouch", "long", 1.0, 100.0, yest_ts + 600, yest_ts + 780, -5.00, "closed", "range"),
+                )
+                # Today pre-reset (must remain excluded) + post-reset (+1.50)
                 store._db.execute(
                     "INSERT INTO trades (contract_id, symbol, contract_type, direction, stake, entry_price, entry_time, exit_time, pnl, status, regime) "
                     "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
@@ -493,16 +509,31 @@ def test_v3_async_e2e_and_dashboard():
                         html = resp.read().decode("utf-8")
                         assert "V6.1 Swing FX, Crypto & R_75 Donchian20 ($1)" in html
                         assert "30m R_25 CALL / Strict PUT" in html
-                        assert "Past Day Performance" in html and yest_iso in html
+                        assert "Past Days Performance Analysis" in html and yest_iso in html and d2_iso in html
+                        assert "Best Time Window (IST)" in html
                         assert "+$1.50" in html and "-$3.10" not in html
                         for retired in ("🚀 Turbos", "⚡ Rise / Fall", "🎯 Higher / Lower", "📈 Accumulators", "📍 Touch / No Touch", "/?mode=turbos", "/?mode=rise_fall", "/?mode=hybrid"):
                             assert retired not in html, f"Retired method UI leak in dashboard: {retired}"
 
+                # Single past day (active scope): Yesterday shows +$2.40 (excluding -$5.00 retired), Today Live badge stays +$1.50!
                 with urllib.request.urlopen(f"http://127.0.0.1:{port}/?day={yest_iso}&tab=multiplier", timeout=5) as resp:
                     assert resp.status == 200
                     html_yest = resp.read().decode("utf-8")
-                    assert "Viewing Historical Day:" in html_yest
+                    assert "Viewing Historical Selection:" in html_yest
                     assert "+$2.40" in html_yest and "R_75" in html_yest
+                    assert "Today Live (+$1.50 • 1t)" in html_yest, "Today Live button must not show yesterday's PnL!"
+
+                # Single past day (all scope): Yesterday reconciles +$2.40 + -$5.00 = -$2.60 with Retired card!
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/?start={yest_iso}&end={yest_iso}&scope=all", timeout=5) as resp:
+                    assert resp.status == 200
+                    html_yest_all = resp.read().decode("utf-8")
+                    assert "-$2.60" in html_yest_all and "Retired Methods" in html_yest_all and "-$5.00" in html_yest_all
+
+                # Multi-day custom range (d2 -> yesterday, active scope): +$3.10 + +$2.40 = +$5.50!
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/?start={d2_iso}&end={yest_iso}&scope=active", timeout=5) as resp:
+                    assert resp.status == 200
+                    html_rng = resp.read().decode("utf-8")
+                    assert "+$5.50" in html_rng and d2_iso in html_rng and yest_iso in html_rng
             finally:
                 server.shutdown()
                 server.server_close()

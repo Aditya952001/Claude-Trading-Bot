@@ -934,40 +934,63 @@ class TradingBot:
             if total_synced > 0:
                 log.info("Broker trade sync: Reconciled %d closed contracts from Deriv profit table for today", total_synced)
 
-            # Backfill previous 7 IST days once per day (strictly < midnight_ist) for dashboard history
-            if include_past_days and self.store and hasattr(self.store, "set_kv"):
-                today_key = now_ist.strftime("%Y-%m-%d")
-                if self.store.get_kv("past_days_synced_date") != today_key:
-                    past_start = midnight_ist - (7 * 86400)
-                    past_date_to = midnight_ist - 1
-                    past_synced = 0
-                    for _ in range(5):
-                        try:
-                            p_res = await self.client.request({
-                                "profit_table": 1,
-                                "description": 1,
-                                "limit": 100,
-                                "sort": "DESC",
-                                "date_from": past_start,
-                                "date_to": past_date_to,
-                            })
-                        except Exception as p_exc:
-                            log.warning("Past-day broker history sync notice: %s", p_exc)
-                            break
-                        p_txs = p_res.get("profit_table", {}).get("transactions", [])
-                        if not p_txs:
-                            break
-                        past_synced += self.store.sync_broker_transactions(p_txs)
-                        oldest_past = int(p_txs[-1].get("purchase_time", 0))
-                        if oldest_past <= past_start or len(p_txs) < 100:
-                            break
-                        past_date_to = oldest_past - 1
-                        await asyncio.sleep(0.35)
-                    self.store.set_kv("past_days_synced_date", today_key)
-                    if past_synced > 0:
-                        log.info("Past-day broker sync: Backfilled %d settled trades across prior 7 IST days", past_synced)
+            # Backfill available prior IST days (up to 30d) in safe 4-batch chunks to avoid Deriv RateLimit
+            if self.store and hasattr(self.store, "set_kv"):
+                await self._sync_past_history_chunk(
+                    midnight_ist=midnight_ist,
+                    today_key=now_ist.strftime("%Y-%m-%d"),
+                    max_batches=4 if include_past_days else 3,
+                )
         except Exception as exc:
             log.warning("Broker trade sync skipped: %s", exc)
+
+    async def _sync_past_history_chunk(self, midnight_ist: int, today_key: str, max_batches: int = 4) -> None:
+        """Incrementally backfill up to 30 IST days of settled trades (< midnight_ist) for dashboard range analysis."""
+        if self.store.get_kv("past_days_done_date") == today_key:
+            return
+        if self.store.get_kv("past_days_cursor_date") != today_key:
+            self.store.set_kv("past_days_cursor_date", today_key)
+            self.store.set_kv("past_days_cursor_to", str(midnight_ist - 1))
+
+        past_floor = midnight_ist - (30 * 86400)
+        raw_to = self.store.get_kv("past_days_cursor_to")
+        past_date_to = int(raw_to) if raw_to and str(raw_to).isdigit() else (midnight_ist - 1)
+        if past_date_to < past_floor:
+            self.store.set_kv("past_days_done_date", today_key)
+            return
+
+        past_synced = 0
+        reached_end = False
+        for _ in range(max_batches):
+            try:
+                p_res = await self.client.request({
+                    "profit_table": 1,
+                    "description": 1,
+                    "limit": 500,
+                    "sort": "DESC",
+                    "date_from": past_floor,
+                    "date_to": past_date_to,
+                })
+            except Exception as p_exc:
+                log.warning("Past-day broker history sync notice: %s", p_exc)
+                break
+            p_txs = p_res.get("profit_table", {}).get("transactions", [])
+            if not p_txs:
+                reached_end = True
+                break
+            past_synced += self.store.sync_broker_transactions(p_txs)
+            oldest_past = int(p_txs[-1].get("purchase_time", 0))
+            past_date_to = oldest_past - 1
+            if oldest_past <= past_floor or len(p_txs) < 500:
+                reached_end = True
+                break
+            await asyncio.sleep(0.65)
+
+        self.store.set_kv("past_days_cursor_to", str(past_date_to))
+        if reached_end:
+            self.store.set_kv("past_days_done_date", today_key)
+        if past_synced > 0:
+            log.info("Past-day broker sync: Backfilled %d settled trades (done=%s)", past_synced, reached_end)
 
     async def _startup(self) -> None:
         await self.preflight()
