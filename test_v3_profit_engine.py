@@ -68,25 +68,24 @@ def _make_bot(tmp_db: str) -> TradingBot:
 
 
 def test_v3_config_and_universe():
-    print("\n--- Test 1: V6 Real-Money Sniper Portfolio Universe, Books & Guards ---")
+    print("\n--- Test 1: V6.1 Sniper Portfolio Universe (Vanillas + Multiplier), Books & Guards ---")
     syms = {s.symbol: s for s in DEFAULT_SYMBOLS}
     expected = {
         "cryBTCUSD", "cryETHUSD", "frxXAUUSD", "frxEURUSD", "frxGBPUSD", "frxUSDCHF", "frxUSDJPY", "frxAUDUSD",
-        "R_25", "R_75", "1HZ10V",
+        "R_25", "R_75",
     }
     assert set(syms.keys()) == expected, f"Unexpected symbols: {set(syms.keys())}"
-    for bad in ("BOOM1000", "BOOM900", "CRASH1000", "CRASH900", "JD25", "JD50", "JD100", "1HZ75V", "1HZ100V", "R_10", "R_50", "stpRNG"):
-        assert bad not in syms, f"Eliminated V6 bleeder/retired {bad} still in DEFAULT_SYMBOLS!"
+    for bad in ("BOOM1000", "BOOM900", "CRASH1000", "CRASH900", "JD25", "JD50", "JD100", "1HZ10V", "1HZ75V", "1HZ100V", "R_10", "R_50", "stpRNG"):
+        assert bad not in syms, f"Eliminated bleeder/retired {bad} still in DEFAULT_SYMBOLS!"
     assert syms["cryBTCUSD"].granularity == 300 and syms["cryBTCUSD"].multiplier == 200
     assert syms["cryETHUSD"].granularity == 900 and syms["cryETHUSD"].multiplier == 100
     assert syms["frxXAUUSD"].granularity == 900 and syms["frxXAUUSD"].multiplier == 100
     assert syms["frxEURUSD"].granularity == 900 and syms["frxEURUSD"].multiplier == 300
     assert syms["frxUSDJPY"].granularity == 900 and syms["frxUSDJPY"].multiplier == 300 and syms["frxUSDJPY"].supports_multiplier
     assert syms["frxAUDUSD"].granularity == 900 and syms["frxAUDUSD"].multiplier == 300 and syms["frxAUDUSD"].supports_multiplier
-    assert syms["R_25"].supports_vanilla and syms["R_25"].supports_touch_notouch and not syms["R_25"].supports_turbos
+    assert syms["R_25"].supports_vanilla and not syms["R_25"].supports_touch_notouch and not syms["R_25"].supports_turbos
     assert syms["R_75"].supports_multiplier and syms["R_75"].multiplier == 50 and not syms["R_75"].supports_accumulator
-    assert syms["1HZ10V"].supports_touch_notouch and not syms["1HZ10V"].supports_vanilla and not syms["1HZ10V"].supports_turbos
-    assert V6_ACTIVE_BOOKS == ("vanilla", "multiplier", "touch_notouch")
+    assert V6_ACTIVE_BOOKS == ("vanilla", "multiplier")
     assert V3_ACTIVE_BOOKS == V6_ACTIVE_BOOKS and len(ALL_BOOK_TYPES) == 7
     cfg_default = Config(deriv=DerivConfig(app_id="1089", api_token="dummy", environment=Environment.DEMO))
     assert cfg_default.active_books == V6_ACTIVE_BOOKS
@@ -112,9 +111,9 @@ def test_v3_config_and_universe():
     assert RiskConfig().mult_tp_stake_frac == 2.50
     assert RiskConfig().mult_trail_arm_frac == 0.85
     assert RiskConfig().mult_trail_lock_frac == 0.65
-    assert PROFIT_PROFILE_V3_VERSION == "profit_profile_v6_20261222"
-    assert SESSION_RESET_EPOCH >= 1797945180.0
-    print("✓ Test 1 passed: V6 Sniper portfolio (Vanilla R_25 + ONETOUCH R_25/1HZ10V + Swing Mult) verified!")
+    assert PROFIT_PROFILE_V3_VERSION == "profit_profile_v6_1_20261223"
+    assert SESSION_RESET_EPOCH >= 1797998100.0
+    print("✓ Test 1 passed: V6.1 Sniper portfolio (Vanilla R_25 + Swing Mult) verified!")
 
 
 def test_v3_strategy_gates():
@@ -332,17 +331,17 @@ def test_v3_risk_sizing_and_exits():
         sc_vn, r_vn, _ = bot._evaluate_realtime_trade_ai(tr_vn, 1.15, now=now)
         assert sc_vn and "VANILLA PEAK TRAIL" in r_vn, (sc_vn, r_vn)
 
-        # V6 Global Portfolio Daily Loss Cap: -$2.20 in vanilla + -$1.85 in touch_notouch = -$4.05 <= -$4.00 -> halts ALL books!
+        # V6.1 Global Portfolio Daily Loss Cap: -$2.20 in vanilla + -$1.85 in multiplier = -$4.05 <= -$4.00 -> halts ALL books!
         assert not bot._global_daily_loss_hit()
         bot.risk_books["vanilla"].realized_pnl_today = -2.20
-        bot.risk_books["touch_notouch"].realized_pnl_today = -1.85
+        bot.risk_books["multiplier"].realized_pnl_today = -1.85
         assert bot._global_daily_loss_hit() is True
         assert bot._risk_snapshot()["daily_limit_hit"] is True
-    print("✓ Test 3 passed: $0.85 SL/$2.50 TP, +$0.85 trail, <8s POC spike guard, Vanilla trail & V6 global -$4 cap verified!")
+    print("✓ Test 3 passed: $0.85 SL/$2.50 TP, +$0.85 trail, <8s POC spike guard, Vanilla trail & V6.1 global -$4 cap verified!")
 
 
 def test_v3_async_e2e_and_dashboard():
-    print("\n--- Test 4: Async E2E _process_symbol (BTC 1h, R_25 Turbos, stpRNG 15m) + Dashboard ---")
+    print("\n--- Test 4: Async E2E _process_symbol (BTC Mult, R_25 Vanilla, Past-Day Sync) + Dashboard ---")
     with tempfile.TemporaryDirectory() as td:
         bot = _make_bot(os.path.join(td, "v3_e2e.sqlite3"))
         bought = []
@@ -380,9 +379,9 @@ def test_v3_async_e2e_and_dashboard():
         bot.client.sell_contract = mock_sell
         bot.client.subscribe_contract = mock_sub
 
-        # Seed capabilities cleanly for BTC, R_25, 1HZ10V
+        # Seed capabilities cleanly for BTC and R_25
         syms_cfg = {s.symbol: s for s in DEFAULT_SYMBOLS}
-        for sym, freq in [("cryBTCUSD", "1h"), ("R_25", "1min"), ("1HZ10V", "1min")]:
+        for sym, freq in [("cryBTCUSD", "1h"), ("R_25", "1min")]:
             df = _make_ohlc(260, freq=freq, start="2026-12-01 00:00", drift=0.001, base=1000.0)
             sc = syms_cfg[sym]
             feed = CandleFeed(sym, sc.granularity)
@@ -401,24 +400,16 @@ def test_v3_async_e2e_and_dashboard():
             bought.append(("vanilla", cid, kw))
             return {"contract_id": cid, "buy_price": kw["stake"], "payout": 0}
 
-        async def mock_buy_tnt(**kw):
-            cid = 9000 + len(bought)
-            bought.append(("touch_notouch", cid, kw))
-            return {"contract_id": cid, "buy_price": kw["stake"], "payout": 1.45}
-
         bot.client.buy_vanilla = mock_buy_van
-        bot.client.buy_touch_notouch = mock_buy_tnt
 
         orig_eval = bot.strategy.evaluate
         def forced_v3_eval(sym, ac, frame, params, contract_type="rise_fall", unrestricted=False):
             ts = frame.index[-1]
             c = float(frame["close"].iloc[-1])
             if sym == "cryBTCUSD" and contract_type == "multiplier":
-                return Signal(sym, ac, "long", 4.6, 0.85, "trend", c, 200.0, ts, {"adx": 26.0}, {}, duration=0, duration_unit="m", duration_reason="V6 EMA9x21")
+                return Signal(sym, ac, "long", 4.6, 0.85, "trend", c, 200.0, ts, {"adx": 26.0}, {}, duration=0, duration_unit="m", duration_reason="V6.1 EMA9x21")
             if sym == "R_25" and contract_type == "vanilla":
                 return Signal(sym, ac, "long", 4.5, 0.78, "trend", c, 3.0, ts, {"adx": 20.0}, {}, duration=30, duration_unit="m", duration_reason="VANILLA 30m R_25 CALL")
-            if sym == "1HZ10V" and contract_type == "touch_notouch":
-                return Signal(sym, ac, "long", 4.0, 0.72, "high_vol", c, 0.5, ts, {"adx": 18.0}, {}, duration=3, duration_unit="m", duration_reason="ONETOUCH 3m 1HZ10V", contract_variant="ONETOUCH", barrier="+0.50", min_payout_mult=1.40)
             return None
 
         bot.strategy.evaluate = forced_v3_eval
@@ -426,11 +417,9 @@ def test_v3_async_e2e_and_dashboard():
         async def run():
             await bot._process_symbol("cryBTCUSD")
             await bot._process_symbol("R_25")
-            await bot._process_symbol("1HZ10V")
-            assert len(bought) == 3, f"Expected all 3 V6 books to open, got {bought}"
+            assert len(bought) == 2, f"Expected both V6.1 books (multiplier + vanilla) to open, got {bought}"
             assert bought[0][0] == "multiplier" and bought[0][2]["stop_loss"] == 0.85 and bought[0][2]["take_profit"] == 2.50
             assert bought[1][0] == "vanilla" and bought[1][2]["duration"] == 30 and bought[1][2]["barrier"] == "+0.00"
-            assert bought[2][0] == "touch_notouch" and bought[2][2]["contract_type"] == "ONETOUCH" and bought[2][2]["min_payout_mult"] == 1.40
 
             # Verify live POC tick triggers V3 SWING TRAIL LOCK on BTC Multiplier once peak >= +0.90 -> falls <= 65%
             btc_cid = bought[0][1]
@@ -438,26 +427,87 @@ def test_v3_async_e2e_and_dashboard():
             await bot._on_contract_update(btc_cid, {"proposal_open_contract": {"contract_id": btc_cid, "entry_tick": 1200.0, "profit": 0.68}})
             assert btc_cid in sold, f"Expected BTC V3 Swing Trail close at +0.68 <= 0.65*1.10, sold={sold}"
 
+            # Verify past-day broker backfill stores prior-day closed trades without counting toward today's cap
+            from datetime import datetime, timezone, timedelta
+            ist = timezone(timedelta(hours=5, minutes=30))
+            midnight_ist = int(datetime.now(timezone.utc).astimezone(ist).replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc).timestamp())
+            yest_ts = midnight_ist - 3600
+            async def mock_req(payload):
+                if payload.get("date_to") and payload["date_to"] < midnight_ist:
+                    return {"profit_table": {"transactions": [
+                        {"contract_id": 991001, "purchase_time": yest_ts, "sell_time": yest_ts + 180,
+                         "buy_price": 1.0, "sell_price": 2.15, "contract_type": "MULTUP", "shortcode": "MULTUP_R_75_1.00_50"}
+                    ]}}
+                return {"profit_table": {"transactions": []}}
+            bot.client.request = mock_req
+            await bot._sync_recent_broker_trades(include_past_days=True)
+            assert bot.store.get_day_stats(1)["total_trades"] >= 1
+            assert bot.store.get_day_stats(0)["total_trades"] == 0, "Past-day sync must not count toward today's cap!"
+
         asyncio.run(run())
         bot.strategy.evaluate = orig_eval
 
-    # Test Dashboard HTTP 200 across all 3 active V3 tabs
+    # Test Active-Only Dashboard HTML + Past Day Performance selector (?day=YYYY-MM-DD) + Reset Isolation
     orig_dir = os.getcwd()
-    try:
-        server = ThreadingHTTPServer(("127.0.0.1", 0), app.StatusHandler)
-        port = server.server_address[1]
-        th = threading.Thread(target=server.serve_forever, daemon=True)
-        th.start()
-        for q in ("/", "/?tab=multiplier", "/?tab=turbos", "/?tab=rise_fall", "/?tab=vanilla", "/?tab=touch_notouch", "/?tab=higher_lower", "/?tab=accumulator"):
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}{q}", timeout=5) as resp:
-                assert resp.status == 200
-                html = resp.read().decode("utf-8")
-                assert "V6 Swing FX, Crypto &amp; R_75 Donchian20 ($1)" in html or "V6 Swing FX, Crypto" in html
-                assert "ONETOUCH Only: R_25" in html and "30m R_25 CALL / Strict PUT" in html
-        server.shutdown()
-        server.server_close()
-    finally:
-        os.chdir(orig_dir)
+    with tempfile.TemporaryDirectory() as td_dash:
+        os.makedirs(os.path.join(td_dash, "data"), exist_ok=True)
+        os.chdir(td_dash)
+        try:
+            from memory_and_learning import MemoryStore
+            from datetime import datetime, timezone, timedelta
+            store = MemoryStore(os.path.join(td_dash, "data", "bot_memory.sqlite3"))
+            ist = timezone(timedelta(hours=5, minutes=30))
+            now_ist = datetime.now(timezone.utc).astimezone(ist)
+            midnight_ist = now_ist.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc).timestamp()
+            yest_dt = now_ist - timedelta(days=1)
+            yest_iso = yest_dt.strftime("%Y-%m-%d")
+            yest_ts = midnight_ist - 7200
+            pre_reset_ts = midnight_ist + 1800
+            post_reset_ts = max(time.time() - 30.0, SESSION_RESET_EPOCH + 10.0)
+            with store._lock, store._db:
+                store._db.execute(
+                    "INSERT INTO trades (contract_id, symbol, contract_type, direction, stake, entry_price, entry_time, exit_time, pnl, status, regime) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    (7001, "R_75", "multiplier", "long", 1.0, 100.0, yest_ts, yest_ts + 300, 2.40, "closed", "trend"),
+                )
+                store._db.execute(
+                    "INSERT INTO trades (contract_id, symbol, contract_type, direction, stake, entry_price, entry_time, exit_time, pnl, status, regime) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    (7002, "R_25", "touch_notouch", "long", 1.0, 100.0, pre_reset_ts, pre_reset_ts + 180, -3.10, "closed", "range"),
+                )
+                store._db.execute(
+                    "INSERT INTO trades (contract_id, symbol, contract_type, direction, stake, entry_price, entry_time, exit_time, pnl, status, regime) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    (7003, "R_25", "vanilla", "long", 1.0, 100.0, post_reset_ts, post_reset_ts + 180, 1.50, "closed", "trend"),
+                )
+            store._db.close()
+
+            server = ThreadingHTTPServer(("127.0.0.1", 0), app.StatusHandler)
+            port = server.server_address[1]
+            th = threading.Thread(target=server.serve_forever, daemon=True)
+            th.start()
+            try:
+                for q in ("/", "/?tab=multiplier", "/?tab=vanilla", "/?tab=turbos", "/?tab=touch_notouch"):
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}{q}", timeout=5) as resp:
+                        assert resp.status == 200
+                        html = resp.read().decode("utf-8")
+                        assert "V6.1 Swing FX, Crypto & R_75 Donchian20 ($1)" in html
+                        assert "30m R_25 CALL / Strict PUT" in html
+                        assert "Past Day Performance" in html and yest_iso in html
+                        assert "+$1.50" in html and "-$3.10" not in html
+                        for retired in ("🚀 Turbos", "⚡ Rise / Fall", "🎯 Higher / Lower", "📈 Accumulators", "📍 Touch / No Touch", "/?mode=turbos", "/?mode=rise_fall", "/?mode=hybrid"):
+                            assert retired not in html, f"Retired method UI leak in dashboard: {retired}"
+
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/?day={yest_iso}&tab=multiplier", timeout=5) as resp:
+                    assert resp.status == 200
+                    html_yest = resp.read().decode("utf-8")
+                    assert "Viewing Historical Day:" in html_yest
+                    assert "+$2.40" in html_yest and "R_75" in html_yest
+            finally:
+                server.shutdown()
+                server.server_close()
+        finally:
+            os.chdir(orig_dir)
 
     # Test V5 LowPayoutGuard + Weekend closure & FX flatten helpers
     assert _is_fx_weekend_closed(pd.Timestamp("2026-12-18 21:45", tz="UTC").timestamp()) is True

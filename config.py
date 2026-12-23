@@ -22,9 +22,9 @@ except ImportError:  # pragma: no cover
 LIVE_CONFIRMATION_PHRASE = "I_UNDERSTAND_THE_RISKS"
 
 
-# Clean reset cutoff (2026-12-22 18:43 IST) so earlier pre-V6 daily losses do not lock V6 tonight;
-# normal 00:00 IST daily limits resume automatically tomorrow (2026-12-23 onward).
-SESSION_RESET_EPOCH: float = 1797945180.0
+# Clean reset cutoff (2026-12-23 09:25 IST) so Dec 23 morning Touch/No Touch -$4.10 does not lock today;
+# normal 00:00 IST daily limits resume automatically tomorrow (2026-12-24 onward).
+SESSION_RESET_EPOCH: float = 1797998100.0
 
 
 def get_session_reset_epoch() -> float:
@@ -33,7 +33,7 @@ def get_session_reset_epoch() -> float:
     return max(SESSION_RESET_EPOCH, env_ep)
 
 
-PROFIT_PROFILE_V2_VERSION: str = "profit_profile_v6_20261222"
+PROFIT_PROFILE_V2_VERSION: str = "profit_profile_v6_1_20261223"
 PROFIT_PROFILE_V3_VERSION: str = PROFIT_PROFILE_V2_VERSION
 
 # V3 removes all losing instruments and books outright rather than carrying 50 paused pairs;
@@ -74,7 +74,6 @@ ALL_BOOK_TYPES: Tuple[str, ...] = (
 V6_ACTIVE_BOOKS: Tuple[str, ...] = (
     "vanilla",
     "multiplier",
-    "touch_notouch",
 )
 
 V3_ACTIVE_BOOKS: Tuple[str, ...] = V6_ACTIVE_BOOKS
@@ -119,9 +118,8 @@ class SymbolConfig:
     supports_accumulator: bool = True
 
 
-# NOTE: V6 Real-Money Sniper Portfolio — focuses exclusively on validated OOS edges:
+# NOTE: V6.1 Real-Money Sniper Portfolio — focuses exclusively on validated OOS edges:
 #   - VANILLA: 30m R_25 (CALL + strict low-ADX/strong-body PUT inside 06-12|18-24 IST)
-#   - TOUCH_NOTOUCH: ONETOUCH ONLY (R_25 ADX<20 excl 09-15 IST + 1HZ10V 06-12 IST ADX<22)
 #   - MULTIPLIER: R_75 M5 Donchian20 x50 + high-ADX Crypto/Gold/FX swings
 DEFAULT_SYMBOLS: Tuple[SymbolConfig, ...] = (
     # Real Macro Multipliers (5m BTC ADX>=25 24/7, 15m ETH Donchian20, 15m XAU EMA/ADX>=25 & FX 12-24 IST)
@@ -149,16 +147,13 @@ DEFAULT_SYMBOLS: Tuple[SymbolConfig, ...] = (
     SymbolConfig("frxAUDUSD", AssetClass.FOREX, multiplier=300, granularity=900,
                  supports_multiplier=True, supports_rise_fall=False, supports_turbos=False,
                  supports_vanilla=False, supports_higher_lower=False, supports_touch_notouch=False, supports_accumulator=False),
-    # Verified Synthetic V6 Specialists (R_25 Vanilla+Onetouch, R_75 M5 Multiplier, 1HZ10V Morning Onetouch)
+    # Verified Synthetic V6.1 Specialists (R_25 Vanilla 30m, R_75 M5 Multiplier)
     SymbolConfig("R_25", AssetClass.SYNTHETIC, multiplier=200, granularity=60,
                  supports_multiplier=False, supports_rise_fall=False, supports_turbos=False,
-                 supports_vanilla=True, supports_higher_lower=False, supports_touch_notouch=True, supports_accumulator=False),
+                 supports_vanilla=True, supports_higher_lower=False, supports_touch_notouch=False, supports_accumulator=False),
     SymbolConfig("R_75", AssetClass.SYNTHETIC, multiplier=50, granularity=60,
                  supports_multiplier=True, supports_rise_fall=False, supports_turbos=False,
                  supports_vanilla=False, supports_higher_lower=False, supports_touch_notouch=False, supports_accumulator=False),
-    SymbolConfig("1HZ10V", AssetClass.SYNTHETIC, multiplier=400, granularity=60,
-                 supports_multiplier=False, supports_rise_fall=False, supports_turbos=False,
-                 supports_vanilla=False, supports_higher_lower=False, supports_touch_notouch=True, supports_accumulator=False),
 )
 
 

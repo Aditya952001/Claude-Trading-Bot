@@ -883,14 +883,15 @@ class TradingBot:
         except Exception as exc:
             log.warning("Could not reconcile broker portfolio on startup: %s", exc)
 
-    async def _sync_recent_broker_trades(self) -> None:
+    async def _sync_recent_broker_trades(self, include_past_days: bool = False) -> None:
         """Reconciles closed contracts from Deriv profit table with pagination.
-        Ensures 100% of today's trades and PnL survive container restarts."""
+        Ensures today's post-reset trades survive container restarts and optionally
+        backfills up to 7 past IST days for dashboard history without affecting today's risk cap."""
         try:
             ist = timezone(timedelta(hours=5, minutes=30))
             now_ist = datetime.now(timezone.utc).astimezone(ist)
-            today_start = int(now_ist.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc).timestamp())
-            today_start = max(today_start, int(get_session_reset_epoch()))
+            midnight_ist = int(now_ist.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc).timestamp())
+            today_start = max(midnight_ist, int(get_session_reset_epoch()))
 
             current_date_to = None
             total_synced = 0
@@ -932,6 +933,39 @@ class TradingBot:
 
             if total_synced > 0:
                 log.info("Broker trade sync: Reconciled %d closed contracts from Deriv profit table for today", total_synced)
+
+            # Backfill previous 7 IST days once per day (strictly < midnight_ist) for dashboard history
+            if include_past_days and self.store and hasattr(self.store, "set_kv"):
+                today_key = now_ist.strftime("%Y-%m-%d")
+                if self.store.get_kv("past_days_synced_date") != today_key:
+                    past_start = midnight_ist - (7 * 86400)
+                    past_date_to = midnight_ist - 1
+                    past_synced = 0
+                    for _ in range(5):
+                        try:
+                            p_res = await self.client.request({
+                                "profit_table": 1,
+                                "description": 1,
+                                "limit": 100,
+                                "sort": "DESC",
+                                "date_from": past_start,
+                                "date_to": past_date_to,
+                            })
+                        except Exception as p_exc:
+                            log.warning("Past-day broker history sync notice: %s", p_exc)
+                            break
+                        p_txs = p_res.get("profit_table", {}).get("transactions", [])
+                        if not p_txs:
+                            break
+                        past_synced += self.store.sync_broker_transactions(p_txs)
+                        oldest_past = int(p_txs[-1].get("purchase_time", 0))
+                        if oldest_past <= past_start or len(p_txs) < 100:
+                            break
+                        past_date_to = oldest_past - 1
+                        await asyncio.sleep(0.35)
+                    self.store.set_kv("past_days_synced_date", today_key)
+                    if past_synced > 0:
+                        log.info("Past-day broker sync: Backfilled %d settled trades across prior 7 IST days", past_synced)
         except Exception as exc:
             log.warning("Broker trade sync skipped: %s", exc)
 
@@ -957,7 +991,7 @@ class TradingBot:
 
         # Recover trades that were open when we last stopped (local + broker)
         await self._recover_open_trades()
-        await self._sync_recent_broker_trades()
+        await self._sync_recent_broker_trades(include_past_days=True)
 
         # Reconcile full day risk ledger from broker database (full day record preserved)
         fresh_test = os.getenv("FRESH_TEST_SESSION_TODAY", "false").lower() in ("true", "1", "yes")
