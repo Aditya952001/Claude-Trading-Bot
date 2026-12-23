@@ -145,6 +145,7 @@ class MemoryStore:
             "ALTER TABLE trades ADD COLUMN contract_type TEXT DEFAULT 'multiplier'",
             "ALTER TABLE trades ADD COLUMN peak_profit REAL DEFAULT 0.0",
             "ALTER TABLE trades ADD COLUMN exit_reason TEXT DEFAULT ''",
+            "ALTER TABLE trades ADD COLUMN strategy_version TEXT DEFAULT 'v6'",
         ):
             try:
                 self._db.execute(ddl)
@@ -296,15 +297,28 @@ class MemoryStore:
                     or "turboslong" in raw_tag or "higher" in raw_tag or "onetouch" in raw_tag
                     or "accu" in raw_tag
                 ) else "short"
+                kv_row = self._db.execute("SELECT value FROM kv WHERE key=?", (f"cid_track:{cid}",)).fetchone()
+                if kv_row and kv_row["value"] in ("v6", "v7"):
+                    sv = str(kv_row["value"])
+                else:
+                    sym_u = sym.upper()
+                    if ctype == "multiplier" and sym_u in ("R_50", "R_10", "1HZ10V"):
+                        sv = "v7"
+                    elif ctype == "vanilla" and sym_u == "R_25":
+                        eps = [int(p) for p in str(t.get("shortcode", "")).split("_") if p.isdigit() and len(p) == 10]
+                        dur_m = round((eps[1] - eps[0]) / 60.0) if len(eps) >= 2 else 30
+                        sv = "v7" if dur_m < 20 else "v6"
+                    else:
+                        sv = "v6"
                 self._db.execute(
                     """
                     INSERT OR IGNORE INTO trades (
                         contract_id, symbol, asset_class, direction, status,
                         entry_time, exit_time, entry_price, exit_price,
-                        stake, multiplier, risk_amount, pnl, score, contract_type
-                    ) VALUES (?, ?, ?, ?, 'closed', ?, ?, 0.0, 0.0, ?, 0, ?, ?, 4.0, ?)
+                        stake, multiplier, risk_amount, pnl, score, contract_type, strategy_version
+                    ) VALUES (?, ?, ?, ?, 'closed', ?, ?, 0.0, 0.0, ?, 0, ?, ?, 4.0, ?, ?)
                     """,
-                    (cid, sym, "synced", direction, p_time, s_time, buy, buy, pnl, ctype)
+                    (cid, sym, "synced", direction, p_time, s_time, buy, buy, pnl, ctype, sv)
                 )
                 inserted += 1
         return inserted
@@ -333,14 +347,18 @@ class MemoryStore:
                              (time.time(), json.dumps(report)))
 
     def get_symbol_stats(self, symbol: str, limit: int = 15, today_only: bool = True,
-                         contract_type: Optional[str] = None, min_entry_ts: float = 0.0) -> dict:
-        """Query symbol stats, optionally scoped to a specific contract_type (book) & reset cutoff."""
+                         contract_type: Optional[str] = None, min_entry_ts: float = 0.0,
+                         strategy_version: Optional[str] = None) -> dict:
+        """Query symbol stats, optionally scoped to contract_type, strategy_version & reset cutoff."""
         with self._lock:
             clauses = ["symbol=?", "status='closed'", "pnl IS NOT NULL"]
             args: list = [symbol]
             if contract_type:
                 clauses.append("contract_type=?")
                 args.append(contract_type)
+            if strategy_version:
+                clauses.append("COALESCE(strategy_version, 'v6')=?")
+                args.append(strategy_version)
             if today_only:
                 clauses.append("date(entry_time, 'unixepoch', '+330 minutes') = date('now', '+330 minutes')")
                 min_ep = get_session_reset_epoch()
@@ -491,8 +509,9 @@ class MemoryStore:
         return streak
 
     def get_day_stats(self, offset: int = 0, basis: str = "entry",
-                      contract_type: Optional[str] = None) -> dict:
-        """Closed-trade aggregate for one day, optionally scoped to one book."""
+                      contract_type: Optional[str] = None,
+                      strategy_version: Optional[str] = None) -> dict:
+        """Closed-trade aggregate for one day, optionally scoped to one book/version."""
         offset = max(0, int(offset))
         day_expr = "date('now', '+330 minutes')" if offset == 0 else f"date('now', '+330 minutes', '-{offset} day')"
         time_col = "entry_time" if basis == "entry" else "COALESCE(exit_time, entry_time)"
@@ -509,6 +528,9 @@ class MemoryStore:
         if contract_type:
             clauses.append("contract_type=?")
             args.append(contract_type)
+        if strategy_version:
+            clauses.append("COALESCE(strategy_version, 'v6')=?")
+            args.append(strategy_version)
         with self._lock:
             row = self._db.execute(
                 "SELECT COUNT(*) AS n, "

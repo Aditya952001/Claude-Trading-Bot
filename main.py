@@ -27,7 +27,7 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Dict, Optional
 
-from config import (ALL_BOOK_TYPES, AssetClass, Config, Environment,
+from config import (ALL_BOOK_TYPES, ALL_TRACKS, AssetClass, Config, Environment,
                     PROFIT_PROFILE_PAUSED_PAIRS, PROFIT_PROFILE_V2_VERSION,
                     RiskConfig, SymbolConfig, TradeMode, get_session_reset_epoch)
 from deriv_client import CandleFeed, DerivAPIError, DerivClient
@@ -35,8 +35,9 @@ from gemini_advisor import GeminiAdvisor
 from memory_and_learning import MemoryStore, SelfLearner
 from risk_manager import (HARD_MAX_TOTAL_OPEN_RISK, OpenPosition, RiskManager,
                           TradeIntent)
-from strategy_engine import (StrategyEngine, compute_indicators,
-                             mult_symbol_excluded, rf_symbol_excluded, symbol_excluded)
+from strategy_engine import (_V6_MULT_SPECS, _V7_MULT_SPECS, StrategyEngine,
+                             compute_indicators, mult_symbol_excluded,
+                             rf_symbol_excluded, symbol_excluded)
 from deriv_timemachine import DerivTimeMachine
 from deriv_exit_planner import DerivExitPlanner, BracketExitPlan
 from telegram_notifier import TelegramNotifier
@@ -71,6 +72,8 @@ class ActiveTradeTracker:
     max_payout: float = 0.0
     expiry_time: float = 0.0
     is_valid_to_sell: bool = False
+    strategy_version: str = "v6"
+    book_key: str = ""
 
 
 def _safe_exit_ts(poc: dict, entry_time: float = 0.0) -> float:
@@ -124,7 +127,7 @@ class TradingBot:
         is_demo = (cfg.deriv.environment is Environment.DEMO)
         unbounded = (is_demo and cfg.trade_mode is TradeMode.ARENA and bool(getattr(cfg, "arena_unrestricted", False)))
         self._unbounded_demo = unbounded
-        self._last_global_veto_min = -1
+        self._last_global_veto_min: Dict[str, int] = {}
         self.learner = SelfLearner(self.store, cfg.learning, allow_regime_blocks=not unbounded)
         if self.store and hasattr(self.store, "set_kv"):
             reset_ep = get_session_reset_epoch()
@@ -145,12 +148,18 @@ class TradingBot:
                         pass
                 for b in ALL_BOOK_TYPES:
                     self.store.set_kv(f"risk_state:{b}", "")
+                    for t in ALL_TRACKS:
+                        self.store.set_kv(f"risk_state:{t}:{b}", "")
                 self.store.set_kv("paused_pairs", json.dumps(sorted(PROFIT_PROFILE_PAUSED_PAIRS)))
                 self.store.set_kv("profit_profile_reset_key", reset_tag)
             if self.store.get_kv("profit_profile_version") != PROFIT_PROFILE_V2_VERSION:
                 self.store.set_kv("paused_pairs", json.dumps(sorted(PROFIT_PROFILE_PAUSED_PAIRS)))
                 for b in ALL_BOOK_TYPES:
                     self.store.set_kv(f"adaptive_bench:{b}", "{}")
+                    self.store.set_kv(f"risk_state:{b}", "")
+                    for t in ALL_TRACKS:
+                        self.store.set_kv(f"adaptive_bench:{t}:{b}", "{}")
+                        self.store.set_kv(f"risk_state:{t}:{b}", "")
                 self.store.set_kv("v2_epoch", str(time.time()))
                 self.store.set_kv("profit_profile_version", PROFIT_PROFILE_V2_VERSION)
         mult_slots = 200 if unbounded else 3
@@ -164,13 +173,18 @@ class TradingBot:
             max_daily_loss_usd=0.0 if unbounded else float(getattr(cfg, "per_book_daily_loss_usd", 3.00) or 3.00),
         )
 
+        self._tracks: tuple[str, ...] = (
+            tuple(getattr(cfg, "active_tracks", ALL_TRACKS) or ALL_TRACKS)
+            if cfg.trade_mode is TradeMode.ARENA else ("v6",)
+        )
         if cfg.trade_mode is TradeMode.ARENA:
             self.risk_books = {
-                b: RiskManager(
+                f"{t}:{b}": RiskManager(
                     mult_risk_cfg if b == "multiplier" else (rf_risk_cfg if b == "rise_fall" else book_risk_cfg),
-                    store=self.store, rf_asset_classes=cfg.rf_allowed_assets, book=b,
+                    store=self.store, rf_asset_classes=cfg.rf_allowed_assets, book=f"{t}:{b}",
                     unbounded_demo=unbounded,
                 )
+                for t in self._tracks
                 for b in getattr(cfg, "active_books", ALL_BOOK_TYPES)
             }
         elif cfg.trade_mode is TradeMode.HYBRID and cfg.hybrid_isolated_risk:
@@ -204,7 +218,12 @@ class TradingBot:
         elif cfg.trade_mode is TradeMode.TURBOS:
             self.risk = self.risk_books["turbos"]
         else:
-            self.risk = self.risk_books.get("multiplier") or next(iter(self.risk_books.values()))
+            self.risk = (
+                self.risk_books.get("multiplier")
+                or self.risk_books.get("v6:multiplier")
+                or self.risk_books.get("v7:multiplier")
+                or next(iter(self.risk_books.values()))
+            )
         # Equity for sizing/limits must include the other book's open stakes.
         for name, book in self.risk_books.items():
             others = [b for n, b in self.risk_books.items() if n != name and b is not book]
@@ -251,7 +270,11 @@ class TradingBot:
         self._in_flight_orders: set[tuple[str, str]] = set()
         self._pair_last_open: Dict[tuple[str, str], float] = {}
         self._pair_meta: Dict[tuple[str, str], dict] = {}
-        self._arena_capabilities: Dict[str, Dict[str, dict]] = {b: {} for b in ALL_BOOK_TYPES}
+        cap_keys = (
+            [f"{t}:{b}" for t in self._tracks for b in ALL_BOOK_TYPES]
+            if cfg.trade_mode is TradeMode.ARENA else list(ALL_BOOK_TYPES)
+        )
+        self._arena_capabilities: Dict[str, Dict[str, dict]] = {b: {} for b in cap_keys}
         self._finalized: set[int] = set()
         self._entry_set: set[int] = set()
         self._shadow_open: Dict[tuple[str, str], dict] = {}
@@ -264,9 +287,31 @@ class TradingBot:
     # ------------------------------------------------------------------ #
     # Strategy isolation helpers
     # ------------------------------------------------------------------ #
-    def _book_for(self, contract_type: str) -> RiskManager:
-        """Return the risk ledger that owns this contract type."""
-        return self.risk_books.get(contract_type) or self.risk_books.get("multiplier") or self.risk
+    def _active_tracks(self) -> tuple[str, ...]:
+        if self.cfg.trade_mode is TradeMode.ARENA:
+            return tuple(getattr(self.cfg, "active_tracks", ALL_TRACKS) or ALL_TRACKS)
+        return ("v6",)
+
+    def _book_key(self, contract_type: str, strategy_version: str = "v6") -> str:
+        """Canonical ledger key (`v6:vanilla` in parallel ARENA mode, or bare contract_type)."""
+        sv = str(strategy_version or "v6").lower()
+        key = f"{sv}:{contract_type}"
+        if key in self.risk_books:
+            return key
+        return contract_type
+
+    def _book_for(self, contract_type: str, strategy_version: Optional[str] = None) -> RiskManager:
+        """Return the risk ledger that owns this (strategy_version, contract_type)."""
+        if ":" in contract_type and contract_type in self.risk_books:
+            return self.risk_books[contract_type]
+        if strategy_version:
+            k = f"{str(strategy_version).lower()}:{contract_type}"
+            if k in self.risk_books:
+                return self.risk_books[k]
+        for cand in (contract_type, f"v6:{contract_type}", f"v7:{contract_type}"):
+            if cand in self.risk_books:
+                return self.risk_books[cand]
+        return self.risk_books.get("multiplier") or self.risk
 
     def _active_books(self) -> tuple[str, ...]:
         m = self.cfg.trade_mode
@@ -307,7 +352,7 @@ class TradingBot:
         return "multiplier"
 
     def _reconcile_books_from_store(self, balance: float, verbose: bool = False) -> None:
-        """Reconcile every isolated risk book strictly from its own contract_type stats today."""
+        """Reconcile every isolated risk book strictly from its own (track, contract_type) stats today."""
         if not (self.store and hasattr(self.store, "get_day_stats")):
             return
         try:
@@ -317,10 +362,19 @@ class TradingBot:
                 if id(book) in seen_books:
                     continue
                 seen_books.add(id(book))
+                if ":" in name:
+                    sv, ct = name.split(":", 1)
+                else:
+                    sv, ct = None, name
                 try:
-                    b_stats = self.store.get_day_stats(0, "entry", contract_type=name if multi_book else None)
+                    b_stats = self.store.get_day_stats(
+                        0, "entry", contract_type=ct if multi_book else None, strategy_version=sv
+                    )
                 except TypeError:
-                    b_stats = self.store.get_day_stats(0, "entry")
+                    try:
+                        b_stats = self.store.get_day_stats(0, "entry", contract_type=ct if multi_book else None)
+                    except TypeError:
+                        b_stats = self.store.get_day_stats(0, "entry")
                 b_pnl = float(b_stats.get("pnl", 0.0) or 0.0)
                 b_trades = int(b_stats.get("total_trades", 0) or 0)
                 book.realized_pnl_today = b_pnl
@@ -345,20 +399,32 @@ class TradingBot:
                 return book
         return None
 
-    def _global_daily_loss_hit(self) -> bool:
-        """Halt ALL books once combined realized daily PnL hits -global_daily_loss_usd."""
+    def _track_realized_pnl(self, track: str) -> float:
+        """Sum today's realized PnL across ledgers belonging to `track`."""
+        seen = set()
+        total = 0.0
+        prefix = f"{track}:"
+        for name, book in self.risk_books.items():
+            belongs = name.startswith(prefix) or (track == "v6" and ":" not in name)
+            if belongs and id(book) not in seen:
+                seen.add(id(book))
+                total += float(getattr(book, "realized_pnl_today", 0.0) or 0.0)
+        return total
+
+    def _global_daily_loss_hit(self, track: Optional[str] = None) -> bool:
+        """Independent per-track daily loss circuit breaker (-global_daily_loss_usd per track).
+        V6 and V7 each get their own -$4.00 daily allowance so neither halts the other.
+        When `track` is None, returns True only when EVERY active track is halted.
+        """
         if getattr(self, "_unbounded_demo", False):
             return False
         lim = float(getattr(self.cfg, "global_daily_loss_usd", 0.0) or 0.0)
         if lim <= 0:
             return False
-        seen = set()
-        total_pnl = 0.0
-        for book in self.risk_books.values():
-            if id(book) not in seen:
-                seen.add(id(book))
-                total_pnl += float(getattr(book, "realized_pnl_today", 0.0) or 0.0)
-        return total_pnl <= -lim
+        if track is not None:
+            return self._track_realized_pnl(track) <= -lim
+        tracks = self._active_tracks()
+        return all(self._global_daily_loss_hit(t) for t in tracks)
 
     def _risk_snapshot(self) -> dict:
         """Aggregate status across all active isolated books."""
@@ -519,13 +585,29 @@ class TradingBot:
 
         mode = self.cfg.trade_mode
         active_books = set(self._active_books())
+        active_tracks = self._active_tracks()
+        cap_targets = (
+            [f"{t}:{b}" for t in active_tracks for b in active_books]
+            if mode is TradeMode.ARENA else list(active_books)
+        )
         stake = float(self.cfg.risk.fixed_stake if self.cfg.risk.fixed_stake > 0 else 1.0)
         targets = list(symbols_subset) if symbols_subset is not None else list(self.cfg.symbols)
-        log.info("Validating %d symbols under trade mode: %s (active_books=%s, stake=$%.2f)",
-                 len(targets), mode.value.upper(), sorted(active_books), stake)
+        log.info("Validating %d symbols under trade mode: %s (tracks=%s, active_books=%s, stake=$%.2f)",
+                 len(targets), mode.value.upper(), list(active_tracks), sorted(active_books), stake)
 
         def _cap_rec(sym: str, asset_cls: str, eligible: bool, reason: str = "", info_txt: str = "") -> dict:
             return {"symbol": sym, "asset_class": asset_cls, "eligible": eligible, "reason": reason, "info": info_txt}
+
+        def _set_cap(book_name: str, sym: str, asset_cls: str, eligible: bool, reason: str = "", info_txt: str = "") -> None:
+            if mode is TradeMode.ARENA:
+                for t in active_tracks:
+                    self._arena_capabilities.setdefault(f"{t}:{book_name}", {})[sym] = _cap_rec(
+                        sym, asset_cls, eligible, reason, info_txt
+                    )
+            else:
+                self._arena_capabilities.setdefault(book_name, {})[sym] = _cap_rec(
+                    sym, asset_cls, eligible, reason, info_txt
+                )
 
         for sc in targets:
             if not sc.enabled:
@@ -535,8 +617,10 @@ class TradingBot:
                 s_info = market_status[sc.symbol]
                 if s_info.get("exchange_is_open") == 0 or s_info.get("is_trading_suspended") == 1:
                     log.info("%s: market is closed or suspended; skipping", sc.symbol)
-                    for b in active_books:
-                        self._arena_capabilities[b][sc.symbol] = _cap_rec(sc.symbol, sc.asset_class.value, False, "market_closed")
+                    for ck in cap_targets:
+                        self._arena_capabilities.setdefault(ck, {})[sc.symbol] = _cap_rec(
+                            sc.symbol, sc.asset_class.value, False, "market_closed"
+                        )
                     continue
 
             try:
@@ -546,18 +630,44 @@ class TradingBot:
 
             # 1. Multiplier
                 mult_contracts = [c for c in avail if c.get("contract_category") == "multiplier"]
-                has_mult = sc.supports_multiplier and ("multiplier" in active_books) and len(mult_contracts) > 0
+                has_mult_raw = sc.supports_multiplier and ("multiplier" in active_books) and len(mult_contracts) > 0
                 eff_mult = sc.multiplier
-                if has_mult:
+                if has_mult_raw:
                     allowed = mult_contracts[0].get("multiplier_range", [])
                     if allowed and eff_mult not in allowed:
                         eff_mult = min(allowed, key=lambda x: abs(x - eff_mult))
-                mult_min = 5 if (sc.symbol.upper() in ("R_50", "R_75") and sc.granularity == 60) else max(1, sc.granularity // 60)
-                self._arena_capabilities["multiplier"][sc.symbol] = _cap_rec(
-                    sc.symbol, sc.asset_class.value, has_mult,
-                    "" if has_mult else ("v3_excluded" if not sc.supports_multiplier else "unsupported"),
-                    f"{mult_min}m • x{eff_mult}" if has_mult else ""
-                )
+                sym_u = sc.symbol.upper()
+                has_mult = False
+                if mode is TradeMode.ARENA:
+                    for t in active_tracks:
+                        spec_tbl = _V7_MULT_SPECS if t == "v7" else _V6_MULT_SPECS
+                        spec = spec_tbl.get(sym_u)
+                        t_ok = bool(has_mult_raw and spec)
+                        has_mult = has_mult or t_ok
+                        if not has_mult_raw:
+                            m_reason = "v3_excluded" if not sc.supports_multiplier else ("unsupported" if "multiplier" in active_books else "disabled")
+                            m_info = ""
+                        elif not spec:
+                            m_reason = "v7_only" if (t == "v6" and sym_u in _V7_MULT_SPECS) else ("v6_only" if (t == "v7" and sym_u in _V6_MULT_SPECS) else "v3_excluded")
+                            m_info = ""
+                        else:
+                            m_reason = ""
+                            if t == "v7":
+                                mult_min = 5 if sc.granularity <= 300 else 15
+                            else:
+                                mult_min = 15 if sym_u == "FRXEURUSD" else (5 if (sym_u in ("R_50", "R_75") and sc.granularity == 60) else max(1, sc.granularity // 60))
+                            m_info = f"{mult_min}m • x{eff_mult} ({spec[0]})"
+                        self._arena_capabilities.setdefault(f"{t}:multiplier", {})[sc.symbol] = _cap_rec(
+                            sc.symbol, sc.asset_class.value, t_ok, m_reason, m_info
+                        )
+                else:
+                    has_mult = has_mult_raw
+                    mult_min = 5 if (sym_u in ("R_50", "R_75") and sc.granularity == 60) else max(1, sc.granularity // 60)
+                    _set_cap(
+                        "multiplier", sc.symbol, sc.asset_class.value, has_mult,
+                        "" if has_mult else ("v3_excluded" if not sc.supports_multiplier else "unsupported"),
+                        f"{mult_min}m • x{eff_mult}" if has_mult else ""
+                    )
 
                 # 2. Rise/Fall (V3 strictly curated to verified 15m stpRNG edge)
                 rf_contracts = [c for c in avail if c.get("contract_category") == "callput" and c.get("contract_type") in ("CALL", "PUT")]
@@ -565,9 +675,9 @@ class TradingBot:
                 rf_dur_ok = has_rf and (sc.asset_class != AssetClass.FOREX or any("m" in str(c.get("min_contract_duration", "")) for c in rf_contracts))
                 rf_ok = has_rf and rf_dur_ok and (mode is TradeMode.ARENA or self._rf_asset_allowed(sc))
                 rf_reason = "" if rf_ok else ("v3_excluded" if not sc.supports_rise_fall else ("unsupported" if not rf_contracts else "policy_excluded"))
-                rf_dur_lbl = "5m Calm MR" if (rf_ok and sc.symbol.upper() == "STPRNG") else (f"{self.cfg.rise_fall_duration}{self.cfg.rise_fall_duration_unit}")
-                self._arena_capabilities["rise_fall"][sc.symbol] = _cap_rec(
-                    sc.symbol, sc.asset_class.value, rf_ok, rf_reason, f"{rf_dur_lbl} CALL/PUT" if rf_ok else ""
+                rf_dur_lbl = "5m Calm MR" if (rf_ok and sym_u == "STPRNG") else (f"{self.cfg.rise_fall_duration}{self.cfg.rise_fall_duration_unit}")
+                _set_cap(
+                    "rise_fall", sc.symbol, sc.asset_class.value, rf_ok, rf_reason, f"{rf_dur_lbl} CALL/PUT" if rf_ok else ""
                 )
 
                 # 3. Turbos (probe min_stake <= stake & valid payout_per_point)
@@ -601,28 +711,21 @@ class TradingBot:
                         fee = max(0.0, 1.0 - float(ppp_val) * dist)
                         has_turbos = True
                         self._pair_meta[("turbos", sc.symbol)] = {"ppp": ppp_val, "fee": fee, "dist": dist}
-                        self._arena_capabilities["turbos"][sc.symbol] = _cap_rec(
-                            sc.symbol, sc.asset_class.value, True, "", f"30m • {ppp_val}/pt • ${fee:.3f} fee"
-                        )
+                        _set_cap("turbos", sc.symbol, sc.asset_class.value, True, "", f"30m • {ppp_val}/pt • ${fee:.3f} fee")
                     except Exception as exc:
                         if isinstance(exc, DerivAPIError) and exc.code == "RateLimit":
                             has_turbos = True
                             self._pair_meta[("turbos", sc.symbol)] = {"ppp": "0.1", "fee": 0.0, "dist": 0.0}
-                            self._arena_capabilities["turbos"][sc.symbol] = _cap_rec(
-                                sc.symbol, sc.asset_class.value, True, "", "30m • auto ppp"
-                            )
+                            _set_cap("turbos", sc.symbol, sc.asset_class.value, True, "", "30m • auto ppp")
                         else:
-                            self._arena_capabilities["turbos"][sc.symbol] = _cap_rec(
-                                sc.symbol, sc.asset_class.value, False, str(exc)[:48]
-                            )
+                            _set_cap("turbos", sc.symbol, sc.asset_class.value, False, str(exc)[:48])
                 else:
-                    self._arena_capabilities["turbos"][sc.symbol] = _cap_rec(
-                        sc.symbol, sc.asset_class.value, False, "v3_excluded" if not sc.supports_turbos else "unsupported"
-                    )
+                    _set_cap("turbos", sc.symbol, sc.asset_class.value, False, "v3_excluded" if not sc.supports_turbos else "unsupported")
 
-                # 4. Vanilla (disabled in V3 unless explicitly requested by active_books + supports_vanilla)
+                # 4. Vanilla (R_25: V6 30m | V7 Dynamic 3m/10m/30m)
                 vn_contracts = [c for c in avail if c.get("contract_category") == "vanilla"]
                 has_vanilla = False
+                v_bar_label = "+0.00"
                 if vn_contracts and sc.supports_vanilla and "vanilla" in active_books:
                     try:
                         bar_str = "+0.00"
@@ -646,23 +749,26 @@ class TradingBot:
                             else:
                                 raise
                         has_vanilla = True
+                        v_bar_label = bar_str
                         self._pair_meta[("vanilla", sc.symbol)] = {"barrier": bar_str}
-                        self._arena_capabilities["vanilla"][sc.symbol] = _cap_rec(
-                            sc.symbol, sc.asset_class.value, True, "", f"30m CALL / Strict PUT ({bar_str})"
-                        )
                     except Exception as exc:
                         if isinstance(exc, DerivAPIError) and exc.code == "RateLimit":
                             has_vanilla = True
+                            v_bar_label = "auto"
                             self._pair_meta[("vanilla", sc.symbol)] = {"barrier": "+0.00"}
-                            self._arena_capabilities["vanilla"][sc.symbol] = _cap_rec(
-                                sc.symbol, sc.asset_class.value, True, "", "30m CALL / Strict PUT (auto)"
-                            )
                         else:
-                            self._arena_capabilities["vanilla"][sc.symbol] = _cap_rec(
-                                sc.symbol, sc.asset_class.value, False, str(exc)[:48]
-                            )
+                            _set_cap("vanilla", sc.symbol, sc.asset_class.value, False, str(exc)[:48])
                 else:
-                    self._arena_capabilities["vanilla"][sc.symbol] = _cap_rec(sc.symbol, sc.asset_class.value, False, "v3_excluded")
+                    _set_cap("vanilla", sc.symbol, sc.asset_class.value, False, "v3_excluded")
+                if has_vanilla:
+                    if mode is TradeMode.ARENA:
+                        for t in active_tracks:
+                            lbl = f"Dyn 3m/10m/30m ({v_bar_label})" if t == "v7" else f"30m CALL / Strict PUT ({v_bar_label})"
+                            self._arena_capabilities.setdefault(f"{t}:vanilla", {})[sc.symbol] = _cap_rec(
+                                sc.symbol, sc.asset_class.value, True, "", lbl
+                            )
+                    else:
+                        _set_cap("vanilla", sc.symbol, sc.asset_class.value, True, "", f"30m CALL / Strict PUT ({v_bar_label})")
 
                 # 5. Higher/Lower
                 hl_contracts = [c for c in avail if c.get("contract_category") == "higherlower"]
@@ -670,11 +776,7 @@ class TradingBot:
                     str(c.get("min_contract_duration", "")).endswith(("s", "m", "t"))
                     for c in hl_contracts
                 )
-                self._arena_capabilities["higher_lower"][sc.symbol] = _cap_rec(
-                    sc.symbol, sc.asset_class.value, has_hl,
-                    "" if has_hl else "v3_excluded",
-                    "5m +0.60x OTM Calm MR" if has_hl else "",
-                )
+                _set_cap("higher_lower", sc.symbol, sc.asset_class.value, has_hl, "" if has_hl else "v3_excluded", "5m +0.60x OTM Calm MR" if has_hl else "")
 
                 # 6. Touch/No Touch
                 tnt_contracts = [c for c in avail if c.get("contract_category") == "touchnotouch"]
@@ -686,11 +788,7 @@ class TradingBot:
                     "R_25": "3m ONETOUCH (ADX<20, >=2.05x)",
                     "1HZ10V": "3m ONETOUCH (06-12 IST, >=1.40x)",
                 }
-                self._arena_capabilities["touch_notouch"][sc.symbol] = _cap_rec(
-                    sc.symbol, sc.asset_class.value, has_tnt,
-                    "" if has_tnt else "v3_excluded",
-                    _tnt_lbl.get(sc.symbol, "ONETOUCH/NOTOUCH") if has_tnt else "",
-                )
+                _set_cap("touch_notouch", sc.symbol, sc.asset_class.value, has_tnt, "" if has_tnt else "v3_excluded", _tnt_lbl.get(sc.symbol, "ONETOUCH/NOTOUCH") if has_tnt else "")
 
                 # 7. Accumulator
                 ac_contracts = [c for c in avail if c.get("contract_category") == "accumulator"]
@@ -703,21 +801,15 @@ class TradingBot:
                             "underlying_symbol": sc.symbol, "growth_rate": 0.03,
                         })
                         has_accu = True
-                        self._arena_capabilities["accumulator"][sc.symbol] = _cap_rec(
-                            sc.symbol, sc.asset_class.value, True, "", "3% Calm • 25t ($1.09 TP)"
-                        )
+                        _set_cap("accumulator", sc.symbol, sc.asset_class.value, True, "", "3% Calm • 25t ($1.09 TP)")
                     except Exception as exc:
                         if isinstance(exc, DerivAPIError) and exc.code == "RateLimit":
                             has_accu = True
-                            self._arena_capabilities["accumulator"][sc.symbol] = _cap_rec(
-                                sc.symbol, sc.asset_class.value, True, "", "3% Calm • 25t"
-                            )
+                            _set_cap("accumulator", sc.symbol, sc.asset_class.value, True, "", "3% Calm • 25t")
                         else:
-                            self._arena_capabilities["accumulator"][sc.symbol] = _cap_rec(
-                                sc.symbol, sc.asset_class.value, False, str(exc)[:48]
-                            )
+                            _set_cap("accumulator", sc.symbol, sc.asset_class.value, False, str(exc)[:48])
                 else:
-                    self._arena_capabilities["accumulator"][sc.symbol] = _cap_rec(sc.symbol, sc.asset_class.value, False, "v3_excluded")
+                    _set_cap("accumulator", sc.symbol, sc.asset_class.value, False, "v3_excluded")
 
                 any_ok = (
                     (("multiplier" in active_books) and has_mult)
@@ -746,8 +838,10 @@ class TradingBot:
             except Exception as exc:
                 if isinstance(exc, DerivAPIError) and (exc.code == "MarketIsClosed" or "closed" in exc.message.lower()):
                     log.info("%s: market is closed (%s); skipping", sc.symbol, exc.message)
-                    for b in active_books:
-                        self._arena_capabilities[b][sc.symbol] = _cap_rec(sc.symbol, sc.asset_class.value, False, "market_closed")
+                    for ck in cap_targets:
+                        self._arena_capabilities.setdefault(ck, {})[sc.symbol] = _cap_rec(
+                            sc.symbol, sc.asset_class.value, False, "market_closed"
+                        )
                 else:
                     log.info("%s: contracts_for notice (%s); using config capabilities", sc.symbol, exc)
                     self.symbols[sc.symbol] = sc
@@ -758,7 +852,7 @@ class TradingBot:
             except Exception as exc:
                 log.debug("Failed saving arena_capabilities: %s", exc)
 
-        for b in self._active_books():
+        for b in sorted(self._arena_capabilities.keys()):
             elig = sorted(s for s, rec in self._arena_capabilities.get(b, {}).items() if rec.get("eligible"))
             log.info("BOOK [%s] eligible symbols (%d): %s", b.upper(), len(elig), elig)
 
@@ -813,11 +907,17 @@ class TradingBot:
                 continue
 
             known_cids.add(cid)
-            self._book_for(ctype).open_positions[cid] = OpenPosition(
+            sv = str(
+                t.get("strategy_version")
+                or (self.store.get_kv(f"cid_track:{cid}") if hasattr(self.store, "get_kv") else None)
+                or "v6"
+            ).lower()
+            book_k = self._book_key(ctype, sv)
+            self._book_for(ctype, sv).open_positions[cid] = OpenPosition(
                 cid, t["symbol"], t["risk_amount"], t["stake"], ctype)
             if self.cfg.trade_mode is TradeMode.HYBRID:
                 other = self._book_for("multiplier" if ctype == "rise_fall" else "rise_fall")
-                if other is not self._book_for(ctype) and other.has_open_on_symbol(t["symbol"]):
+                if other is not self._book_for(ctype, sv) and other.has_open_on_symbol(t["symbol"]):
                     log.warning(
                         "Recovered %s contract %s on %s while the other book also holds "
                         "that symbol; both will be managed to close and no new entry "
@@ -831,6 +931,8 @@ class TradingBot:
                 entry_price=t.get("entry_price", 0.0),
                 entry_time=t.get("entry_time", time.time()),
                 contract_type=ctype,
+                strategy_version=sv,
+                book_key=book_k,
             )
 
         # 2. Broker portfolio reconciliation (critical for cloud container restarts)
@@ -883,10 +985,28 @@ class TradingBot:
             except Exception:
                 pass
 
-            log.info("Adopting orphaned broker contract %s on %s (%s, %s, entry=%.4f)",
-                     cid, sym, ctype, direction, entry_spot)
+            kv_sv = self.store.get_kv(f"cid_track:{cid}") if hasattr(self.store, "get_kv") else None
+            if kv_sv in ("v6", "v7"):
+                sv = str(kv_sv)
+            else:
+                sym_u = sym.upper()
+                dur_m = round((exp_time - p_time) / 60.0) if (exp_time > p_time > 0) else 30
+                if ctype == "multiplier" and sym_u in _V7_MULT_SPECS and sym_u not in _V6_MULT_SPECS:
+                    sv = "v7"
+                elif ctype == "vanilla" and sym_u == "R_25" and dur_m < 20:
+                    sv = "v7"
+                elif self._active_tracks() == ("v7",):
+                    sv = "v7"
+                else:
+                    sv = "v6"
+            if hasattr(self.store, "set_kv"):
+                self.store.set_kv(f"cid_track:{cid}", sv)
+            book_k = self._book_key(ctype, sv)
 
-            self._book_for(ctype).open_positions[cid] = OpenPosition(
+            log.info("Adopting orphaned broker contract %s [%s] on %s (%s, %s, entry=%.4f)",
+                     cid, sv.upper(), sym, ctype, direction, entry_spot)
+
+            self._book_for(ctype, sv).open_positions[cid] = OpenPosition(
                 cid, sym, stake, stake, ctype
             )
             self._active_trackers[cid] = ActiveTradeTracker(
@@ -897,6 +1017,9 @@ class TradingBot:
                 entry_price=entry_spot,
                 entry_time=p_time,
                 contract_type=ctype,
+                expiry_time=exp_time,
+                strategy_version=sv,
+                book_key=book_k,
             )
             try:
                 self.store.log_open_trade(
@@ -918,6 +1041,7 @@ class TradingBot:
                     indicators={},
                     components={},
                     contract_type=ctype,
+                    strategy_version=sv,
                 )
             except Exception as db_exc:
                 log.warning("Failed persisting adopted contract #%s to SQLite: %s", cid, db_exc)
@@ -1084,8 +1208,16 @@ class TradingBot:
                      cid, tracker.symbol, tracker.contract_type)
 
     def _history_count_for(self, sym: str, gran: int) -> int:
-        """Fetch deeper 1m history for 5m-resampled synthetic multipliers (R_50 EMA200 / R_75 Donchian10)."""
-        return 1250 if (sym.upper() in ("R_50", "R_75") and gran == 60) else self.cfg.strategy.history_candles
+        """Fetch deeper history when a single WebSocket feed serves a resampled higher timeframe.
+        - frxEURUSD 300s (900 bars -> 300 x 15m bars for V6 AND native 5m for V7)
+        - R_50 / R_75 60s (1250 bars -> 250 x 5m bars)
+        """
+        sym_u = sym.upper()
+        if sym_u == "FRXEURUSD" and gran == 300:
+            return 900
+        if sym_u in ("R_50", "R_75") and gran == 60:
+            return 1250
+        return self.cfg.strategy.history_candles
 
     async def _subscribe_symbol_feed(self, sym: str, sc: SymbolConfig) -> bool:
         """Subscribe candle stream for `sym`; returns True if symbol remains active."""
@@ -1191,10 +1323,13 @@ class TradingBot:
             log.info("=" * 65)
             log.info("Bot ACTIVE (dry_run=%s) | Account: %s | Day Equity: $%.2f",
                      self.dry_run, self.client.account.get("loginid"), st.get("day_start_equity", 0.0))
-            if self.cfg.trade_mode is TradeMode.HYBRID:
-                for name in ("multiplier", "rise_fall"):
-                    b = self.risk_books[name]
-                    log.info("Book %-10s: trades_today=%d open=%d realised=%+.2f halted=%s",
+            if self.cfg.trade_mode in (TradeMode.HYBRID, TradeMode.ARENA):
+                seen_log = set()
+                for name, b in self.risk_books.items():
+                    if id(b) in seen_log:
+                        continue
+                    seen_log.add(id(b))
+                    log.info("Book %-14s: trades_today=%d open=%d realised=%+.2f halted=%s",
                              name, b.trades_today, len(b.open_positions),
                              b.realized_pnl_today, b.halted_until > time.time())
             log.info("Limits: Risk/Trade: %.1f%% | Max Daily Loss: -%.1f%% | Profit Target: +%.1f%%",
@@ -1310,8 +1445,28 @@ class TradingBot:
                             except Exception as exc:
                                 log.debug("Indicator check error for loss cut: %s", exc)
 
-                # V3 Swing Time-Horizon Exit (16 bars on 1h BTC, 32 bars on 15m ETH/FX/XAU, 60 bars on 1m)
-                max_hold_bars = 16 if sc.granularity >= 3600 else (32 if sc.granularity >= 900 else 60)
+                # V7 FX & Gold 8-hour time-horizon exit (OOS walk-forward validated edge)
+                if (
+                    tracker.strategy_version == "v7"
+                    and sc.asset_class in (AssetClass.FOREX, AssetClass.COMMODITIES)
+                    and (time.time() - float(tracker.entry_time or 0.0)) >= 8 * 3600
+                ):
+                    tracker.selling = True
+                    tracker.exit_reason = f"V7 FX 8h time-horizon cap (PnL ${profit:+.2f})"
+                    log.info("V7 FX 8H EXIT [%s #%s]: Held >=8h (PnL $%.2f) -> Closing cleanly!",
+                             symbol, cid, profit)
+                    try:
+                        await self.client.sell_contract(cid)
+                    except Exception as exc:
+                        log.warning("sell_contract #%s failed: %s", cid, exc)
+                        tracker.selling = False
+                    continue
+
+                # V3 Swing Time-Horizon Exit (16 bars on 1h BTC, 32 bars on 15m ETH/FX/XAU, 96 bars = 8h on 5m EURUSD, 60 bars on 1m/5m synthetics)
+                if symbol.upper() == "FRXEURUSD" and sc.granularity == 300:
+                    max_hold_bars = 96
+                else:
+                    max_hold_bars = 16 if sc.granularity >= 3600 else (32 if sc.granularity >= 900 else 60)
                 if tracker.bars_held >= max_hold_bars and (use_v3_swing or profit < 0.150):
                     tracker.selling = True
                     tracker.exit_reason = f"Horizon cap reached ({tracker.bars_held} bars, PnL ${profit:+.2f})"
@@ -1378,94 +1533,120 @@ class TradingBot:
                 symbol, cur_p, float(last_row.get("high", cur_p)), float(last_row.get("low", cur_p))
             )
 
-        # Evaluate every active book that supports this symbol on the shared bar feed
+        # Evaluate every active track (V6, V7) & book that supports this symbol on the shared bar feed
         mode = self.cfg.trade_mode
         unrestricted = (mode is TradeMode.ARENA)
+        active_tracks = self._active_tracks()
         if self._global_daily_loss_hit():
             cur_min = int(time.time() // 60)
-            if cur_min != getattr(self, "_last_global_veto_min", -1):
-                self._last_global_veto_min = cur_min
+            if cur_min != self._last_global_veto_min.get("__all__", -1):
+                self._last_global_veto_min["__all__"] = cur_min
                 snap = self._risk_snapshot()
-                log.warning("🛑 GLOBAL CIRCUIT BREAKER: Portfolio PnL %+.2f USD <= -$%.2f limit -> Halting new entries today!",
-                            float(snap.get("realized_pnl_today", 0.0) or 0.0),
-                            float(getattr(self.cfg, "global_daily_loss_usd", 4.0) or 4.0))
+                log.warning("🛑 GLOBAL CIRCUIT BREAKER: All active tracks reached -$%.2f daily cap (total %+.2f USD) -> Halting new entries today!",
+                            float(getattr(self.cfg, "global_daily_loss_usd", 4.0) or 4.0),
+                            float(snap.get("realized_pnl_today", 0.0) or 0.0))
             return
         weight = params.asset_class_weights.get(sc.asset_class.value, 1.0)
         balance = None
         pending_pairs = []
 
-        for book_type in self._active_books():
-            if not getattr(sc, f"supports_{book_type}", False):
-                continue
-            if book_type == "multiplier" and not unrestricted and mult_symbol_excluded(symbol):
-                continue
-            if book_type == "rise_fall" and not unrestricted and (not self._rf_asset_allowed(sc) or rf_symbol_excluded(symbol)):
-                continue
-            if book_type == "rise_fall" and not unrestricted and not self._rf_session_allowed(sc):
-                continue
-            if not self._leg_enabled(book_type, symbol):
-                continue
-            if any(t.symbol == symbol and t.contract_type == book_type and not t.selling for t in self._active_trackers.values()):
-                continue
-            if (book_type, symbol) in self._in_flight_orders:
-                continue
-            if unrestricted and (time.time() - self._pair_last_open.get((book_type, symbol), 0.0)) < 180.0:
+        for sv in active_tracks:
+            if self._global_daily_loss_hit(sv):
+                cur_min = int(time.time() // 60)
+                if cur_min != self._last_global_veto_min.get(sv, -1):
+                    self._last_global_veto_min[sv] = cur_min
+                    log.warning("🛑 TRACK CIRCUIT BREAKER [%s]: Track PnL %+.2f USD <= -$%.2f limit -> Halting %s today (other track unaffected)!",
+                                sv.upper(), self._track_realized_pnl(sv),
+                                float(getattr(self.cfg, "global_daily_loss_usd", 4.0) or 4.0), sv.upper())
                 continue
 
-            b_sig = self.strategy.evaluate(
-                symbol, sc.asset_class.value, feed.frame(), params,
-                contract_type=book_type, unrestricted=unrestricted,
-            )
-            if b_sig is None:
-                continue
+            for book_type in self._active_books():
+                if not getattr(sc, f"supports_{book_type}", False):
+                    continue
+                if book_type == "multiplier":
+                    if not unrestricted and mult_symbol_excluded(symbol):
+                        continue
+                    spec_tbl = _V7_MULT_SPECS if sv == "v7" else _V6_MULT_SPECS
+                    if unrestricted and symbol.upper() not in spec_tbl:
+                        continue
+                if book_type == "rise_fall" and not unrestricted and (not self._rf_asset_allowed(sc) or rf_symbol_excluded(symbol)):
+                    continue
+                if book_type == "rise_fall" and not unrestricted and not self._rf_session_allowed(sc):
+                    continue
+                if not self._leg_enabled(book_type, symbol):
+                    continue
+                book_key = self._book_key(book_type, sv)
+                if any(
+                    t.symbol == symbol and t.contract_type == book_type
+                    and t.strategy_version == sv and not t.selling
+                    for t in self._active_trackers.values()
+                ):
+                    continue
+                if (book_key, symbol) in self._in_flight_orders:
+                    continue
+                if unrestricted and (time.time() - self._pair_last_open.get((book_key, symbol), 0.0)) < 180.0:
+                    continue
 
-            if balance is None:
-                balance = await self.client.get_balance()
-                if self.store and hasattr(self.store, "set_kv"):
-                    self.store.set_kv("account_balance", f"{balance:,.2f} USD")
-            cur_price = price if math.isfinite(price) else b_sig.price
+                b_sig = self.strategy.evaluate(
+                    symbol, sc.asset_class.value, feed.frame(), params,
+                    contract_type=book_type, unrestricted=unrestricted,
+                    strategy_version=sv,
+                )
+                if b_sig is None:
+                    continue
 
-            use_v3_swing = float(getattr(self.cfg.risk, "mult_trail_arm_frac", 0.0) or 0.0) > 0
-            if (not use_v3_swing) and self.cfg.risk.cut_on_opposing_signal and book_type == "multiplier":
-                for cid, tracker in list(self._active_trackers.items()):
-                    if tracker.symbol == symbol and not tracker.selling and tracker.contract_type == "multiplier" and tracker.current_profit <= -0.150:
-                        if (tracker.direction == "long" and b_sig.direction == "short") or (tracker.direction == "short" and b_sig.direction == "long"):
-                            tracker.selling = True
-                            tracker.exit_reason = f"Opposing {b_sig.direction.upper()} signal fired while in loss"
-                            try:
-                                await self.client.sell_contract(cid)
-                            except Exception as exc:
-                                log.warning("sell_contract #%s failed: %s", cid, exc)
-                                tracker.selling = False
+                if balance is None:
+                    balance = await self.client.get_balance()
+                    if self.store and hasattr(self.store, "set_kv"):
+                        self.store.set_kv("account_balance", f"{balance:,.2f} USD")
+                cur_price = price if math.isfinite(price) else b_sig.price
 
-            dur = int(b_sig.duration or (self.cfg.rise_fall_duration if book_type == "rise_fall" else 30))
-            dur_unit = b_sig.duration_unit or ("m" if book_type != "accumulator" else "t")
-            if book_type == "rise_fall":
-                dur_unit = b_sig.duration_unit or self.cfg.rise_fall_duration_unit
-                if sc.asset_class == AssetClass.FOREX:
-                    dur = max(15, dur)
-                    dur_unit = "m"
-                elif sc.asset_class == AssetClass.COMMODITIES:
-                    dur = max(5, dur)
-                    dur_unit = "m"
-                elif not b_sig.duration:
-                    dur = self.cfg.rise_fall_duration
+                use_v3_swing = float(getattr(self.cfg.risk, "mult_trail_arm_frac", 0.0) or 0.0) > 0
+                if (not use_v3_swing) and self.cfg.risk.cut_on_opposing_signal and book_type == "multiplier":
+                    for cid, tracker in list(self._active_trackers.items()):
+                        if (
+                            tracker.symbol == symbol and not tracker.selling
+                            and tracker.contract_type == "multiplier"
+                            and tracker.strategy_version == sv
+                            and tracker.current_profit <= -0.150
+                        ):
+                            if (tracker.direction == "long" and b_sig.direction == "short") or (tracker.direction == "short" and b_sig.direction == "long"):
+                                tracker.selling = True
+                                tracker.exit_reason = f"Opposing {b_sig.direction.upper()} signal fired while in loss"
+                                try:
+                                    await self.client.sell_contract(cid)
+                                except Exception as exc:
+                                    log.warning("sell_contract #%s failed: %s", cid, exc)
+                                    tracker.selling = False
 
-            intent = TradeIntent(
-                symbol=symbol, asset_class=sc.asset_class.value, direction=b_sig.direction,
-                entry_price=cur_price, atr=b_sig.atr, confidence=b_sig.confidence, regime=b_sig.regime,
-                multiplier=sc.multiplier if book_type == "multiplier" else 0,
-                tick_age_sec=feed.tick_age_sec, granularity=sc.granularity,
-                contract_type=book_type, duration=dur, duration_unit=dur_unit, score=float(b_sig.score),
-            )
-            decision = self._book_for(book_type).evaluate(intent, balance, asset_weight=weight)
-            if not (decision.approved and decision.order):
-                reason_joined = "; ".join(decision.reasons)
-                if "Adaptive Bench [SHADOW]" in reason_joined and (book_type, symbol) not in self._shadow_open:
-                    self._open_shadow_virtual(book_type, b_sig, cur_price, dur, dur_unit)
-                log.info("VETO [%s] %s %s: %s", book_type.upper(), symbol, b_sig.direction, reason_joined)
-                continue
-            pending_pairs.append((decision.order, b_sig, cur_price))
+                dur = int(b_sig.duration or (self.cfg.rise_fall_duration if book_type == "rise_fall" else 30))
+                dur_unit = b_sig.duration_unit or ("m" if book_type != "accumulator" else "t")
+                if book_type == "rise_fall":
+                    dur_unit = b_sig.duration_unit or self.cfg.rise_fall_duration_unit
+                    if sc.asset_class == AssetClass.FOREX:
+                        dur = max(15, dur)
+                        dur_unit = "m"
+                    elif sc.asset_class == AssetClass.COMMODITIES:
+                        dur = max(5, dur)
+                        dur_unit = "m"
+                    elif not b_sig.duration:
+                        dur = self.cfg.rise_fall_duration
+
+                intent = TradeIntent(
+                    symbol=symbol, asset_class=sc.asset_class.value, direction=b_sig.direction,
+                    entry_price=cur_price, atr=b_sig.atr, confidence=b_sig.confidence, regime=b_sig.regime,
+                    multiplier=sc.multiplier if book_type == "multiplier" else 0,
+                    tick_age_sec=feed.tick_age_sec, granularity=sc.granularity,
+                    contract_type=book_type, duration=dur, duration_unit=dur_unit, score=float(b_sig.score),
+                )
+                decision = self._book_for(book_type, sv).evaluate(intent, balance, asset_weight=weight)
+                if not (decision.approved and decision.order):
+                    reason_joined = "; ".join(decision.reasons)
+                    if "Adaptive Bench [SHADOW]" in reason_joined and (book_key, symbol) not in self._shadow_open:
+                        self._open_shadow_virtual(book_key, b_sig, cur_price, dur, dur_unit, base_ct=book_type)
+                    log.info("VETO [%s] %s %s: %s", book_key.upper(), symbol, b_sig.direction, reason_joined)
+                    continue
+                pending_pairs.append((sv, decision.order, b_sig, cur_price))
 
         if not pending_pairs:
             current_min = int(time.time() // 60)
@@ -1483,20 +1664,21 @@ class TradingBot:
 
         if mode is TradeMode.HYBRID and self.cfg.hybrid_block_cross_symbol and len(pending_pairs) > 1:
             prio = self.cfg.hybrid_signal_priority
-            pending_pairs.sort(key=lambda item: 0 if item[0].contract_type == prio else 1)
+            pending_pairs.sort(key=lambda item: 0 if item[1].contract_type == prio else 1)
             pending_pairs = [pending_pairs[0]]
 
         ai_reason = "Multi-Method Strategy Engine"
         if self.dry_run:
-            for o, b_sig, _ in pending_pairs:
-                log.info("[DRY RUN] Approved [%s] %s %s stake=%.2f dur=%d%s",
-                         o.contract_type.upper(), o.symbol, o.direction, o.stake, o.duration, o.duration_unit)
+            for sv, o, b_sig, _ in pending_pairs:
+                log.info("[DRY RUN] Approved [%s:%s] %s %s stake=%.2f dur=%d%s",
+                         sv.upper(), o.contract_type.upper(), o.symbol, o.direction, o.stake, o.duration, o.duration_unit)
             return
 
-        for idx, (o, sig, entry_spot) in enumerate(pending_pairs):
+        for idx, (sv, o, sig, entry_spot) in enumerate(pending_pairs):
             if idx > 0:
                 await asyncio.sleep(0.25)
-            pair_key = (o.contract_type, o.symbol)
+            book_key = self._book_key(o.contract_type, sv)
+            pair_key = (book_key, o.symbol)
             if pair_key in self._in_flight_orders:
                 continue
             self._last_order_time = time.time()
@@ -1506,8 +1688,8 @@ class TradingBot:
                 cid = int(buy["contract_id"])
                 dur_str = f"{o.duration}{o.duration_unit}" if o.duration else "N/A"
                 reason_str = getattr(sig, "duration_reason", o.contract_type)
-                log.info("🚀 OPEN [%s] %s %s stake=$%.2f #%d (%s)",
-                         o.contract_type.upper(), o.symbol, o.direction.upper(), o.stake, cid, reason_str)
+                log.info("🚀 OPEN [%s:%s] %s %s stake=$%.2f #%d (%s)",
+                         sv.upper(), o.contract_type.upper(), o.symbol, o.direction.upper(), o.stake, cid, reason_str)
 
                 exit_plan = None
                 if o.contract_type == "multiplier":
@@ -1523,7 +1705,7 @@ class TradingBot:
                 if o.contract_type not in ("multiplier", "accumulator") and getattr(o, "duration", 0):
                     mult_s = 60.0 if getattr(o, "duration_unit", "m") == "m" else (1.0 if getattr(o, "duration_unit", "m") == "s" else 2.0)
                     est_expiry = time.time() + float(o.duration) * mult_s
-                self._book_for(o.contract_type).register_open(cid, o.symbol, o.risk_amount, o.stake, contract_type=o.contract_type)
+                self._book_for(o.contract_type, sv).register_open(cid, o.symbol, o.risk_amount, o.stake, contract_type=o.contract_type)
                 self._active_trackers[cid] = ActiveTradeTracker(
                     contract_id=cid, symbol=o.symbol, direction=o.direction,
                     stake=o.stake, entry_price=entry_spot, entry_time=time.time(),
@@ -1534,6 +1716,8 @@ class TradingBot:
                     risk_amount=o.risk_amount,
                     target_ticks=target_ticks,
                     expiry_time=est_expiry,
+                    strategy_version=sv,
+                    book_key=book_key,
                 )
                 self.store.log_open_trade(
                     contract_id=cid, symbol=o.symbol, asset_class=sc.asset_class.value,
@@ -1543,14 +1727,17 @@ class TradingBot:
                     regime=sig.regime, confidence=sig.confidence, score=sig.score,
                     indicators=sig.indicators, components=sig.components,
                     contract_type=o.contract_type,
+                    strategy_version=sv,
                 )
+                if hasattr(self.store, "set_kv"):
+                    self.store.set_kv(f"cid_track:{cid}", sv)
 
                 if getattr(self.cfg.telegram, "notify_trade_open", True):
                     asyncio.create_task(self.telegram.notify_trade_open({
                         "contract_id": cid, "symbol": o.symbol, "direction": o.direction,
-                        "contract_type": o.contract_type, "stake": o.stake, "entry_price": entry_spot,
+                        "contract_type": o.contract_type, "strategy_version": sv, "stake": o.stake, "entry_price": entry_spot,
                         "duration": getattr(o, "duration", 0), "duration_unit": getattr(o, "duration_unit", "m"),
-                        "duration_reason": f"{o.contract_type.upper()} • {reason_str}",
+                        "duration_reason": f"{sv.upper()} {o.contract_type.upper()} • {reason_str}",
                         "score": sig.score, "indicators": dict(sig.indicators),
                     }))
                 await self._track_contract(cid)
@@ -1668,13 +1855,15 @@ class TradingBot:
             await asyncio.sleep(1.5)
 
     def _open_shadow_virtual(self, book_type: str, sig, entry_price: float,
-                             duration: int, duration_unit: str) -> None:
+                             duration: int, duration_unit: str,
+                             base_ct: Optional[str] = None) -> None:
         """Open a $0-risk virtual Shadow Probation trade to monitor recovering edges."""
         now = time.time()
         dur_sec = float(duration) * (60.0 if duration_unit == "m" else (2.0 if duration_unit == "t" else 1.0))
         dur_sec = max(60.0, min(1800.0, dur_sec or 300.0))
         atr = max(1e-6, float(getattr(sig, "atr", 0.0) or 1e-4))
         variant = (getattr(sig, "contract_variant", "") or "ONETOUCH").upper()
+        ct_base = base_ct or book_type.split(":")[-1]
         try:
             bar_off = float(getattr(sig, "barrier", "") or 0.0)
         except (TypeError, ValueError):
@@ -1686,7 +1875,8 @@ class TradingBot:
         est_profit = round(max(0.42, min_mult - 1.0), 2) if min_mult > 1.0 else 0.42
         self._shadow_open[(book_type, sig.symbol)] = {
             "symbol": sig.symbol,
-            "contract_type": book_type,
+            "book_key": book_type,
+            "contract_type": ct_base,
             "direction": sig.direction,
             "variant": variant,
             "barrier_sign": 1 if bar_off >= 0 else -1,
@@ -1706,7 +1896,8 @@ class TradingBot:
         """Update and settle any virtual Shadow Probation positions due for `symbol`."""
         now = time.time()
         for key, rec in list(self._shadow_open.items()):
-            bt, sym = key
+            bk, sym = key
+            bt = rec.get("contract_type") or bk.split(":")[-1]
             if sym != symbol:
                 continue
             rec["max_high"] = max(rec["max_high"], bar_high)
@@ -1753,9 +1944,9 @@ class TradingBot:
                     entry_price=ep, exit_price=close_p, pnl=pnl,
                     reason="shadow_bar_settle", ts=now,
                 )
-            gate = self._book_for(bt).pair_gate_status(bt, sym, now=now, auto_update=False)
+            gate = self._book_for(rec.get("book_key") or bk).pair_gate_status(bt, sym, now=now, auto_update=False)
             log.info("👻 SHADOW SETTLE [%s] %s %s pnl=%+.2f -> mode=%s (%d/%d win)",
-                     bt.upper(), sym, rec["direction"].upper(), pnl, gate.get("mode"),
+                     (rec.get("book_key") or bk).upper(), sym, rec["direction"].upper(), pnl, gate.get("mode"),
                      gate.get("shadow_wins", 0), gate.get("shadow_n", 0))
 
     def _evaluate_non_multiplier_exit(self, tracker: ActiveTradeTracker, current_profit: float, now: float) -> tuple[bool, str, str]:
@@ -1788,7 +1979,9 @@ class TradingBot:
                         f"VANILLA PEAK TRAIL: Locked ${current_profit:+.2f} "
                         f"(65% of peak ${peak:+.2f}, bid=${tracker.bid_price:.2f})"
                     ), "profit"
-            if time_left <= 150.0 and peak >= 0.70 * stake and current_profit >= 0.35 * stake:
+            total_dur = max(60.0, float(tracker.expiry_time - tracker.entry_time)) if tracker.expiry_time > tracker.entry_time else 1800.0
+            decay_win = min(150.0, max(45.0, total_dur * 0.35))
+            if time_left <= decay_win and peak >= 0.70 * stake and current_profit >= 0.35 * stake:
                 if current_profit <= round(peak * 0.70, 2):
                     return True, (
                         f"VANILLA LATE DECAY SHIELD: Secured ${current_profit:+.2f} "
@@ -1999,7 +2192,12 @@ class TradingBot:
             peak_profit=tracker.peak_profit if tracker else None,
             exit_reason=tracker.exit_reason if tracker else None,
         )
-        self._book_for(tracker.contract_type if tracker else "multiplier").register_close(cid, pnl)
+        ct_close = tracker.contract_type if tracker else "multiplier"
+        sv_close = (
+            tracker.strategy_version
+            if tracker else (self.store.get_kv(f"cid_track:{cid}") if hasattr(self.store, "get_kv") else None) or "v6"
+        )
+        self._book_for(ct_close, sv_close).register_close(cid, pnl)
 
         stats = self.store.get_today_audit_stats()
         entry_price = tracker.entry_price if tracker else 0.0
@@ -2039,7 +2237,7 @@ class TradingBot:
         dur_str = f"{int(dur_sec//60)}m {int(dur_sec%60)}s"
         close_card = (
             f"\n╔════════════════════════════════════════════════════════════════════════╗\n"
-            f"║  {'✅' if pnl > 0 else '❌'} TRADE CLOSED [{outcome_tag}]\n"
+            f"║  {'✅' if pnl > 0 else '❌'} TRADE CLOSED [{sv_close.upper()} {ct_close.upper()} • {outcome_tag}]\n"
             f"║  Asset: {symbol:<14} | Direction: {direction.upper():<6} | Contract: #{cid}\n"
             f"║  Entry: {entry_price:.4f} ➔ Exit: {exit_price:.4f} | Hold Time: {dur_str}\n"
             f"║  PnL: {pnl:+.2f} USD | Active Win Streak: {stats.get('win_streak', 0)} Wins\n"
@@ -2325,9 +2523,12 @@ class TradingBot:
                                     peak_profit=ext_tracker.peak_profit if ext_tracker else None,
                                     exit_reason=ext_tracker.exit_reason if ext_tracker else None,
                                 )
-                                self._book_for(
-                                    ext_tracker.contract_type if ext_tracker else "multiplier"
-                                ).register_close(cid, pnl)
+                                ct_ext = ext_tracker.contract_type if ext_tracker else "multiplier"
+                                sv_ext = (
+                                    ext_tracker.strategy_version
+                                    if ext_tracker else (self.store.get_kv(f"cid_track:{cid}") if hasattr(self.store, "get_kv") else None) or "v6"
+                                )
+                                self._book_for(ct_ext, sv_ext).register_close(cid, pnl)
                                 self.learner.note_trade_closed()
                                 milestone = self.learner.check_and_run_milestone()
                                 if milestone:

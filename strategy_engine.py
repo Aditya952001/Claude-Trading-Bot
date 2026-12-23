@@ -403,6 +403,31 @@ _MULT_V3_SETUP: Dict[str, str] = {
     "FRXAUDUSD": "pullback",
     "R_75": "donchian20",
 }
+
+# Explicit per-version Multiplier setup tables: (setup, min_adx, session_window)
+_V6_MULT_SPECS: Dict[str, Tuple[str, float, str]] = {
+    "CRYBTCUSD": ("ema9x21",    25.0, "24h"),
+    "CRYETHUSD": ("donchian20", 22.0, "06-12|16-22"),
+    "FRXXAUUSD": ("ema9x21",    25.0, "weekday_12_24"),
+    "FRXEURUSD": ("pullback",   24.0, "weekday_12_24"),
+    "FRXGBPUSD": ("pullback",   24.0, "weekday_12_24"),
+    "FRXUSDCHF": ("pullback",   24.0, "weekday_12_24"),
+    "FRXUSDJPY": ("pullback",   24.0, "weekday_12_24"),
+    "FRXAUDUSD": ("pullback",   24.0, "weekday_12_24"),
+    "R_75":      ("donchian20", 18.0, "06-24"),
+}
+_V7_MULT_SPECS: Dict[str, Tuple[str, float, str]] = {
+    "CRYBTCUSD": ("ema9x21",    18.0, "24h"),
+    "CRYETHUSD": ("pullback",   22.0, "24h"),
+    "R_50":      ("pullback",   22.0, "06-24"),
+    "R_10":      ("ema9x21",    22.0, "24h"),
+    "1HZ10V":    ("donchian10", 20.0, "24h"),
+    "FRXUSDCHF": ("pullback",   18.0, "weekday_12_24"),
+    "FRXXAUUSD": ("pullback",   18.0, "weekday_12_24"),
+    "FRXGBPUSD": ("pullback",   18.0, "weekday_12_24"),
+    "FRXEURUSD": ("ema9x21",    20.0, "weekday_12_24"),
+    "FRXAUDUSD": ("donchian20", 20.0, "weekday_12_24"),
+}
 _TURBOS_V3_ALLOWED = frozenset({"R_25", "R_50", "1HZ100V"})
 _VANILLA_V3_ALLOWED = frozenset({"R_25"})
 _HL_V3_ALLOWED = frozenset({"R_50"})
@@ -439,7 +464,8 @@ class StrategyEngine:
     def evaluate(self, symbol: str, asset_class: str, candles: pd.DataFrame,
                  params: StrategyParams, contract_type: str = "rise_fall",
                  duration_limits: Optional[Tuple[int, int]] = None,
-                 unrestricted: bool = False) -> Optional[Signal]:
+                 unrestricted: bool = False,
+                 strategy_version: str = "v6") -> Optional[Signal]:
         """Evaluate the LAST closed candle of `candles` (live path)."""
         if len(candles) < self.cfg.min_candles:
             return self._rej(symbol, "history")
@@ -447,28 +473,35 @@ class StrategyEngine:
             return self._rej(symbol, "excluded_symbol")
 
         sym_u = symbol.upper()
+        sv = str(strategy_version or "v6").lower()
         # Reject Forex/Metals Rise/Fall completely in unrestricted mode too (sub-payout negative EV)
         if contract_type == "rise_fall" and asset_class in ("forex", "commodities"):
             if unrestricted:
                 return self._rej(symbol, "rf_v3_stprng_only")
             return self.evaluate_forex(symbol, asset_class, candles, params, duration_limits, unrestricted=False)
 
-        # Synthetic 5m Multipliers (R_50 / R_75) arrive on 1m streams: evaluate only on completed 5m bars
-        if contract_type == "multiplier" and sym_u in ("R_50", "R_75"):
+        # Resample finer streams to target evaluation timeframe when a shared feed serves multiple versions
+        if contract_type == "multiplier" and isinstance(candles.index, pd.DatetimeIndex) and len(candles) >= 2:
             idx = candles.index
-            if isinstance(idx, pd.DatetimeIndex) and len(idx) >= 2:
-                bar_s = float(pd.Series(idx).diff().dt.total_seconds().median() or 60.0)
-                if bar_s <= 90.0:
-                    if _ist_dt(idx[-1]).minute % 5 != 4:
-                        return self._rej(symbol, "mult_wait_5m_close")
-                    c_5m = candles[["open", "high", "low", "close"]].resample("5min", label="left", closed="left").agg(
-                        {"open": "first", "high": "max", "low": "min", "close": "last"}
-                    ).dropna()
-                    return self._evaluate_multiplier_v3(compute_indicators(c_5m, self.cfg), symbol, asset_class)
+            bar_s = float(pd.Series(idx).diff().dt.total_seconds().median() or 60.0)
+            if sym_u in ("R_50", "R_75") and bar_s <= 90.0:
+                if _ist_dt(idx[-1]).minute % 5 != 4:
+                    return self._rej(symbol, "mult_wait_5m_close")
+                c_5m = candles[["open", "high", "low", "close"]].resample("5min", label="left", closed="left").agg(
+                    {"open": "first", "high": "max", "low": "min", "close": "last"}
+                ).dropna()
+                return self._evaluate_multiplier_v3(compute_indicators(c_5m, self.cfg), symbol, asset_class, strategy_version=sv)
+            if sv == "v6" and sym_u == "FRXEURUSD" and bar_s <= 400.0:
+                if idx[-1].minute % 15 != 10:
+                    return self._rej(symbol, "mult_wait_15m_close")
+                c_15m = candles[["open", "high", "low", "close"]].resample("15min", label="left", closed="left").agg(
+                    {"open": "first", "high": "max", "low": "min", "close": "last"}
+                ).dropna()
+                return self._evaluate_multiplier_v3(compute_indicators(c_15m, self.cfg), symbol, asset_class, strategy_version=sv)
 
         df = compute_indicators(candles, self.cfg)
-        if contract_type == "multiplier" and (unrestricted or sym_u in _MULT_V3_SETUP):
-            return self._evaluate_multiplier_v3(df, symbol, asset_class)
+        if contract_type == "multiplier" and (unrestricted or sym_u in _V6_MULT_SPECS or sym_u in _V7_MULT_SPECS):
+            return self._evaluate_multiplier_v3(df, symbol, asset_class, strategy_version=sv)
         if contract_type == "rise_fall":
             if sym_u == "STPRNG":
                 return self._evaluate_stprng_v3(df, symbol, asset_class)
@@ -479,6 +512,7 @@ class StrategyEngine:
                 df, symbol, asset_class, contract_type,
                 adx_min=18.0 if unrestricted else 28.0,
                 unrestricted=unrestricted,
+                strategy_version=sv,
             )
         if contract_type == "higher_lower":
             return self._evaluate_higher_lower(df, symbol, asset_class, params, duration_limits, unrestricted=unrestricted)
@@ -514,7 +548,8 @@ class StrategyEngine:
 
     def _evaluate_trend_option(self, df: pd.DataFrame, symbol: str, asset_class: str,
                                contract_type: str, adx_min: float = 18.0,
-                               unrestricted: bool = False) -> Optional[Signal]:
+                               unrestricted: bool = False,
+                               strategy_version: str = "v6") -> Optional[Signal]:
         """EMA alignment + backtested IST killzone, ADX & ATR gates for Turbos & Vanillas."""
         sym_u = symbol.upper()
         last = df.iloc[-1]
@@ -532,11 +567,31 @@ class StrategyEngine:
         if contract_type == "vanilla":
             if sym_u not in _VANILLA_V3_ALLOWED:
                 return self._rej(symbol, "vanilla_v3_curated_only")
-            if adx < 16.0 or adx >= 24.0:
-                return self._rej(symbol, "vanilla_adx_band")
-            # V6 Verified R_25 30m windows: 06-12 & 18-24 IST (PF 1.33, 10/16d; blocks overnight/chop deadzones)
-            if not ((6 <= hr_ist < 12) or (18 <= hr_ist < 24)):
-                return self._rej(symbol, "vanilla_r25_window")
+            sv = str(strategy_version or "v6").lower()
+            if sv == "v7":
+                # V7 Dynamic Expiry R_25 (14d 3-period OOS +$105.06): 3m@18-24, 10m@00-06, 30m@06-12; blocks 12-18
+                if 18 <= hr_ist < 24:
+                    if not (16.0 <= adx < 24.0):
+                        return self._rej(symbol, "vanilla_adx_band")
+                    v_dur = 3
+                elif 0 <= hr_ist < 6:
+                    if not (16.0 <= adx < 28.0):
+                        return self._rej(symbol, "vanilla_adx_band")
+                    v_dur = 10
+                elif 6 <= hr_ist < 12:
+                    if not (16.0 <= adx < 24.0):
+                        return self._rej(symbol, "vanilla_adx_band")
+                    v_dur = 30
+                else:
+                    return self._rej(symbol, "vanilla_r25_window")
+            else:
+                if adx < 16.0 or adx >= 24.0:
+                    return self._rej(symbol, "vanilla_adx_band")
+                # V6 Verified R_25 30m windows: 06-12 & 18-24 IST (blocks overnight & 12-18 deadzone)
+                if not ((6 <= hr_ist < 12) or (18 <= hr_ist < 24)):
+                    return self._rej(symbol, "vanilla_r25_window")
+                v_dur = 30
+
             if ef > es > et:
                 v_dir, v_score = "long", 4.5
             elif ef < es < et:
@@ -558,7 +613,7 @@ class StrategyEngine:
             v_lbl = "CALL" if v_dir == "long" else "PUT"
             return self._make_option_signal(
                 symbol, asset_class, last, ts, v_dir, v_score, conf, "trend",
-                30, "m", f"VANILLA 30m R_25 {v_lbl} (IST={hr_ist:02d}, ADX={adx:.1f}, body={body_ratio:.2f})",
+                v_dur, "m", f"{sv.upper()} VANILLA {v_dur}m R_25 {v_lbl} (IST={hr_ist:02d}, ADX={adx:.1f}, body={body_ratio:.2f})",
             )
 
         if adx <= adx_min:
@@ -583,45 +638,38 @@ class StrategyEngine:
             dur, "m", f"{contract_type.upper()} {dur}m EMA+ADX({adx:.1f})",
         )
 
-    def _evaluate_multiplier_v3(self, df: pd.DataFrame, symbol: str, asset_class: str) -> Optional[Signal]:
-        """V5.1 Real-Market Multipliers: 5m/15m FX+Gold (12-24 IST), BTC (5m 24/7), ETH (15m), R_50/R_75 (5m)."""
+    def _evaluate_multiplier_v3(self, df: pd.DataFrame, symbol: str, asset_class: str,
+                                strategy_version: str = "v6") -> Optional[Signal]:
+        """Unified Multiplier evaluator parameterized per strategy version (V6 Old Best vs V7 Champion)."""
         sym_u = symbol.upper()
-        setup = _MULT_V3_SETUP.get(sym_u)
-        if not setup:
-            return self._rej(symbol, "mult_v3_curated_only")
+        sv = str(strategy_version or "v6").lower()
+        spec_tbl = _V7_MULT_SPECS if sv == "v7" else _V6_MULT_SPECS
+        spec = spec_tbl.get(sym_u)
+        if not spec:
+            return self._rej(symbol, f"mult_{sv}_excluded")
+        setup, min_adx, sess_mode = spec
         if len(df) < (205 if setup == "pullback" else 60):
             return self._rej(symbol, "mult_warmup")
         last, prev = df.iloc[-1], df.iloc[-2]
         ts = df.index[-1]
         ist_ts = _ist_dt(ts)
-        if asset_class in ("forex", "commodities") or sym_u.startswith("FRX"):
-            # Verified 42d FX/Gold window: Weekdays 12:00-24:00 IST (PF 1.87-2.34, 4/4 Qtrs)
+        if sess_mode == "weekday_12_24":
             if ist_ts.weekday() >= 5 or not (12 <= ist_ts.hour <= 23):
                 return self._rej(symbol, "mult_session")
-        elif sym_u == "CRYBTCUSD":
-            pass  # Verified 14d BTC 5m 24/7 EMA9x21 (PF 3.19, +$20.44, 4/4 Qtrs)
-        elif asset_class == "crypto" or sym_u.startswith("CRY"):
+        elif sess_mode == "06-12|16-22":
             if not ((6 <= ist_ts.hour < 12) or (16 <= ist_ts.hour < 22)):
                 return self._rej(symbol, "mult_session")
-        else:
-            # Verified Synthetic 5m (R_50 pullback, R_75 donchian10): 06:00-24:00 IST (PF 1.88-1.99, 4/4 Qtrs)
+        elif sess_mode == "06-24":
             if ist_ts.hour < 6:
                 return self._rej(symbol, "mult_session")
 
         adx = float(last["adx"])
         close, atr = float(last["close"]), float(last["atr"])
-        if sym_u in ("CRYBTCUSD", "FRXXAUUSD"):
-            min_adx = 25.0
-        elif sym_u.startswith("FRX"):
-            min_adx = 24.0
-        elif setup == "donchian20" and sym_u == "R_75":
-            min_adx = 18.0
-        else:
-            min_adx = 22.0
         if not all(map(np.isfinite, (adx, close, atr))) or atr <= 0 or adx < min_adx:
             return self._rej(symbol, "mult_adx_or_nan")
 
         direction = ""
+        tag = sv.upper()
         if setup == "pullback":
             ef, prev_ef = float(last["ema_fast"]), float(prev["ema_fast"])
             et, e200, prev_c = float(last["ema_trend"]), float(last["ema_higher_tf"]), float(prev["close"])
@@ -631,7 +679,7 @@ class StrategyEngine:
                 direction = "long"
             elif et < e200 and prev_c > prev_ef and close < ef:
                 direction = "short"
-            reason = f"V6 Pullback9+E200 ADX({adx:.1f})"
+            reason = f"{tag} Pullback9+E200 ADX({adx:.1f})"
         elif setup == "ema9x21":
             ef, es, et = float(last["ema_fast"]), float(last["ema_slow"]), float(last["ema_trend"])
             p_ef, p_es = float(prev["ema_fast"]), float(prev["ema_slow"])
@@ -641,7 +689,7 @@ class StrategyEngine:
                 direction = "long"
             elif p_ef >= p_es and ef < es and close < et:
                 direction = "short"
-            reason = f"V6 EMA9x21+E50 ADX({adx:.1f})"
+            reason = f"{tag} EMA9x21+E50 ADX({adx:.1f})"
         elif setup == "donchian20":
             dc_hi, dc_lo = float(last["dc20_hi"]), float(last["dc20_lo"])
             et = float(last["ema_trend"])
@@ -651,21 +699,22 @@ class StrategyEngine:
                 direction = "long"
             elif close < dc_lo and close < et:
                 direction = "short"
-            reason = f"V6 Donchian20+E50 ADX({adx:.1f})"
+            reason = f"{tag} Donchian20+E50 ADX({adx:.1f})"
         else:
             dc_hi, dc_lo = float(last["dc10_hi"]), float(last["dc10_lo"])
-            if not (np.isfinite(dc_hi) and np.isfinite(dc_lo)):
+            et = float(last["ema_trend"])
+            if not (np.isfinite(dc_hi) and np.isfinite(dc_lo) and np.isfinite(et)):
                 return self._rej(symbol, "mult_warmup")
-            if close > dc_hi:
+            if close > dc_hi and (sv != "v7" or close > et):
                 direction = "long"
-            elif close < dc_lo:
+            elif close < dc_lo and (sv != "v7" or close < et):
                 direction = "short"
-            reason = f"V6 Donchian10+ADX({adx:.1f})"
+            reason = f"{tag} Donchian10 ADX({adx:.1f})"
 
         if not direction:
-            return self._rej(symbol, f"mult_v3_{setup}_wait")
+            return self._rej(symbol, f"mult_{sv}_{setup}_wait")
         score = 4.6 if direction == "long" else -4.6
-        conf = min(0.95, 0.70 + (adx - 20.0) / 50.0)
+        conf = min(0.95, 0.70 + max(0.0, adx - 20.0) / 50.0)
         return self._make_option_signal(
             symbol, asset_class, last, ts, direction, score, conf, "trend",
             0, "m", reason,

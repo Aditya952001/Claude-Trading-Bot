@@ -26,14 +26,19 @@ except ImportError:
 # Global state
 bot_process = None
 active_mode = os.environ.get("TRADE_MODE", "arena").strip().lower()
+active_tracks = os.environ.get("ACTIVE_TRACKS", "v6,v7").strip().lower()
 _bot_lock = threading.Lock()
 
-def start_bot_process(mode=None):
-    global bot_process, active_mode
+def start_bot_process(mode=None, tracks=None):
+    global bot_process, active_mode, active_tracks
     with _bot_lock:
         if mode:
             active_mode = mode.strip().lower()
             os.environ["TRADE_MODE"] = active_mode
+        if tracks is not None:
+            norm = ",".join(t for t in ("v6", "v7") if t in {x.strip().lower() for x in tracks.split(",") if x.strip()})
+            active_tracks = norm or "v6,v7"
+        os.environ["ACTIVE_TRACKS"] = active_tracks
 
         # Cleanly terminate existing tracked process if running
         if bot_process is not None and bot_process.poll() is None:
@@ -113,11 +118,11 @@ def get_recent_logs(lines=45):
     except Exception as e:
         return f"Error reading logs: {e}"
 
-from config import ALL_BOOK_TYPES, V6_ACTIVE_BOOKS, get_session_reset_epoch
+from config import ALL_BOOK_TYPES, ALL_TRACKS, V6_ACTIVE_BOOKS, get_session_reset_epoch
 
 _BOOK_CATALOG = {
-    "vanilla": ("💎 Vanillas", "30m R_25 CALL / Strict PUT (06-12|18-24 IST)"),
-    "multiplier": ("🟣 Multiplier", "V6.1 Swing FX, Crypto & R_75 Donchian20 ($1)"),
+    "vanilla": ("💎 Vanillas", "R_25 CALL / PUT"),
+    "multiplier": ("🟣 Multiplier", "FX, Crypto & Synthetic Indices ($1)"),
     "touch_notouch": ("📍 Touch / No Touch", "Retired"),
     "turbos": ("🚀 Turbos", "Retired"),
     "rise_fall": ("⚡ Rise / Fall", "Retired"),
@@ -125,9 +130,16 @@ _BOOK_CATALOG = {
     "accumulator": ("📈 Accumulators", "Retired"),
 }
 
+_TRACK_BOOK_CATALOG = {
+    "v6:vanilla": ("🟦 V6 Vanillas", "30m R_25 CALL / Strict PUT (06-12|18-24 IST)"),
+    "v6:multiplier": ("🟦 V6 Multiplier", "9 Assets • FX/Crypto 15m & R_75 5m ($1)"),
+    "v7:vanilla": ("🟪 V7 Vanillas", "Dyn 3m (18-24) | 10m (00-06) | 30m (06-12)"),
+    "v7:multiplier": ("🟪 V7 Multiplier", "10 Assets • +R_50/R_10/1HZ10V & EUR 5m + 8h FX Cap"),
+}
+
 
 def get_active_book_meta():
-    """Return UI metadata strictly for currently active/tradable methods."""
+    """Return UI metadata strictly for currently active/tradable base methods."""
     raw_env = os.environ.get("ACTIVE_BOOKS", "").strip()
     if raw_env:
         parsed = [b.strip().lower() for b in raw_env.split(",") if b.strip() and b.strip().lower() in ALL_BOOK_TYPES]
@@ -137,11 +149,26 @@ def get_active_book_meta():
     return [(k, *_BOOK_CATALOG.get(k, (k.title(), ""))) for k in active_keys]
 
 
+def get_active_track_book_meta(tracks_str=None):
+    """Return UI metadata for parallel (track, book) tabs, e.g. ('v6:vanilla', ...)."""
+    raw_tracks = (tracks_str if tracks_str is not None else os.environ.get("ACTIVE_TRACKS", "v6,v7")).strip()
+    t_list = [t.strip().lower() for t in raw_tracks.split(",") if t.strip().lower() in ALL_TRACKS]
+    if not t_list:
+        t_list = list(ALL_TRACKS)
+    base_books = [k for k, _, _ in get_active_book_meta()]
+    out = []
+    for t in t_list:
+        for b in base_books:
+            tb_k = f"{t}:{b}"
+            out.append((tb_k, *_TRACK_BOOK_CATALOG.get(tb_k, (f"{t.upper()} {b.title()}", ""))))
+    return out
+
+
 BOOK_META = get_active_book_meta()
 
 
 def _toggle_paused_pair(pair_key: str) -> None:
-    """Toggle manual pause state for a '<book>:<symbol>' pair in SQLite kv."""
+    """Toggle manual pause state for a '<track>:<book>:<symbol>' or '<book>:<symbol>' pair in SQLite kv."""
     db_path = "data/bot_memory.sqlite3"
     if not pair_key or ":" not in pair_key or not os.path.exists(db_path):
         return
@@ -152,7 +179,7 @@ def _toggle_paused_pair(pair_key: str) -> None:
         paused = set(json.loads(row[0])) if (row and row[0]) else set()
         if pair_key in paused:
             paused.remove(pair_key)
-            book_k, sym_k = pair_key.split(":", 1)
+            book_k, sym_k = pair_key.rsplit(":", 1)
             b_row = cur.execute("SELECT value FROM kv WHERE key=?", (f"adaptive_bench:{book_k}",)).fetchone()
             if b_row and b_row[0]:
                 try:
@@ -196,8 +223,9 @@ def get_dashboard_data(
     start_day: Optional[str] = None,
     end_day: Optional[str] = None,
     scope: str = "active",
+    track: str = "all",
 ):
-    """Extract live telemetry, flexible date/range stats, active vs all scope, and Option A visual analytics."""
+    """Extract live telemetry, flexible date/range stats, active vs all scope, parallel V6/V7 stats & Option A analytics."""
     db_path = "data/bot_memory.sqlite3"
     IST = timezone(timedelta(hours=5, minutes=30))
     now_ist = datetime.now(timezone.utc).astimezone(IST)
@@ -207,6 +235,8 @@ def get_dashboard_data(
     today_start_epoch = max(midnight_ist_epoch, session_reset_epoch) if session_reset_epoch > midnight_ist_epoch else midnight_ist_epoch
 
     norm_scope = "all" if str(scope or "").strip().lower() == "all" else "active"
+    raw_tr = str(track or "all").strip().lower()
+    norm_track = raw_tr if raw_tr in ("v6", "v7") else "all"
 
     # Resolve single-day (?day=) or flexible range (?start=...&end=...)
     p_day = _parse_iso_day(selected_day, today_key)
@@ -243,9 +273,19 @@ def get_dashboard_data(
 
     active_book_meta = get_active_book_meta()
     active_book_keys = [k for k, _, _ in active_book_meta]
+    active_track_book_meta = get_active_track_book_meta()
+    active_track_book_keys = [k for k, _, _ in active_track_book_meta]
     default_books = {
         k: {"trades": 0, "wins": 0, "losses": 0, "wr": 0.0, "pnl": 0.0}
         for k in active_book_keys
+    }
+    default_track_books = {
+        k: {"trades": 0, "wins": 0, "losses": 0, "wr": 0.0, "pnl": 0.0}
+        for k in active_track_book_keys
+    }
+    default_tracks = {
+        t: {"trades": 0, "wins": 0, "losses": 0, "wr": 0.0, "pnl": 0.0, "vanilla_pnl": 0.0, "mult_pnl": 0.0}
+        for t in ALL_TRACKS
     }
     data = {
         "ist_time": now_ist.strftime("%H:%M:%S IST"),
@@ -258,9 +298,11 @@ def get_dashboard_data(
         "is_past_day": is_past_day,
         "is_multi_day": is_multi_day,
         "scope": norm_scope,
+        "track": norm_track,
         "min_available_day": today_key,
         "available_days_count": 1,
         "active_books": active_book_meta,
+        "active_track_books": active_track_book_meta,
         "balance": "-- USD",
         "account_id": "DOT94806841",
         "live_today_pnl": 0.0,
@@ -282,6 +324,10 @@ def get_dashboard_data(
         "mult_losses": 0,
         "mult_wr": 0.0,
         "mult_pnl": 0.0,
+        "tracks": default_tracks,
+        "track_books": default_track_books,
+        "track_book_assets": {k: [] for k in active_track_book_keys},
+        "track_book_skipped": {k: [] for k in active_track_book_keys},
         "books": default_books,
         "book_assets": {k: [] for k in active_book_keys},
         "book_skipped": {k: [] for k in active_book_keys},
@@ -310,7 +356,7 @@ def get_dashboard_data(
                 data["balance"] = str(_row[0]).strip()
             else:
                 # Fallback to persistent risk_state equity calculation
-                _cur.execute("SELECT value FROM kv WHERE key IN ('risk_state:multiplier', 'risk_state:vanilla', 'risk_state:rise_fall', 'risk_state')")
+                _cur.execute("SELECT value FROM kv WHERE key LIKE 'risk_state%'")
                 for _r in _cur.fetchall():
                     if _r and _r[0]:
                         s = json.loads(_r[0])
@@ -360,6 +406,15 @@ def get_dashboard_data(
             conn.close()
             return data
 
+        # Schema compatibility if queried before bot startup
+        t_cols = {r[1] for r in cur.execute("PRAGMA table_info(trades)").fetchall()}
+        if "strategy_version" not in t_cols:
+            try:
+                cur.execute("ALTER TABLE trades ADD COLUMN strategy_version TEXT DEFAULT 'v6'")
+                conn.commit()
+            except Exception:
+                pass
+
         # 0. Earliest available date & real live today KPI (never overwritten by past selection)
         avail_row = cur.execute(
             """
@@ -378,12 +433,16 @@ def get_dashboard_data(
         active_placeholders = ",".join(["?"] * len(active_book_keys))
         scope_where = f"AND LOWER(COALESCE(contract_type, 'multiplier')) IN ({active_placeholders})" if (norm_scope == "active" and active_book_keys) else ""
         scope_params = tuple(active_book_keys) if (norm_scope == "active" and active_book_keys) else ()
+        track_where = "AND LOWER(COALESCE(strategy_version, 'v6')) = ?" if norm_track in ("v6", "v7") else ""
+        track_params = (norm_track,) if norm_track in ("v6", "v7") else ()
+        filter_where = f"{scope_where} {track_where}"
+        filter_params = scope_params + track_params
 
         live_row = cur.execute(
             f"""
             SELECT COUNT(*) AS total, SUM(COALESCE(pnl, 0.0)) AS net_pnl
             FROM trades
-            WHERE entry_time >= ?
+            WHERE status = 'closed' AND pnl IS NOT NULL AND entry_time >= ?
             {"AND LOWER(COALESCE(contract_type, 'multiplier')) IN (" + active_placeholders + ")" if active_book_keys else ""}
             """,
             (today_start_epoch, *(active_book_keys if active_book_keys else ())),
@@ -418,9 +477,9 @@ def get_dashboard_data(
                 SUM(CASE WHEN contract_type = 'multiplier' AND pnl < 0 THEN 1 ELSE 0 END) as mult_losses,
                 SUM(CASE WHEN contract_type = 'multiplier' THEN COALESCE(pnl, 0.0) ELSE 0 END) as mult_pnl
             FROM trades
-            WHERE {time_where} {scope_where}
+            WHERE status = 'closed' AND pnl IS NOT NULL AND {time_where} {filter_where}
         """
-        row = cur.execute(q_view, time_params + scope_params).fetchone()
+        row = cur.execute(q_view, time_params + filter_params).fetchone()
         if row and row['total']:
             total = int(row['total'])
             wins = int(row['wins'] or 0)
@@ -450,40 +509,77 @@ def get_dashboard_data(
             data["mult_pnl"] = round(float(row['mult_pnl'] or 0.0), 2)
             data["mult_wr"] = round((mult_wins / mult_total * 100.0), 1) if mult_total > 0 else 0.0
 
-        # Per-method book breakdown across viewed range
+        # Per-method book breakdown & Per-track (V6 vs V7) side-by-side scoreboard
         active_set = set(active_book_keys)
         legacy_pnl = 0.0
         legacy_cnt = 0
         for b_row in cur.execute(
             f"""
-            SELECT contract_type,
+            SELECT LOWER(COALESCE(strategy_version, 'v6')) AS sv,
+                   LOWER(COALESCE(contract_type, 'multiplier')) AS ct,
                    COUNT(*) as total,
                    SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END) as wins,
                    SUM(CASE WHEN pnl < 0 THEN 1 ELSE 0 END) as losses,
                    SUM(COALESCE(pnl, 0.0)) as net_pnl
-            FROM trades WHERE {time_where}
-            GROUP BY contract_type
+            FROM trades WHERE status = 'closed' AND pnl IS NOT NULL AND {time_where} {track_where}
+            GROUP BY sv, ct
             """,
-            time_params,
+            time_params + track_params,
         ).fetchall():
-            b_key = str(b_row["contract_type"] or "multiplier").lower()
+            sv_k = str(b_row["sv"] or "v6").lower()
+            b_key = str(b_row["ct"] or "multiplier").lower()
             b_net = round(float(b_row["net_pnl"] or 0.0), 2)
             t_cnt = int(b_row["total"] or 0)
+            w_cnt = int(b_row["wins"] or 0)
+            l_cnt = int(b_row["losses"] or 0)
             if b_key not in active_set:
                 legacy_pnl = round(legacy_pnl + b_net, 2)
                 legacy_cnt += t_cnt
                 continue
-            w_cnt = int(b_row["wins"] or 0)
-            l_cnt = int(b_row["losses"] or 0)
-            data["books"][b_key] = {
-                "trades": t_cnt,
-                "wins": w_cnt,
-                "losses": l_cnt,
-                "wr": round((w_cnt / t_cnt * 100.0), 1) if t_cnt > 0 else 0.0,
-                "pnl": b_net,
-            }
+            cur_b = data["books"].setdefault(b_key, {"trades": 0, "wins": 0, "losses": 0, "wr": 0.0, "pnl": 0.0})
+            cur_b["trades"] += t_cnt
+            cur_b["wins"] += w_cnt
+            cur_b["losses"] += l_cnt
+            cur_b["pnl"] = round(cur_b["pnl"] + b_net, 2)
+            cur_b["wr"] = round((cur_b["wins"] / cur_b["trades"] * 100.0), 1) if cur_b["trades"] > 0 else 0.0
+
+            tb_k = f"{sv_k}:{b_key}"
+            if tb_k in data["track_books"]:
+                data["track_books"][tb_k] = {
+                    "trades": t_cnt, "wins": w_cnt, "losses": l_cnt,
+                    "wr": round((w_cnt / t_cnt * 100.0), 1) if t_cnt > 0 else 0.0,
+                    "pnl": b_net,
+                }
         data["legacy_day_pnl"] = legacy_pnl
         data["legacy_day_trades"] = legacy_cnt
+
+        # Unfiltered by ?track so Live & History can always compare V6 vs V7 totals side-by-side
+        for t_row in cur.execute(
+            f"""
+            SELECT LOWER(COALESCE(strategy_version, 'v6')) AS sv,
+                   COUNT(*) AS total,
+                   SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END) AS wins,
+                   SUM(CASE WHEN pnl < 0 THEN 1 ELSE 0 END) AS losses,
+                   SUM(COALESCE(pnl, 0.0)) AS net_pnl,
+                   SUM(CASE WHEN contract_type = 'vanilla' THEN COALESCE(pnl, 0.0) ELSE 0.0 END) AS v_pnl,
+                   SUM(CASE WHEN contract_type = 'multiplier' THEN COALESCE(pnl, 0.0) ELSE 0.0 END) AS m_pnl
+            FROM trades WHERE status = 'closed' AND pnl IS NOT NULL AND {time_where} {scope_where}
+            GROUP BY sv
+            """,
+            time_params + scope_params,
+        ).fetchall():
+            sv_k = str(t_row["sv"] or "v6").lower()
+            if sv_k in data["tracks"]:
+                tt = int(t_row["total"] or 0)
+                tw = int(t_row["wins"] or 0)
+                tl = int(t_row["losses"] or 0)
+                data["tracks"][sv_k] = {
+                    "trades": tt, "wins": tw, "losses": tl,
+                    "wr": round((tw / tt * 100.0), 1) if tt > 0 else 0.0,
+                    "pnl": round(float(t_row["net_pnl"] or 0.0), 2),
+                    "vanilla_pnl": round(float(t_row["v_pnl"] or 0.0), 2),
+                    "mult_pnl": round(float(t_row["m_pnl"] or 0.0), 2),
+                }
 
         # Option A Past Days Analytics: follows chosen range when inspecting past/range, or all available days on Today Live
         if is_past_day:
@@ -516,12 +612,12 @@ def get_dashboard_data(
                 SUM(CASE WHEN LOWER(COALESCE(contract_type, 'multiplier')) NOT IN ({active_placeholders}) THEN 1 ELSE 0 END) AS ret_cnt,
                 SUM(CASE WHEN LOWER(COALESCE(contract_type, 'multiplier')) NOT IN ({active_placeholders}) THEN COALESCE(pnl, 0.0) ELSE 0.0 END) AS ret_pnl
             FROM trades
-            WHERE status = 'closed' AND pnl IS NOT NULL AND {ana_where}
+            WHERE status = 'closed' AND pnl IS NOT NULL AND {ana_where} {track_where}
             GROUP BY day_ist
             ORDER BY day_ist DESC
             LIMIT 31
             """,
-            (*active_book_keys, *active_book_keys, *active_book_keys, *active_book_keys, *active_book_keys, *active_book_keys, *ana_params),
+            (*active_book_keys, *active_book_keys, *active_book_keys, *active_book_keys, *active_book_keys, *active_book_keys, *ana_params, *track_params),
         ).fetchall()
 
         daily_history = []
@@ -602,10 +698,10 @@ def get_dashboard_data(
                    SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END) AS wins,
                    SUM(COALESCE(pnl, 0.0)) AS net_pnl
             FROM trades
-            WHERE status = 'closed' AND pnl IS NOT NULL AND {ana_where} {scope_where}
+            WHERE status = 'closed' AND pnl IS NOT NULL AND {ana_where} {filter_where}
             GROUP BY hr_ist
             """,
-            ana_params + scope_params,
+            ana_params + filter_params,
         ).fetchall():
             hr_i = int(s_row["hr_ist"] or 0)
             sk = "00-06" if hr_i < 6 else ("06-12" if hr_i < 12 else ("12-18" if hr_i < 18 else "18-24"))
@@ -629,11 +725,11 @@ def get_dashboard_data(
                    SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END) AS wins,
                    SUM(COALESCE(pnl, 0.0)) AS net_pnl
             FROM trades
-            WHERE status = 'closed' AND pnl IS NOT NULL AND {ana_where} {scope_where}
+            WHERE status = 'closed' AND pnl IS NOT NULL AND {ana_where} {filter_where}
             GROUP BY symbol, contract_type
             ORDER BY net_pnl DESC
             """,
-            ana_params + scope_params,
+            ana_params + filter_params,
         ).fetchall():
             sym_perf.append({
                 "symbol": str(sp["symbol"] or ""),
@@ -660,25 +756,29 @@ def get_dashboard_data(
                 adaptive_bench[kv_row["key"].split(":", 1)[1]] = json.loads(kv_row["value"])
         data["paused_pairs"] = sorted(paused_set)
 
-        # Per-(book, symbol) stats for selected day
+        # Per-(track, book, symbol) stats & legacy (book, symbol) stats for selected day
         pair_stats = {}
+        track_pair_stats = {}
         for p_row in cur.execute(
             f"""
-            SELECT contract_type, symbol,
+            SELECT LOWER(COALESCE(strategy_version, 'v6')) AS sv,
+                   LOWER(COALESCE(contract_type, 'multiplier')) AS contract_type,
+                   symbol,
                    COUNT(*) as total,
                    SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END) as wins,
                    SUM(CASE WHEN pnl < 0 THEN 1 ELSE 0 END) as losses,
                    SUM(COALESCE(pnl, 0.0)) as net_pnl,
                    AVG(CASE WHEN pnl > 0 THEN pnl ELSE NULL END) as avg_win,
                    AVG(CASE WHEN pnl < 0 THEN pnl ELSE NULL END) as avg_loss
-            FROM trades WHERE {time_where}
-            GROUP BY contract_type, symbol
+            FROM trades WHERE status = 'closed' AND pnl IS NOT NULL AND {time_where}
+            GROUP BY sv, contract_type, symbol
             """,
             time_params,
         ).fetchall():
+            sv_k = str(p_row["sv"] or "v6").lower()
             bt = str(p_row["contract_type"] or "multiplier").lower()
             sym = str(p_row["symbol"] or "")
-            pair_stats[(bt, sym)] = {
+            rec_st = {
                 "trades": int(p_row["total"] or 0),
                 "wins": int(p_row["wins"] or 0),
                 "losses": int(p_row["losses"] or 0),
@@ -686,17 +786,26 @@ def get_dashboard_data(
                 "avg_win": float(p_row["avg_win"] or 0.0),
                 "avg_loss": float(p_row["avg_loss"] or 0.0),
             }
+            track_pair_stats[(f"{sv_k}:{bt}", sym)] = rec_st
+            prev_st = pair_stats.get((bt, sym))
+            if not prev_st:
+                pair_stats[(bt, sym)] = dict(rec_st)
+            else:
+                tot_w = prev_st["wins"] + rec_st["wins"]
+                tot_l = prev_st["losses"] + rec_st["losses"]
+                prev_st["trades"] += rec_st["trades"]
+                prev_st["wins"] = tot_w
+                prev_st["losses"] = tot_l
+                prev_st["net_pnl"] = round(prev_st["net_pnl"] + rec_st["net_pnl"], 2)
 
-        seen_eligible_syms = set()
-        for b_key, _, _ in active_book_meta:
-            cap_map = arena_caps.get(b_key, {})
-            # Include any symbol with live trades even if capabilities aren't seeded yet
-            all_syms = set(cap_map.keys()) | {s for (bt, s) in pair_stats if bt == b_key}
+        def _build_asset_rows(cap_key: str, base_key: str, stats_dict: dict, use_prefix: bool):
+            cap_map = arena_caps.get(cap_key) or (arena_caps.get(base_key, {}) if cap_key != base_key else {})
+            all_syms = set(cap_map.keys()) | {s for (bt, s) in stats_dict if bt == cap_key}
             rows_list = []
             skipped_list = []
             for sym in sorted(all_syms):
                 rec = cap_map.get(sym, {"symbol": sym, "asset_class": "-", "eligible": True, "reason": "", "info": ""})
-                st = pair_stats.get((b_key, sym), {"trades": 0, "wins": 0, "losses": 0, "net_pnl": 0.0, "avg_win": 0.0, "avg_loss": 0.0})
+                st = stats_dict.get((cap_key, sym), {"trades": 0, "wins": 0, "losses": 0, "net_pnl": 0.0, "avg_win": 0.0, "avg_loss": 0.0})
                 if not rec.get("eligible", True) and st["trades"] == 0:
                     skipped_list.append(f"{sym} ({rec.get('reason', 'unsupported')})")
                     continue
@@ -705,11 +814,11 @@ def get_dashboard_data(
                 t_cnt = st["trades"]
                 w_cnt = st["wins"]
                 wr = round((w_cnt / t_cnt * 100.0), 1) if t_cnt > 0 else 0.0
-                pair_id = f"{b_key}:{sym}"
-                b_rec = (adaptive_bench.get(b_key, {}) or {}).get(sym, {})
+                pair_id = f"{cap_key}:{sym}"
+                b_rec = (adaptive_bench.get(cap_key) or adaptive_bench.get(base_key) or {}).get(sym, {})
                 b_mode = str(b_rec.get("mode") or "active")
                 gate_detail = ""
-                if pair_id in paused_set:
+                if pair_id in paused_set or f"{base_key}:{sym}" in paused_set:
                     gate_state = "paused"
                 elif b_mode == "cooldown" and float(b_rec.get("until") or 0.0) > time.time():
                     rem_m = max(1, int((float(b_rec.get("until") or 0.0) - time.time() + 59) // 60))
@@ -736,11 +845,21 @@ def get_dashboard_data(
                     "net_pnl": st["net_pnl"],
                     "gate_state": gate_state,
                     "gate_detail": gate_detail,
-                    "paused": pair_id in paused_set,
+                    "paused": (pair_id in paused_set) or (f"{base_key}:{sym}" in paused_set),
                 })
             rows_list.sort(key=lambda r: (r["net_pnl"], r["trades"], r["wins"]), reverse=True)
-            data["book_assets"][b_key] = rows_list
-            data["book_skipped"][b_key] = skipped_list
+            return rows_list, skipped_list
+
+        seen_eligible_syms = set()
+        for tb_key, _, _ in active_track_book_meta:
+            _, base_k = tb_key.split(":", 1)
+            t_rows, t_skip = _build_asset_rows(tb_key, base_k, track_pair_stats, use_prefix=True)
+            data["track_book_assets"][tb_key] = t_rows
+            data["track_book_skipped"][tb_key] = t_skip
+        for b_key, _, _ in active_book_meta:
+            b_rows, b_skip = _build_asset_rows(b_key, b_key, pair_stats, use_prefix=False)
+            data["book_assets"][b_key] = b_rows
+            data["book_skipped"][b_key] = b_skip
         data["eligible_asset_count"] = len(seen_eligible_syms)
 
         # 2. Open Trades query (all active open broker contracts from last 7d; reconciled on startup & 45s loop)
@@ -749,30 +868,32 @@ def get_dashboard_data(
         open_list = []
         for r in open_rows:
             d = dict(r)
+            d["strategy_version"] = str(d.get("strategy_version") or "v6").lower()
             etime = d.get("entry_time") or time.time()
             d["duration_sec"] = int(time.time() - etime)
             d["time_str"] = datetime.fromtimestamp(etime, tz=IST).strftime("%H:%M:%S")
             open_list.append(d)
         data["open_trades"] = open_list
 
-        # 3. Selected date/range Trades Query (respects scope; bounded at 250 latest rows for snappy UI)
+        # 3. Selected date/range Trades Query (respects scope + engine track filter; bounded at 250 latest rows for snappy UI)
         cnt_row = cur.execute(
-            f"SELECT COUNT(*) AS c FROM trades WHERE {time_where} {scope_where}",
-            time_params + scope_params,
+            f"SELECT COUNT(*) AS c FROM trades WHERE {time_where} {filter_where}",
+            time_params + filter_params,
         ).fetchone()
         data["recent_trades_total"] = int(cnt_row["c"] or 0) if cnt_row else 0
 
         q_view_trades = f"""
             SELECT * FROM trades
-            WHERE {time_where} {scope_where}
+            WHERE {time_where} {filter_where}
             ORDER BY entry_time DESC, id DESC
             LIMIT 250
         """
-        today_rows = cur.execute(q_view_trades, time_params + scope_params).fetchall()
+        today_rows = cur.execute(q_view_trades, time_params + filter_params).fetchall()
         today_list = []
         t_fmt = "%m-%d %H:%M:%S" if is_multi_day else "%H:%M:%S"
         for r in today_rows:
             d = dict(r)
+            d["strategy_version"] = str(d.get("strategy_version") or "v6").lower()
             etime = d.get("entry_time") or time.time()
             d["time_str"] = datetime.fromtimestamp(etime, tz=IST).strftime(t_fmt)
             today_list.append(d)
@@ -892,6 +1013,7 @@ except ImportError:
                     status_info = {
                         "status": "running" if is_running else "stopped",
                         "mode": active_mode,
+                        "tracks": active_tracks,
                         "pid": bot_process.pid if is_running else None,
                         "balance": d.get("balance"),
                         "today_pnl": d.get("today_pnl"),
@@ -938,11 +1060,14 @@ except ImportError:
                         self.wfile.write(b"Database file not found.")
                     return
 
-            # Handle 1-click mode switch or pair toggle with 302 redirect (prevents mode reset on refresh)
-            if "mode" in query:
-                req_mode = query["mode"][0].lower()
+            # Handle 1-click mode/track switch or pair toggle with 302 redirect (prevents reset on refresh)
+            if "mode" in query or "tracks" in query:
+                req_mode = query.get("mode", [active_mode])[0].lower()
+                req_tracks = query.get("tracks", [active_tracks])[0].lower()
                 if req_mode in ("arena", "multiplier"):
-                    start_bot_process(req_mode)
+                    start_bot_process(req_mode, tracks=req_tracks)
+                elif "tracks" in query:
+                    start_bot_process(active_mode, tracks=req_tracks)
                 self.send_response(302)
                 self.send_header("Location", "/")
                 self.end_headers()
@@ -950,11 +1075,12 @@ except ImportError:
 
             if "toggle_pair" in query:
                 pair_key = query["toggle_pair"][0]
-                tab_q = query.get("tab", ["multiplier"])[0]
+                tab_q = query.get("tab", ["v7:multiplier"])[0]
                 day_q = query.get("day", [""])[0]
                 s_q = query.get("start", [""])[0]
                 e_q = query.get("end", [""])[0]
                 sc_q = query.get("scope", [""])[0]
+                tr_q = query.get("track", [""])[0]
                 view_q = query.get("view", [""])[0]
                 _toggle_paused_pair(pair_key)
                 self.send_response(302)
@@ -963,30 +1089,46 @@ except ImportError:
                 if e_q: params_q.append(f"end={e_q}")
                 if day_q and not s_q: params_q.append(f"day={day_q}")
                 if sc_q: params_q.append(f"scope={sc_q}")
+                if tr_q: params_q.append(f"track={tr_q}")
                 base_p = "/history" if (parsed.path == "/history" or view_q == "history" or s_q or day_q) else "/"
                 self.send_header("Location", f"{base_p}?" + "&".join(params_q))
                 self.end_headers()
                 return
 
             msg = ""
-            active_meta = get_active_book_meta()
-            valid_tabs = {k for k, _, _ in active_meta}
-            selected_tab = query.get("tab", ["multiplier"])[0].lower()
-            if selected_tab not in valid_tabs:
-                selected_tab = "multiplier" if "multiplier" in valid_tabs else active_meta[0][0]
+            is_history_page = (
+                parsed.path == "/history"
+                or query.get("view", [""])[0].strip().lower() == "history"
+                or bool(query.get("day", [""])[0].strip() or query.get("start", [""])[0].strip() or query.get("end", [""])[0].strip())
+            )
+            active_track_meta = get_active_track_book_meta("v6,v7" if is_history_page else active_tracks)
+            valid_tabs = {k for k, _, _ in active_track_meta}
+            raw_tab = query.get("tab", ["v7:multiplier"])[0].lower()
+            if raw_tab in ("multiplier", "vanilla"):
+                raw_tab = f"v7:{raw_tab}" if f"v7:{raw_tab}" in valid_tabs else f"v6:{raw_tab}"
+            selected_tab = raw_tab if raw_tab in valid_tabs else (
+                "v7:multiplier" if "v7:multiplier" in valid_tabs else active_track_meta[0][0]
+            )
             requested_day = query.get("day", [""])[0].strip()
             requested_start = query.get("start", [""])[0].strip()
             requested_end = query.get("end", [""])[0].strip()
             requested_scope = query.get("scope", ["active"])[0].strip().lower()
-            is_history_page = (
-                parsed.path == "/history"
-                or query.get("view", [""])[0].strip().lower() == "history"
-                or bool(requested_day or requested_start or requested_end)
-            )
+            requested_track = query.get("track", ["all"])[0].strip().lower()
+            if requested_track not in ("all", "v6", "v7"):
+                requested_track = "all"
+            if is_history_page and requested_track in ("v6", "v7"):
+                active_track_meta = get_active_track_book_meta(requested_track)
+                valid_tabs = {k for k, _, _ in active_track_meta}
+                if selected_tab not in valid_tabs:
+                    selected_tab = (
+                        f"{requested_track}:multiplier"
+                        if f"{requested_track}:multiplier" in valid_tabs
+                        else active_track_meta[0][0]
+                    )
 
             # When opening /history directly without explicit dates, load all synced past days cleanly
             if is_history_page and not requested_day and not requested_start and not requested_end:
-                _probe = get_dashboard_data(scope=requested_scope)
+                _probe = get_dashboard_data(scope=requested_scope, track=requested_track)
                 requested_start = _probe.get("min_available_day") or _probe.get("today_key")
                 requested_end = _probe.get("today_key")
 
@@ -994,23 +1136,29 @@ except ImportError:
             self.send_header("Content-type", "text/html; charset=utf-8")
             self.end_headers()
 
-            # Live page strictly evaluates Today Live; History page evaluates selected date/range
+            # Live page strictly evaluates Today Live; History page evaluates selected date/range & track filter
             if is_history_page:
                 d = get_dashboard_data(
                     selected_day=requested_day,
                     start_day=requested_start,
                     end_day=requested_end,
                     scope=requested_scope,
+                    track=requested_track,
                 )
             else:
-                d = get_dashboard_data(scope="active")
+                d = get_dashboard_data(scope="active", track="all")
             norm_scope = d.get("scope", "active")
+            norm_track = d.get("track", "all")
             logs = get_recent_logs(50)
             is_running = bot_process is not None and bot_process.poll() is None
             pid = bot_process.pid if is_running else "N/A"
 
-            def _build_url(tab=None, start=None, end=None, scope_val=None):
-                qs = [f"tab={tab or selected_tab}", f"scope={scope_val or norm_scope}"]
+            def _build_url(tab=None, start=None, end=None, scope_val=None, track_val=None):
+                qs = [
+                    f"tab={tab or selected_tab}",
+                    f"scope={scope_val or norm_scope}",
+                    f"track={track_val or norm_track}",
+                ]
                 if start:
                     qs.append(f"start={start}")
                 if end:
@@ -1031,12 +1179,16 @@ except ImportError:
             m_pnl_sign = "+" if m_pnl_val > 0 else ("-" if m_pnl_val < 0 else "")
 
             # Active Open Positions Block
+            open_v6 = sum(1 for o in d['open_trades'] if str(o.get("strategy_version") or "v6").lower() == "v6")
+            open_v7 = sum(1 for o in d['open_trades'] if str(o.get("strategy_version") or "v6").lower() == "v7")
             open_html = ""
             if d['open_trades']:
                 open_rows = ""
                 for o in d['open_trades']:
                     sym = o.get("symbol", "UNKNOWN")
                     ctype = str(o.get("contract_type", "multiplier")).upper()
+                    sv_tr = str(o.get("strategy_version") or "v6").lower()
+                    sv_badge = "<span class='badge badge-v7'>🟪 V7</span>" if sv_tr == "v7" else "<span class='badge badge-v6'>🟦 V6</span>"
                     dir_str = str(o.get("direction", "long")).upper()
                     dir_badge = f"<span class='badge badge-long'>🟢 {dir_str}</span>" if "LONG" in dir_str or "CALL" in dir_str else f"<span class='badge badge-short'>🔴 {dir_str}</span>"
                     stake = float(o.get("stake") or 1.0)
@@ -1049,6 +1201,7 @@ except ImportError:
                     open_rows += f"""
                     <tr>
                         <td><code>#{cid}</code></td>
+                        <td>{sv_badge}</td>
                         <td><b>{sym}</b></td>
                         <td><span class='badge badge-ctype'>{ctype}</span></td>
                         <td>{dir_badge}</td>
@@ -1065,13 +1218,14 @@ except ImportError:
                             <span class='live-dot pulse'></span>
                             <h3>🔴 LIVE RUNNING TRADES ({len(d['open_trades'])})</h3>
                         </div>
-                        <span class='sub-label'>Real-time tick tracking & profit trailing active</span>
+                        <span class='sub-label'>Real-time tick tracking across 🟦 V6 ({open_v6}) &amp; 🟪 V7 ({open_v7})</span>
                     </div>
                     <div class='table-responsive'>
                         <table class='data-table'>
                             <thead>
                                 <tr>
                                     <th>Contract ID</th>
+                                    <th>Engine</th>
                                     <th>Symbol</th>
                                     <th>Book</th>
                                     <th>Direction</th>
@@ -1089,13 +1243,13 @@ except ImportError:
                 </div>
                 """
             else:
-                open_html = """
+                open_html = f"""
                 <div class='card section-card open-idle-card'>
                     <div class='idle-flex'>
                         <span class='idle-icon'>⚡</span>
                         <div>
                             <b>No active open contracts right now.</b>
-                            <span class='sub-label'>Engine is actively scanning {d.get('eligible_asset_count') or 10} curated V6.1 markets on closed candles...</span>
+                            <span class='sub-label'>Parallel 🟦 V6 + 🟪 V7 engines actively scanning {d.get('eligible_asset_count') or 13} markets on closed candles...</span>
                         </div>
                     </div>
                 </div>
@@ -1103,6 +1257,7 @@ except ImportError:
 
             # Recent Trades Rows
             recent_rows = ""
+            v6_row_cnt = v7_row_cnt = 0
             if d['recent_trades']:
                 total_today = len(d['recent_trades'])
                 for idx, r in enumerate(d['recent_trades']):
@@ -1111,10 +1266,16 @@ except ImportError:
                     cid_tag = f"<span style='font-size:10px;color:#64748b;display:block;'>#{cid}</span>"
                     t_str = r.get("time_str", "")
                     sym = r.get("symbol", "")
+                    sv_tr = str(r.get("strategy_version") or "v6").lower()
+                    if sv_tr == "v7":
+                        v7_row_cnt += 1
+                        sv_badge = "<span class='badge badge-v7'>🟪 V7</span>"
+                    else:
+                        v6_row_cnt += 1
+                        sv_badge = "<span class='badge badge-v6'>🟦 V6</span>"
                     ctype = str(r.get("contract_type", "")).upper()
                     dir_str = str(r.get("direction", "")).upper()
                     dir_badge = f"<span class='badge badge-long'>🟢 {dir_str}</span>" if "LONG" in dir_str or "CALL" in dir_str else f"<span class='badge badge-short'>🔴 {dir_str}</span>"
-                    status = str(r.get("status", "closed")).upper()
                     pnl_raw = r.get("pnl")
                     score_val = r.get("score")
                     score_badge = f"<span class='badge badge-score'>{score_val:.1f}</span>" if score_val is not None else "-"
@@ -1125,6 +1286,7 @@ except ImportError:
                     book_type = str(r.get("contract_type") or "").lower()
                     if not book_type:
                         book_type = "rise_fall" if ("CALL" in ctype or "PUT" in ctype) else "multiplier"
+                    tb_attr = f"{sv_tr}:{book_type}"
 
                     if pnl_raw is not None:
                         res_pnl = f"<span class='pnl-pill {'pnl-win' if val > 0 else 'pnl-loss'}'>{'+' if val > 0 else ''}${val:.2f}</span>"
@@ -1134,9 +1296,10 @@ except ImportError:
                         res_status = "<span class='badge badge-active'>RUNNING</span>"
 
                     recent_rows += f"""
-                    <tr class='trade-row' data-book='{book_type}' data-symbol='{sym}' data-outcome='{outcome}'>
+                    <tr class='trade-row' data-book='{book_type}' data-track='{sv_tr}' data-track-book='{tb_attr}' data-symbol='{sym}' data-outcome='{outcome}'>
                         <td><b>#{seq_num}</b>{cid_tag}</td>
                         <td>{t_str}</td>
+                        <td>{sv_badge}</td>
                         <td><b>{sym}</b></td>
                         <td><span class='badge badge-ctype'>{ctype}</span></td>
                         <td>{dir_badge}</td>
@@ -1148,48 +1311,66 @@ except ImportError:
                     """
             else:
                 empty_day_label = f"on {d['today_date']}" if d.get("is_past_day") else "yet today"
-                recent_rows = f"<tr><td colspan='9' style='text-align:center;padding:24px;color:#94a3b8;'>⚡ No trades recorded {empty_day_label}. Monitoring {d.get('eligible_asset_count') or 10} curated V6.1 assets on closed candles...</td></tr>"
+                recent_rows = f"<tr><td colspan='10' style='text-align:center;padding:24px;color:#94a3b8;'>⚡ No trades recorded {empty_day_label}. Parallel 🟦 V6 + 🟪 V7 engines monitoring {d.get('eligible_asset_count') or 13} markets on closed candles...</td></tr>"
 
-            # Mode Button Highlights (strictly tradable V6.1 modes)
-            arena_active = "active-mode" if active_mode in ("arena", "hybrid") else ""
+            # Mode & Track Button Highlights
+            t_set = {x.strip().lower() for x in active_tracks.split(",") if x.strip()}
+            parallel_active = "active-mode" if active_mode in ("arena", "hybrid") and "v6" in t_set and "v7" in t_set else ""
+            v6_only_active = "active-mode" if active_mode in ("arena", "hybrid") and t_set == {"v6"} else ""
+            v7_only_active = "active-mode" if active_mode in ("arena", "hybrid") and t_set == {"v7"} else ""
             mult_active = "active-mode" if active_mode == "multiplier" else ""
 
-            # Build per-method KPI Cards + Method Tabs + Per-Asset Breakdown Panels (active methods only)
-            books_map = d.get("books", {})
-            active_meta = d.get("active_books", get_active_book_meta())
-            method_kpi_cards = ""
-            method_tabs_html = ""
-            method_panels_html = ""
-            filter_pills_html = ""
-
-            for b_key, b_label, b_desc in active_meta:
-                bm = books_map.get(b_key, {"trades": 0, "wins": 0, "losses": 0, "wr": 0.0, "pnl": 0.0})
-                bp = bm["pnl"]
-                bp_cls = "green" if bp > 0 else ("red" if bp < 0 else "neutral")
-                bp_sign = "+" if bp > 0 else ("-" if bp < 0 else "")
-                wr_cls = "bg-green" if bm["wr"] >= 50 else ("bg-red" if bm["trades"] > 0 else "bg-blue")
-                sel_cls = "selected-book" if b_key == selected_tab else ""
-                method_kpi_cards += f"""
-                <div class="card book-card {sel_cls}" onclick="showMethodTab('{b_key}')" style="cursor:pointer;">
-                    <div class="card-label">{b_label} <span style="font-size:10px;color:#64748b;">{b_desc}</span></div>
-                    <div class="card-val val-{bp_cls}">{bp_sign}${abs(bp):.2f}</div>
+            # Build Parallel Engine KPI Cards (🟦 V6 Old Best vs 🟪 V7 New Champion)
+            tracks_map = d.get("tracks", {})
+            track_kpi_cards = ""
+            for tr_k, tr_title, tr_sub, default_tab in (
+                ("v6", "🟦 V6 OLD BEST", "Baseline • 30m Van + 9 Mult ($1)", "v6:multiplier"),
+                ("v7", "🟪 V7 NEW CHAMPION", "Dyn 3m/10m/30m + 10 Mult ($1)", "v7:multiplier"),
+            ):
+                tm = tracks_map.get(tr_k, {"trades": 0, "wins": 0, "losses": 0, "wr": 0.0, "pnl": 0.0, "vanilla_pnl": 0.0, "mult_pnl": 0.0})
+                tp = tm["pnl"]
+                tp_cls = "green" if tp > 0 else ("red" if tp < 0 else "neutral")
+                tp_sign = "+" if tp > 0 else ("-" if tp < 0 else "")
+                twr_cls = "bg-green" if tm["wr"] >= 50 else ("bg-red" if tm["trades"] > 0 else "bg-blue")
+                vp, mp = tm.get("vanilla_pnl", 0.0), tm.get("mult_pnl", 0.0)
+                vp_s = f"{'+' if vp > 0 else ('-' if vp < 0 else '')}${abs(vp):.2f}"
+                mp_s = f"{'+' if mp > 0 else ('-' if mp < 0 else '')}${abs(mp):.2f}"
+                sel_tr_cls = "selected-book" if selected_tab.startswith(f"{tr_k}:") else ""
+                track_kpi_cards += f"""
+                <div class="card book-card {sel_tr_cls}" onclick="showMethodTab('{default_tab}')" style="cursor:pointer;">
+                    <div class="card-label">{tr_title} <span style="font-size:10px;color:#64748b;">{tr_sub}</span></div>
+                    <div class="card-val val-{tp_cls}">{tp_sign}${abs(tp):.2f}</div>
                     <div class="card-sub">
-                        <span class="stat-badge {wr_cls}">{bm['wr']}% WR</span>
-                        <span>{bm['wins']}W / {bm['losses']}L ({bm['trades']}t)</span>
+                        <span class="stat-badge {twr_cls}">{tm['wr']}% WR</span>
+                        <span>{tm['wins']}W / {tm['losses']}L ({tm['trades']}t) • Van {vp_s} | Mult {mp_s}</span>
                     </div>
                 </div>
                 """
 
-                a_rows = d["book_assets"].get(b_key, [])
-                skip_rows = d["book_skipped"].get(b_key, [])
-                tab_act = "active" if b_key == selected_tab else ""
+            # Build 4 Parallel Tabs & Supported Asset Breakdown Panels
+            tb_map = d.get("track_books", {})
+            method_tabs_html = ""
+            method_panels_html = ""
+            filter_pills_html = f"""
+            <button class="filter-pill" onclick="applyFilter('track:v6', this)">🟦 V6 Only ({v6_row_cnt})</button>
+            <button class="filter-pill" onclick="applyFilter('track:v7', this)">🟪 V7 Only ({v7_row_cnt})</button>
+            """
+
+            for tb_key, b_label, b_desc in active_track_meta:
+                bm = tb_map.get(tb_key, {"trades": 0, "wins": 0, "losses": 0, "wr": 0.0, "pnl": 0.0})
+                bp = bm["pnl"]
+                bp_cls = "green" if bp > 0 else ("red" if bp < 0 else "neutral")
+                bp_sign = "+" if bp > 0 else ("-" if bp < 0 else "")
+                a_rows = d.get("track_book_assets", {}).get(tb_key, [])
+                skip_rows = d.get("track_book_skipped", {}).get(tb_key, [])
+                tab_act = "active" if tb_key == selected_tab else ""
                 method_tabs_html += f"""
-                <button class="method-tab {tab_act}" data-tab="{b_key}" onclick="showMethodTab('{b_key}')">
+                <button class="method-tab {tab_act}" data-tab="{tb_key}" onclick="showMethodTab('{tb_key}')">
                     {b_label} <span class="tab-pill">{bp_sign}${abs(bp):.2f} • {len(a_rows)} Assets</span>
                 </button>
                 """
                 filter_pills_html += f"""
-                <button class="filter-pill" onclick="applyFilter('{b_key}', this)">{b_label} ({bm['trades']})</button>
+                <button class="filter-pill" onclick="applyFilter('{tb_key}', this)">{b_label} ({bm['trades']})</button>
                 """
 
                 asset_trs = ""
@@ -1226,23 +1407,23 @@ except ImportError:
                             <td class="{acls}" style="font-weight:700;">{asign}${abs(apnl):.2f}</td>
                             <td>{st_badge}</td>
                             <td style="white-space:nowrap;">
-                                <button class="toolbar-btn" style="padding:3px 8px;font-size:11px;" onclick="filterByAsset('{b_key}', '{ar['symbol']}')">Trades</button>
-                                <a class="toolbar-btn" style="padding:3px 8px;font-size:11px;text-decoration:none;" href="/?toggle_pair={b_key}:{ar['symbol']}&tab={b_key}{'&view=history&start=' + d['view_start_day'] + '&end=' + d['view_end_day'] + '&scope=' + norm_scope if is_history_page else ''}">{tbtn_lbl}</a>
+                                <button class="toolbar-btn" style="padding:3px 8px;font-size:11px;" onclick="filterByAsset('{tb_key}', '{ar['symbol']}')">Trades</button>
+                                <a class="toolbar-btn" style="padding:3px 8px;font-size:11px;text-decoration:none;" href="/?toggle_pair={tb_key}:{ar['symbol']}&tab={tb_key}{'&view=history&start=' + d['view_start_day'] + '&end=' + d['view_end_day'] + '&scope=' + norm_scope + '&track=' + norm_track if is_history_page else ''}">{tbtn_lbl}</a>
                             </td>
                         </tr>
                         """
                 else:
-                    asset_trs = "<tr><td colspan='10' style='text-align:center;padding:18px;color:#94a3b8;'>Waiting for startup capability scan or no assets eligible for this method.</td></tr>"
+                    asset_trs = "<tr><td colspan='10' style='text-align:center;padding:18px;color:#94a3b8;'>Waiting for startup capability scan or no assets eligible for this track &amp; method.</td></tr>"
 
                 skip_badge = f"<span class='sub-label' style='color:#60a5fa;'>Skipped ({len(skip_rows)}): {', '.join(skip_rows[:6])}{'...' if len(skip_rows) > 6 else ''}</span>" if skip_rows else "<span class='sub-label'>All queried assets eligible at current stake</span>"
-                disp_style = "block" if b_key == selected_tab else "none"
+                disp_style = "block" if tb_key == selected_tab else "none"
                 view_period_txt = f"Net PnL ({d['today_date']})" if d.get("is_past_day") else "live Net PnL today"
                 method_panels_html += f"""
-                <div class="method-panel" id="panel-{b_key}" style="display:{disp_style};">
+                <div class="method-panel" id="panel-{tb_key}" style="display:{disp_style};">
                     <div class="card-header" style="margin-bottom:12px;">
                         <div>
                             <h3>{b_label} — Supported Asset Breakdown ({len(a_rows)} Assets)</h3>
-                            <span class="sub-label">Sorted by {view_period_txt} • Track every asset across this method independently</span>
+                            <span class="sub-label">{b_desc} • Sorted by {view_period_txt}</span>
                         </div>
                         {skip_badge}
                     </div>
@@ -1294,12 +1475,15 @@ except ImportError:
             live_t_sign = "+" if live_t_pnl > 0 else ("-" if live_t_pnl < 0 else "")
 
             url_live = f"/?tab={selected_tab}"
-            url_yest = _build_url(start=yest_iso, end=yest_iso, scope_val=norm_scope)
-            url_3d = _build_url(start=d3_iso, end=today_iso, scope_val=norm_scope)
-            url_7d = _build_url(start=d7_iso, end=today_iso, scope_val=norm_scope)
-            url_all_avail = _build_url(start=min_iso, end=today_iso, scope_val=norm_scope)
-            url_scope_active = _build_url(start=d["view_start_day"], end=d["view_end_day"], scope_val="active")
-            url_scope_all = _build_url(start=d["view_start_day"], end=d["view_end_day"], scope_val="all")
+            url_yest = _build_url(start=yest_iso, end=yest_iso, scope_val=norm_scope, track_val=norm_track)
+            url_3d = _build_url(start=d3_iso, end=today_iso, scope_val=norm_scope, track_val=norm_track)
+            url_7d = _build_url(start=d7_iso, end=today_iso, scope_val=norm_scope, track_val=norm_track)
+            url_all_avail = _build_url(start=min_iso, end=today_iso, scope_val=norm_scope, track_val=norm_track)
+            url_scope_active = _build_url(start=d["view_start_day"], end=d["view_end_day"], scope_val="active", track_val=norm_track)
+            url_scope_all = _build_url(start=d["view_start_day"], end=d["view_end_day"], scope_val="all", track_val=norm_track)
+            url_tr_all = _build_url(start=d["view_start_day"], end=d["view_end_day"], scope_val=norm_scope, track_val="all")
+            url_tr_v6 = _build_url(start=d["view_start_day"], end=d["view_end_day"], scope_val=norm_scope, track_val="v6")
+            url_tr_v7 = _build_url(start=d["view_start_day"], end=d["view_end_day"], scope_val=norm_scope, track_val="v7")
 
             # Build Option A Visual Daily PnL Bars + IST Session Grid + Top/Lagging Assets
             hist_list = d.get("daily_history", [])
@@ -1718,6 +1902,8 @@ except ImportError:
                         overflow: hidden; display: inline-block; vertical-align: middle; margin-right: 6px;
                     }}
                     .wr-fill {{ display: block; height: 100%; border-radius: 3px; }}
+                    .badge-v6 {{ background: rgba(59, 130, 246, 0.16); color: #60a5fa; border: 1px solid rgba(59, 130, 246, 0.35); font-weight: 700; }}
+                    .badge-v7 {{ background: rgba(139, 92, 246, 0.20); color: #c4b5fd; border: 1px solid rgba(139, 92, 246, 0.45); font-weight: 700; }}
 
                     /* Past Day Performance Strip & Banner */
                     .past-day-banner {{
@@ -1810,22 +1996,31 @@ except ImportError:
                     </div>
 
                     {f"""
-                    <!-- Pure Live Mode Switcher -->
+                    <!-- Parallel Live Mode Switcher -->
                     <div class="mode-bar">
-                        <span class="mode-title">Active Mode:</span>
-                        <a class="btn-mode btn-hyb {arena_active}" href="/?mode=arena">★ VANILLA + MULTIPLIER {'(ACTIVE)' if active_mode in ('arena', 'hybrid') else ''}</a>
-                        <a class="btn-mode btn-mult {mult_active}" href="/?mode=multiplier">⚡ MULTIPLIER ONLY {'(ACTIVE)' if active_mode == 'multiplier' else ''}</a>
+                        <span class="mode-title">Live Engines:</span>
+                        <a class="btn-mode btn-hyb {parallel_active}" href="/?mode=arena&tracks=v6,v7">★ PARALLEL V6 + V7 {'(ACTIVE)' if parallel_active else ''}</a>
+                        <a class="btn-mode btn-mult {v6_only_active}" href="/?mode=arena&tracks=v6">🟦 V6 ONLY {'(ACTIVE)' if v6_only_active else ''}</a>
+                        <a class="btn-mode btn-mult {v7_only_active}" href="/?mode=arena&tracks=v7">🟪 V7 ONLY {'(ACTIVE)' if v7_only_active else ''}</a>
+                        <a class="btn-mode btn-mult {mult_active}" href="/?mode=multiplier&tracks=v6">⚡ MULTIPLIER ONLY {'(ACTIVE)' if mult_active else ''}</a>
                     </div>
                     """ if not is_history_page else f"""
-                    <!-- Dedicated History Scope & Return Bar -->
+                    <!-- Dedicated History Scope, Engine Filter & Return Bar -->
                     <div class="mode-bar" style="justify-content:space-between;">
                         <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
                             <a class="btn-mode btn-hyb active-mode" href="{url_live}">⬅ Back to Live Dashboard ({live_t_sign}${abs(live_t_pnl):.2f} • {live_t_cnt}t)</a>
                             <span class="sub-label">Viewing archived &amp; past days only — Live bot settings untouched</span>
                         </div>
-                        <div class="seg" title="Switch between Active V6.1 books only vs full historical account totals">
-                            <a class="seg-btn {'active' if norm_scope == 'active' else ''}" href="{url_scope_active}">💎 Active V6.1 Only</a>
-                            <a class="seg-btn {'active' if norm_scope == 'all' else ''}" href="{url_scope_all}">All Account (Incl. Retired)</a>
+                        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                            <div class="seg" title="Filter historical analytics by Engine Version">
+                                <a class="seg-btn {'active' if norm_track == 'all' else ''}" href="{url_tr_all}">All Engines</a>
+                                <a class="seg-btn {'active' if norm_track == 'v6' else ''}" href="{url_tr_v6}">🟦 V6 Only</a>
+                                <a class="seg-btn {'active' if norm_track == 'v7' else ''}" href="{url_tr_v7}">🟪 V7 Only</a>
+                            </div>
+                            <div class="seg" title="Switch between Active books only vs full historical account totals">
+                                <a class="seg-btn {'active' if norm_scope == 'active' else ''}" href="{url_scope_active}">💎 Active V6+V7</a>
+                                <a class="seg-btn {'active' if norm_scope == 'all' else ''}" href="{url_scope_all}">All Account (Incl. Retired)</a>
+                            </div>
                         </div>
                     </div>
 
@@ -1834,6 +2029,7 @@ except ImportError:
                         <form class="range-form" method="get" action="/history">
                             <input type="hidden" name="tab" value="{selected_tab}">
                             <input type="hidden" name="scope" value="{norm_scope}">
+                            <input type="hidden" name="track" value="{norm_track}">
                             <span style="font-size:12px;font-weight:700;color:#94a3b8;">📅 Select Date / Range ({min_lbl_short} → Today):</span>
                             <label class="sub-label">From <input class="date-input" type="date" name="start" min="{min_iso}" max="{today_iso}" value="{d['view_start_day']}"></label>
                             <label class="sub-label">To <input class="date-input" type="date" name="end" min="{min_iso}" max="{today_iso}" value="{d['view_end_day']}"></label>
@@ -1871,7 +2067,7 @@ except ImportError:
                             </div>
                         </div>
 
-                        {method_kpi_cards}
+                        {track_kpi_cards}
                         {retired_kpi_card if is_history_page else ''}
 
                         {"" if is_history_page else f"""
@@ -1879,8 +2075,8 @@ except ImportError:
                             <div class="card-label">Live Open Positions</div>
                             <div class="card-val {'val-green' if len(d['open_trades']) > 0 else 'val-neutral'}">{len(d['open_trades'])}</div>
                             <div class="card-sub">
-                                <span class="stat-badge bg-blue">V6.1 Active</span>
-                                <span>{d.get('eligible_asset_count') or 10} eligible assets</span>
+                                <span class="stat-badge bg-blue">V6: {open_v6} • V7: {open_v7}</span>
+                                <span>{d.get('eligible_asset_count') or 13} eligible assets</span>
                             </div>
                         </div>
                         """}
@@ -1948,19 +2144,19 @@ except ImportError:
                                 <div style="color: #10b981; font-size: 11px; margin-top: 4px;">⚡ Sub-millisecond (0.26ms)</div>
                             </div>
                             <div style="background: rgba(15, 23, 42, 0.6); padding: 12px; border-radius: 8px; border: 1px solid #1e293b;">
-                                <div style="color: #94a3b8; font-size: 11px; text-transform: uppercase;">💎 Vanillas Specialist</div>
-                                <div style="font-weight: 700; color: #38bdf8; font-family: 'JetBrains Mono'; margin-top: 2px;">30m R_25 CALL / PUT</div>
-                                <div style="color: #94a3b8; font-size: 11px; margin-top: 4px;">Windows: 06-12 | 18-24 IST</div>
+                                <div style="color: #94a3b8; font-size: 11px; text-transform: uppercase;">💎 Vanillas Parallel</div>
+                                <div style="font-weight: 700; color: #38bdf8; font-family: 'JetBrains Mono'; margin-top: 2px;">V6 30m | V7 3m/10m/30m</div>
+                                <div style="color: #94a3b8; font-size: 11px; margin-top: 4px;">R_25 shared feed • 12-18 IST blocked</div>
                             </div>
                             <div style="background: rgba(15, 23, 42, 0.6); padding: 12px; border-radius: 8px; border: 1px solid #1e293b;">
-                                <div style="color: #94a3b8; font-size: 11px; text-transform: uppercase;">Multiplier EV Hurdle</div>
-                                <div style="font-weight: 700; color: #a78bfa; font-family: 'JetBrains Mono'; margin-top: 2px;">Expected Value > +$0.02</div>
-                                <div style="color: #94a3b8; font-size: 11px; margin-top: 4px;">SL $0.85 / TP $2.50 / Trail +$0.85</div>
+                                <div style="color: #94a3b8; font-size: 11px; text-transform: uppercase;">🟣 Multiplier Parallel</div>
+                                <div style="font-weight: 700; color: #a78bfa; font-family: 'JetBrains Mono'; margin-top: 2px;">V6 9 Pairs | V7 10 Pairs ($1)</div>
+                                <div style="color: #94a3b8; font-size: 11px; margin-top: 4px;">+R_50/R_10/1HZ10V &amp; EUR 5m • EV &gt; +$0.02</div>
                             </div>
                             <div style="background: rgba(15, 23, 42, 0.6); padding: 12px; border-radius: 8px; border: 1px solid #1e293b;">
-                                <div style="color: #94a3b8; font-size: 11px; text-transform: uppercase;">V6.1 Exit Architecture</div>
+                                <div style="color: #94a3b8; font-size: 11px; text-transform: uppercase;">Parallel Risk Isolation</div>
                                 <div style="font-weight: 700; color: #34d399; font-family: 'JetBrains Mono'; margin-top: 2px;">Swing Trail + Global -$4 Cap</div>
-                                <div style="color: #94a3b8; font-size: 11px; margin-top: 4px;">Locks 65% peak profit above +$0.85</div>
+                                <div style="color: #94a3b8; font-size: 11px; margin-top: 4px;">-$4/d Cap Per Engine • V7 8h FX Cap</div>
                             </div>
                         </div>
                     </div>
@@ -1995,6 +2191,7 @@ except ImportError:
                                     <tr>
                                         <th>ID</th>
                                         <th>Time (IST)</th>
+                                        <th>Engine</th>
                                         <th>Symbol</th>
                                         <th>Book</th>
                                         <th>Direction</th>
@@ -2057,17 +2254,23 @@ except ImportError:
                         var rows = document.querySelectorAll('.trade-row');
                         rows.forEach(function(row) {{
                             var book = row.getAttribute('data-book');
+                            var tr = row.getAttribute('data-track') || 'v6';
+                            var tb = row.getAttribute('data-track-book') || (tr + ':' + book);
                             var sym = row.getAttribute('data-symbol');
                             var outcome = row.getAttribute('data-outcome');
 
                             if (symFilter) {{
-                                row.style.display = (book === category && sym === symFilter) ? '' : 'none';
+                                row.style.display = ((tb === category || book === category) && sym === symFilter) ? '' : 'none';
                             }} else if (category === 'all') {{
                                 row.style.display = '';
                             }} else if (category === 'win') {{
                                 row.style.display = (outcome === 'win') ? '' : 'none';
                             }} else if (category === 'loss') {{
                                 row.style.display = (outcome === 'loss') ? '' : 'none';
+                            }} else if (category.indexOf('track:') === 0) {{
+                                row.style.display = (tr === category.slice(6)) ? '' : 'none';
+                            }} else if (category.indexOf(':') !== -1) {{
+                                row.style.display = (tb === category) ? '' : 'none';
                             }} else {{
                                 row.style.display = (book === category) ? '' : 'none';
                             }}

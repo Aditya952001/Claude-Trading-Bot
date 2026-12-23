@@ -33,8 +33,11 @@ def get_session_reset_epoch() -> float:
     return max(SESSION_RESET_EPOCH, env_ep)
 
 
-PROFIT_PROFILE_V2_VERSION: str = "profit_profile_v6_1_20261223"
+PROFIT_PROFILE_V2_VERSION: str = "profit_profile_v7_parallel_20261223"
 PROFIT_PROFILE_V3_VERSION: str = PROFIT_PROFILE_V2_VERSION
+
+ALL_TRACKS: Tuple[str, ...] = ("v6", "v7")
+ACTIVE_TRACKS_DEFAULT: Tuple[str, ...] = ("v6", "v7")
 
 # V3 removes all losing instruments and books outright rather than carrying 50 paused pairs;
 # users can still manually pause any active V3 pair via the dashboard UI toggle.
@@ -118,11 +121,12 @@ class SymbolConfig:
     supports_accumulator: bool = True
 
 
-# NOTE: V6.1 Real-Money Sniper Portfolio — focuses exclusively on validated OOS edges:
-#   - VANILLA: 30m R_25 (CALL + strict low-ADX/strong-body PUT inside 06-12|18-24 IST)
-#   - MULTIPLIER: R_75 M5 Donchian20 x50 + high-ADX Crypto/Gold/FX swings
+# NOTE: Parallel V6 (Old Best) + V7 (New Champion) Portfolio Universe:
+#   - V6: VANILLA (30m R_25 06-12|18-24 IST) + MULTIPLIER (BTC, ETH, XAU, 5 FX, R_75)
+#   - V7: VANILLA (Dynamic 3m@18-24 / 10m@00-06 / 30m@06-12 IST on R_25)
+#       + MULTIPLIER (BTC adx>=18, ETH 24/7 pullback, R_50, R_10, 1HZ10V, CHF/XAU/GBP/EUR5m/AUD)
 DEFAULT_SYMBOLS: Tuple[SymbolConfig, ...] = (
-    # Real Macro Multipliers (5m BTC ADX>=25 24/7, 15m ETH Donchian20, 15m XAU EMA/ADX>=25 & FX 12-24 IST)
+    # Real Macro Multipliers
     SymbolConfig("cryBTCUSD", AssetClass.CRYPTO, multiplier=200, granularity=300,
                  supports_multiplier=True, supports_rise_fall=False, supports_turbos=False,
                  supports_vanilla=False, supports_higher_lower=False, supports_touch_notouch=False, supports_accumulator=False),
@@ -132,7 +136,8 @@ DEFAULT_SYMBOLS: Tuple[SymbolConfig, ...] = (
     SymbolConfig("frxXAUUSD", AssetClass.COMMODITIES, multiplier=100, granularity=900,
                  supports_multiplier=True, supports_rise_fall=False, supports_turbos=False,
                  supports_vanilla=False, supports_higher_lower=False, supports_touch_notouch=False, supports_accumulator=False),
-    SymbolConfig("frxEURUSD", AssetClass.FOREX, multiplier=300, granularity=900,
+    # frxEURUSD uses 5m (300s) native stream: V7 evaluates directly at 5m, V6 resamples cleanly to 15m
+    SymbolConfig("frxEURUSD", AssetClass.FOREX, multiplier=300, granularity=300,
                  supports_multiplier=True, supports_rise_fall=False, supports_turbos=False,
                  supports_vanilla=False, supports_higher_lower=False, supports_touch_notouch=False, supports_accumulator=False),
     SymbolConfig("frxGBPUSD", AssetClass.FOREX, multiplier=300, granularity=900,
@@ -147,11 +152,20 @@ DEFAULT_SYMBOLS: Tuple[SymbolConfig, ...] = (
     SymbolConfig("frxAUDUSD", AssetClass.FOREX, multiplier=300, granularity=900,
                  supports_multiplier=True, supports_rise_fall=False, supports_turbos=False,
                  supports_vanilla=False, supports_higher_lower=False, supports_touch_notouch=False, supports_accumulator=False),
-    # Verified Synthetic V6.1 Specialists (R_25 Vanilla 30m, R_75 M5 Multiplier)
+    # Synthetic Specialists (R_25 Vanilla for V6 & V7, R_75 Mult for V6, R_50/R_10/1HZ10V 5m Mult for V7)
     SymbolConfig("R_25", AssetClass.SYNTHETIC, multiplier=200, granularity=60,
                  supports_multiplier=False, supports_rise_fall=False, supports_turbos=False,
                  supports_vanilla=True, supports_higher_lower=False, supports_touch_notouch=False, supports_accumulator=False),
     SymbolConfig("R_75", AssetClass.SYNTHETIC, multiplier=50, granularity=60,
+                 supports_multiplier=True, supports_rise_fall=False, supports_turbos=False,
+                 supports_vanilla=False, supports_higher_lower=False, supports_touch_notouch=False, supports_accumulator=False),
+    SymbolConfig("R_50", AssetClass.SYNTHETIC, multiplier=80, granularity=300,
+                 supports_multiplier=True, supports_rise_fall=False, supports_turbos=False,
+                 supports_vanilla=False, supports_higher_lower=False, supports_touch_notouch=False, supports_accumulator=False),
+    SymbolConfig("R_10", AssetClass.SYNTHETIC, multiplier=400, granularity=300,
+                 supports_multiplier=True, supports_rise_fall=False, supports_turbos=False,
+                 supports_vanilla=False, supports_higher_lower=False, supports_touch_notouch=False, supports_accumulator=False),
+    SymbolConfig("1HZ10V", AssetClass.SYNTHETIC, multiplier=400, granularity=300,
                  supports_multiplier=True, supports_rise_fall=False, supports_turbos=False,
                  supports_vanilla=False, supports_higher_lower=False, supports_touch_notouch=False, supports_accumulator=False),
 )
@@ -327,6 +341,7 @@ class Config:
     hybrid_block_cross_symbol: bool = False
     arena_unrestricted: bool = False
     active_books: Tuple[str, ...] = V6_ACTIVE_BOOKS
+    active_tracks: Tuple[str, ...] = ACTIVE_TRACKS_DEFAULT
     global_daily_loss_usd: float = 4.00
     per_book_daily_loss_usd: float = 3.00
     per_pair_daily_loss_usd: float = 1.00
@@ -422,6 +437,12 @@ class Config:
             active_books = parsed_books or V6_ACTIVE_BOOKS
         else:
             active_books = V6_ACTIVE_BOOKS
+        raw_tracks = os.getenv("ACTIVE_TRACKS", "").strip()
+        if raw_tracks:
+            parsed_tracks = tuple(t.strip().lower() for t in raw_tracks.split(",") if t.strip().lower() in ALL_TRACKS)
+            active_tracks = parsed_tracks or ACTIVE_TRACKS_DEFAULT
+        else:
+            active_tracks = ACTIVE_TRACKS_DEFAULT
         arena_unrestricted = os.getenv("ARENA_UNRESTRICTED", "false").lower() in ("true", "1", "yes")
         global_daily_loss_usd = float(os.getenv("GLOBAL_DAILY_LOSS_USD", "4.00"))
 
@@ -431,6 +452,7 @@ class Config:
                   rf_allowed_assets=("synthetic",),
                   arena_unrestricted=arena_unrestricted,
                   active_books=active_books,
+                  active_tracks=active_tracks,
                   global_daily_loss_usd=global_daily_loss_usd,
                   gemini_veto_enabled=os.getenv("GEMINI_VETO_ENABLED", "false").lower()
                   in ("true", "1", "yes"),

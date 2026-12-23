@@ -273,16 +273,21 @@ class RiskManager:
     def _query_symbol_stats(self, symbol: str, ctype: str, min_entry_ts: float) -> dict:
         if not (self.store and hasattr(self.store, "get_symbol_stats")):
             return {"trades": 0, "wins": 0, "win_rate": 0.5, "net_pnl": 0.0, "consecutive_losses": 0}
+        base_ct = ctype.split(":")[-1]
+        sv = self.book.split(":")[0] if ":" in self.book else None
         try:
-            return self.store.get_symbol_stats(symbol, limit=20, today_only=True, contract_type=ctype, min_entry_ts=min_entry_ts)
+            return self.store.get_symbol_stats(
+                symbol, limit=20, today_only=True, contract_type=base_ct,
+                min_entry_ts=min_entry_ts, strategy_version=sv,
+            )
         except TypeError:
             try:
-                return self.store.get_symbol_stats(symbol, limit=20, contract_type=ctype)
+                return self.store.get_symbol_stats(symbol, limit=20, today_only=True, contract_type=base_ct, min_entry_ts=min_entry_ts)
             except TypeError:
                 return self.store.get_symbol_stats(symbol, limit=20)
 
     def clear_pair_bench(self, symbol: str, ctype: Optional[str] = None) -> None:
-        ct = ctype or self.book or "multiplier"
+        ct = self.book or ctype or "multiplier"
         bmap = self._load_bench_map(ct)
         if symbol in bmap:
             now = self.clock()
@@ -295,11 +300,13 @@ class RiskManager:
 
     def pair_gate_status(self, ctype: str, symbol: str,
                          now: Optional[float] = None, auto_update: bool = False) -> dict:
-        """Evaluate & advance 3-tier Adaptive Auto-Bench state for (contract_type, symbol)."""
+        """Evaluate & advance 3-tier Adaptive Auto-Bench state for (ledger_book, symbol)."""
         now = float(now if now is not None else self.clock())
         today_ist = self._ist_day(now)
-        prof = METHOD_BENCH_PROFILES.get(ctype, METHOD_BENCH_PROFILES["rise_fall"])
-        bmap = self._load_bench_map(ctype)
+        base_ct = ctype.split(":")[-1]
+        bench_key = self.book or ctype
+        prof = METHOD_BENCH_PROFILES.get(base_ct, METHOD_BENCH_PROFILES["rise_fall"])
+        bmap = self._load_bench_map(bench_key)
         rec = dict(bmap.get(symbol) or {
             "mode": "active", "day": today_ist, "until": 0.0,
             "strikes_today": 0, "consec_day_benches": 0,
@@ -398,7 +405,7 @@ class RiskManager:
 
         if dirty:
             bmap[symbol] = rec
-            self._save_bench_map(ctype, bmap)
+            self._save_bench_map(bench_key, bmap)
 
         rec["shadow_n"] = shadow_n
         rec["shadow_wins"] = shadow_wins
@@ -590,8 +597,8 @@ class RiskManager:
             try:
                 paused_raw = self.store.get_kv("paused_pairs") or "[]"
                 paused_set = set(json.loads(paused_raw))
-                if f"{ctype}:{intent.symbol}" in paused_set:
-                    veto.append(f"{intent.symbol} manually paused in {ctype} book")
+                if (self.book and f"{self.book}:{intent.symbol}" in paused_set) or f"{ctype}:{intent.symbol}" in paused_set:
+                    veto.append(f"{intent.symbol} manually paused in {self.book or ctype} book")
             except Exception:
                 pass
 
