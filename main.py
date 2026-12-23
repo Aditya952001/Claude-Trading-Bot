@@ -170,7 +170,7 @@ class TradingBot:
         book_risk_cfg = replace(
             cfg.risk,
             max_open_positions=book_slots,
-            max_daily_loss_usd=0.0 if unbounded else float(getattr(cfg, "per_book_daily_loss_usd", 3.00) or 3.00),
+            max_daily_loss_usd=0.0 if unbounded else float(getattr(cfg, "per_book_daily_loss_usd", 12.00) or 12.00),
         )
 
         self._tracks: tuple[str, ...] = (
@@ -1543,7 +1543,7 @@ class TradingBot:
                 self._last_global_veto_min["__all__"] = cur_min
                 snap = self._risk_snapshot()
                 log.warning("🛑 GLOBAL CIRCUIT BREAKER: All active tracks reached -$%.2f daily cap (total %+.2f USD) -> Halting new entries today!",
-                            float(getattr(self.cfg, "global_daily_loss_usd", 4.0) or 4.0),
+                            float(getattr(self.cfg, "global_daily_loss_usd", 15.0) or 15.0),
                             float(snap.get("realized_pnl_today", 0.0) or 0.0))
             return
         weight = params.asset_class_weights.get(sc.asset_class.value, 1.0)
@@ -1557,7 +1557,7 @@ class TradingBot:
                     self._last_global_veto_min[sv] = cur_min
                     log.warning("🛑 TRACK CIRCUIT BREAKER [%s]: Track PnL %+.2f USD <= -$%.2f limit -> Halting %s today (other track unaffected)!",
                                 sv.upper(), self._track_realized_pnl(sv),
-                                float(getattr(self.cfg, "global_daily_loss_usd", 4.0) or 4.0), sv.upper())
+                                float(getattr(self.cfg, "global_daily_loss_usd", 15.0) or 15.0), sv.upper())
                 continue
 
             for book_type in self._active_books():

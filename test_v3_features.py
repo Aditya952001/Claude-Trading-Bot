@@ -116,7 +116,7 @@ def test_feature4_dashboard():
     html = th.wfile.getvalue().decode('utf-8', errors='ignore')
     assert "TIME MACHINE V3" in html
     assert "5,000-Replay Monte Carlo" in html
-    assert "Swing Trail + Global -$4 Cap" in html
+    assert "Swing Trail + Global -$15 Cap" in html
     print("✓ Feature 4 (Dashboard): Time Machine Monte Carlo intelligence banner verified in HTML!")
 
 

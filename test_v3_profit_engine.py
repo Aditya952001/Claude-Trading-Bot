@@ -97,7 +97,8 @@ def test_v3_config_and_universe():
     assert cfg_default.active_books == V6_ACTIVE_BOOKS
     assert cfg_default.active_tracks == ("v6", "v7")
     assert cfg_default.arena_unrestricted is False
-    assert cfg_default.global_daily_loss_usd == 4.00
+    assert cfg_default.global_daily_loss_usd == 15.00
+    assert cfg_default.per_book_daily_loss_usd == 12.00
     assert cfg_default.rf_allowed_assets == ("synthetic",)
 
     # Verify ACTIVE_BOOKS & ACTIVE_TRACKS env override
@@ -410,20 +411,20 @@ def test_v3_risk_sizing_and_exits():
         sc_vn3, r_vn3, _ = bot._evaluate_realtime_trade_ai(tr_vn3, 0.50, now=now + 130.0)  # 50s left <= 63s
         assert sc_vn3 and "VANILLA LATE DECAY SHIELD" in r_vn3, (sc_vn3, r_vn3)
 
-        # Parallel Track Daily Loss Cap Isolation: -$2.20 v6:vanilla + -$1.85 v6:multiplier = -$4.05 halts V6 ONLY!
+        # Parallel Track Daily Loss Cap Isolation: -$7.50 v6:vanilla + -$7.80 v6:multiplier = -$15.30 halts V6 ONLY!
         assert not bot._global_daily_loss_hit()
         assert not bot._global_daily_loss_hit("v6")
         assert not bot._global_daily_loss_hit("v7")
-        bot.risk_books["v6:vanilla"].realized_pnl_today = -2.20
-        bot.risk_books["v6:multiplier"].realized_pnl_today = -1.85
+        bot.risk_books["v6:vanilla"].realized_pnl_today = -7.50
+        bot.risk_books["v6:multiplier"].realized_pnl_today = -7.80
         assert bot._global_daily_loss_hit("v6") is True
         assert bot._global_daily_loss_hit("v7") is False
-        assert bot._global_daily_loss_hit() is False, "V6 hitting -$4 must NOT halt V7!"
-        bot.risk_books["v7:multiplier"].realized_pnl_today = -4.10
+        assert bot._global_daily_loss_hit() is False, "V6 hitting -$15 must NOT halt V7!"
+        bot.risk_books["v7:multiplier"].realized_pnl_today = -15.10
         assert bot._global_daily_loss_hit("v7") is True
         assert bot._global_daily_loss_hit() is True
         assert bot._risk_snapshot()["daily_limit_hit"] is True
-    print("✓ Test 3 passed: Parallel risk isolation, proportional 3m Vanilla decay shield & V6/V7 independent -$4 caps verified!")
+    print("✓ Test 3 passed: Parallel risk isolation, proportional 3m Vanilla decay shield & V6/V7 independent -$15 caps verified!")
 
 
 def test_v3_async_e2e_and_dashboard():

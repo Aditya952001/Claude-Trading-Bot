@@ -199,7 +199,7 @@ class StrategyConfig:
 class RiskConfig:
     max_risk_per_trade: float = 0.01        # 1% of equity risked per trade
     max_daily_drawdown: float = 0.0         # 0 to use fixed USD daily loss stop below
-    max_daily_loss_usd: float = 3.00        # $3.00 hard daily loss stop (protects $10-$15 balance)
+    max_daily_loss_usd: float = 12.00       # $12.00 testing-phase daily loss stop per book (restore 3.00 for small real)
     target_daily_profit: float = 0.0        # 0 to let winning days run uncapped
     target_daily_profit_usd: float = 0.0    # 0 to let winning days run uncapped
     max_total_open_risk: float = 0.05       # sum of risk across open trades
@@ -342,8 +342,8 @@ class Config:
     arena_unrestricted: bool = False
     active_books: Tuple[str, ...] = V6_ACTIVE_BOOKS
     active_tracks: Tuple[str, ...] = ACTIVE_TRACKS_DEFAULT
-    global_daily_loss_usd: float = 4.00
-    per_book_daily_loss_usd: float = 3.00
+    global_daily_loss_usd: float = 15.00
+    per_book_daily_loss_usd: float = 12.00
     per_pair_daily_loss_usd: float = 1.00
     # --- Multi-Strategy Framework (10-Day Continuous Audit Optimized) ---
     multi_strategy_enabled: bool = False
@@ -444,7 +444,8 @@ class Config:
         else:
             active_tracks = ACTIVE_TRACKS_DEFAULT
         arena_unrestricted = os.getenv("ARENA_UNRESTRICTED", "false").lower() in ("true", "1", "yes")
-        global_daily_loss_usd = float(os.getenv("GLOBAL_DAILY_LOSS_USD", "4.00"))
+        global_daily_loss_usd = float(os.getenv("GLOBAL_DAILY_LOSS_USD", "15.00"))
+        per_book_daily_loss_usd = float(os.getenv("PER_BOOK_DAILY_LOSS_USD", "12.00"))
 
         cfg = cls(deriv=deriv, risk=risk, learning=LearningConfig(), telegram=telegram,
                   trade_mode=trade_mode, rise_fall_duration=rf_duration,
@@ -454,6 +455,7 @@ class Config:
                   active_books=active_books,
                   active_tracks=active_tracks,
                   global_daily_loss_usd=global_daily_loss_usd,
+                  per_book_daily_loss_usd=per_book_daily_loss_usd,
                   gemini_veto_enabled=os.getenv("GEMINI_VETO_ENABLED", "false").lower()
                   in ("true", "1", "yes"),
                   active_hours_filter_enabled=os.getenv("ACTIVE_HOURS_FILTER_ENABLED", "false").lower()

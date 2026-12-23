@@ -47,7 +47,7 @@ HARD_MAX_STAKE_PCT = 0.40
 # Method-aware Adaptive Auto-Bench profiles (calibrated to each contract's payoff skew
 # so normal drawdown noise does not sideline high-EV winners like Vanilla R_25/R_10).
 METHOD_BENCH_PROFILES: Dict[str, dict] = {
-    "vanilla":       {"streak": 7, "cooldown_sec": 75 * 60, "soft_day": -5.5, "hard_day": -8.0, "roll_n": 25, "roll_ev": -0.12, "be_wr": 0.36},
+    "vanilla":       {"streak": 7, "cooldown_sec": 75 * 60, "soft_day": -10.0, "hard_day": -14.0, "roll_n": 25, "roll_ev": -0.12, "be_wr": 0.36},
     "turbos":        {"streak": 5, "cooldown_sec": 60 * 60, "soft_day": -3.0, "hard_day": -4.5, "roll_n": 25, "roll_ev": -0.04, "be_wr": 0.55},
     "multiplier":    {"streak": 4, "cooldown_sec": 60 * 60, "soft_day": -3.0, "hard_day": -4.5, "roll_n": 20, "roll_ev": -0.05, "be_wr": 0.38},
     "touch_notouch": {"streak": 7, "cooldown_sec": 60 * 60, "soft_day": -4.5, "hard_day": -6.5, "roll_n": 30, "roll_ev": -0.08, "be_wr": 0.48},

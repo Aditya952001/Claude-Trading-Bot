@@ -2155,8 +2155,8 @@ except ImportError:
                             </div>
                             <div style="background: rgba(15, 23, 42, 0.6); padding: 12px; border-radius: 8px; border: 1px solid #1e293b;">
                                 <div style="color: #94a3b8; font-size: 11px; text-transform: uppercase;">Parallel Risk Isolation</div>
-                                <div style="font-weight: 700; color: #34d399; font-family: 'JetBrains Mono'; margin-top: 2px;">Swing Trail + Global -$4 Cap</div>
-                                <div style="color: #94a3b8; font-size: 11px; margin-top: 4px;">-$4/d Cap Per Engine • V7 8h FX Cap</div>
+                                <div style="font-weight: 700; color: #34d399; font-family: 'JetBrains Mono'; margin-top: 2px;">Swing Trail + Global -$15 Cap</div>
+                                <div style="color: #94a3b8; font-size: 11px; margin-top: 4px;">-$15/d Engine • -$12/Book (Test) • V7 8h FX</div>
                             </div>
                         </div>
                     </div>
