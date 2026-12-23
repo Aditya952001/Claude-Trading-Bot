@@ -764,25 +764,51 @@ class TradingBot:
 
     async def _recover_open_trades(self) -> None:
         """Re-attach contracts that were open when we last stopped,
-        reconciling both local store and live broker portfolio.
+        reconciling both local store and live broker portfolio cleanly.
         """
         known_cids = set()
         now_ts = time.time()
+        try:
+            broker_contracts = await self.client.portfolio()
+        except Exception as exc:
+            log.warning("Could not fetch broker portfolio on startup: %s", exc)
+            broker_contracts = None
+
+        live_broker_ids = (
+            {c.get("contract_id") for c in broker_contracts if c.get("contract_id")}
+            if broker_contracts is not None else None
+        )
+
         for t in self.store.open_trades():
             cid = t["contract_id"]
             en_t = float(t.get("entry_time") or 0.0)
             ctype = t.get("contract_type", "multiplier") or "multiplier"
 
-            # Auto-purge stale orphaned contracts that expired on broker hours ago:
-            # Rise/Fall contracts older than 10m (or Multipliers older than 2h) are closed!
-            if (ctype == "rise_fall" and (now_ts - en_t > 1200.0)) or (ctype == "multiplier" and (now_ts - en_t > 72000.0)):
+            # If broker says this contract is already settled/gone, reconcile exact final PnL cleanly
+            if live_broker_ids is not None and cid not in live_broker_ids:
+                try:
+                    poc_res = await self.client._request({"proposal_open_contract": 1, "contract_id": cid})
+                    poc = poc_res.get("proposal_open_contract", {})
+                    pnl = float(poc.get("profit", 0.0))
+                    exit_price = float(poc.get("exit_tick") or poc.get("sell_spot") or poc.get("current_spot") or t.get("entry_price") or 0.0)
+                    exit_ts = _safe_exit_ts(poc, en_t)
+                except Exception:
+                    pnl = 0.0
+                    exit_price = float(t.get("entry_price") or 0.0)
+                    exit_ts = en_t + 180.0
+                log.info("Settling previously-open contract #%s (%s) missing from live broker portfolio: pnl=%+.2f",
+                         cid, t.get("symbol"), pnl)
+                self.store.log_close_trade(contract_id=cid, exit_price=exit_price, pnl=pnl, exit_time=exit_ts)
+                continue
+
+            if live_broker_ids is None and ((ctype == "rise_fall" and (now_ts - en_t > 1200.0)) or (ctype == "multiplier" and (now_ts - en_t > 72000.0))):
                 log.info("Closing stale orphaned trade %s (%s, age %.0fm) from SQLite memory store",
                          cid, t.get("symbol"), (now_ts - en_t) / 60.0)
                 self.store.log_close_trade(
                     contract_id=cid,
                     exit_price=float(t.get("entry_price") or 0.0),
                     pnl=0.0,
-                    exit_time=en_t + 180.0
+                    exit_time=en_t + 180.0,
                 )
                 continue
 
@@ -808,80 +834,93 @@ class TradingBot:
             )
 
         # 2. Broker portfolio reconciliation (critical for cloud container restarts)
-        try:
-            broker_contracts = await self.client.portfolio()
-            for c in broker_contracts:
-                cid = c.get("contract_id")
-                if not cid or cid in known_cids:
-                    continue
-                p_time = float(c.get("purchase_time", time.time()))
-                exp_time = float(c.get("expiry_time", 0.0))
-                ctype_raw = str(c.get("contract_type", "")).lower()
-                if "turbo" in ctype_raw:
-                    ctype = "turbos"
-                elif "vanilla" in ctype_raw:
-                    ctype = "vanilla"
-                elif "onetouch" in ctype_raw or "notouch" in ctype_raw:
-                    ctype = "touch_notouch"
-                elif "higher" in ctype_raw or "lower" in ctype_raw:
-                    ctype = "higher_lower"
-                elif "accu" in ctype_raw:
-                    ctype = "accumulator"
-                elif "call" in ctype_raw or "put" in ctype_raw:
-                    ctype = "rise_fall"
-                else:
-                    ctype = "multiplier"
+        if not broker_contracts:
+            return
+        from config import DEFAULT_SYMBOLS
+        default_sym_map = {s.symbol: s for s in DEFAULT_SYMBOLS}
+        for c in broker_contracts:
+            cid = c.get("contract_id")
+            if not cid or cid in known_cids:
+                continue
+            p_time = float(c.get("purchase_time", time.time()))
+            exp_time = float(c.get("expiry_time", 0.0))
+            ctype_raw = str(c.get("contract_type", "")).lower()
+            ctype_u = ctype_raw.upper()
+            if "turbo" in ctype_raw:
+                ctype = "turbos"
+            elif "vanilla" in ctype_raw:
+                ctype = "vanilla"
+            elif "onetouch" in ctype_raw or "notouch" in ctype_raw:
+                ctype = "touch_notouch"
+            elif "higher" in ctype_raw or "lower" in ctype_raw:
+                ctype = "higher_lower"
+            elif "accu" in ctype_raw:
+                ctype = "accumulator"
+            elif "call" in ctype_raw or "put" in ctype_raw:
+                ctype = "rise_fall"
+            else:
+                ctype = "multiplier"
 
-                # Reject stale broker contracts that expired hours ago:
-                if (ctype == "rise_fall" and (now_ts - p_time > 600.0 or (exp_time > 0 and now_ts >= exp_time))):
-                    log.info("Ignoring expired stale broker contract %s on %s (purchased %.0fm ago)",
-                             cid, c.get("underlying_symbol"), (now_ts - p_time) / 60.0)
-                    continue
+            # Reject stale binary contracts that expired while container was offline
+            if ctype == "rise_fall" and (now_ts - p_time > 600.0 or (exp_time > 0 and now_ts >= exp_time)):
+                log.info("Ignoring expired stale broker contract %s on %s (purchased %.0fm ago)",
+                         cid, c.get("underlying_symbol"), (now_ts - p_time) / 60.0)
+                continue
 
-                known_cids.add(cid)
-                sym = c.get("underlying_symbol", "")
-                direction = "long" if "UP" in ctype_raw or ctype_raw == "CALL" else "short"
-                stake = float(c.get("buy_price", 1.0))
+            known_cids.add(cid)
+            sym = c.get("underlying_symbol", "")
+            direction = "long" if ("UP" in ctype_u or "CALL" in ctype_u) else "short"
+            stake = float(c.get("buy_price", 1.0))
+            sc_obj = self.symbols.get(sym) or default_sym_map.get(sym)
+            ac_val = sc_obj.asset_class.value if sc_obj else ("forex" if sym.startswith("frx") else ("crypto" if sym.startswith("cry") else "synthetic"))
+            mult_val = sc_obj.multiplier if sc_obj else 100
 
-                log.info("Adopting orphaned broker contract %s on %s (%s, %s)",
-                         cid, sym, ctype, direction)
+            entry_spot = 0.0
+            try:
+                poc_init = await self.client._request({"proposal_open_contract": 1, "contract_id": cid})
+                poc_d = poc_init.get("proposal_open_contract", {})
+                entry_spot = float(poc_d.get("entry_tick") or poc_d.get("entry_spot") or 0.0)
+            except Exception:
+                pass
 
-                self._book_for(ctype).open_positions[cid] = OpenPosition(
-                    cid, sym, stake, stake, ctype
-                )
-                self._active_trackers[cid] = ActiveTradeTracker(
+            log.info("Adopting orphaned broker contract %s on %s (%s, %s, entry=%.4f)",
+                     cid, sym, ctype, direction, entry_spot)
+
+            self._book_for(ctype).open_positions[cid] = OpenPosition(
+                cid, sym, stake, stake, ctype
+            )
+            self._active_trackers[cid] = ActiveTradeTracker(
+                contract_id=cid,
+                symbol=sym,
+                direction=direction,
+                stake=stake,
+                entry_price=entry_spot,
+                entry_time=p_time,
+                contract_type=ctype,
+            )
+            try:
+                self.store.log_open_trade(
                     contract_id=cid,
                     symbol=sym,
+                    asset_class=ac_val,
                     direction=direction,
+                    status="open",
+                    entry_time=p_time,
+                    entry_price=entry_spot,
                     stake=stake,
-                    entry_price=0.0,
-                    entry_time=float(c.get("purchase_time", time.time())),
+                    multiplier=mult_val,
+                    risk_amount=stake,
+                    sl_amount=0.85 if ctype == "multiplier" else stake,
+                    tp_amount=2.50 if ctype == "multiplier" else 0.0,
+                    regime="trend",
+                    confidence=0.8,
+                    score=4.0,
+                    indicators={},
+                    components={},
                     contract_type=ctype,
                 )
-                try:
-                    self.store.log_open_trade(
-                        contract_id=cid,
-                        symbol=sym,
-                        asset_class="synthetic",
-                        direction=direction,
-                        entry_time=float(c.get("purchase_time", time.time())),
-                        entry_price=0.0,
-                        stake=stake,
-                        multiplier=int(c.get("shortcode", "").split("_")[3]) if "_" in c.get("shortcode", "") else 100,
-                        risk_amount=stake,
-                        sl_amount=0.40,
-                        tp_amount=0.50,
-                        regime="trend",
-                        confidence=0.8,
-                        score=4.0,
-                        indicators={},
-                        components={},
-                        contract_type=ctype,
-                    )
-                except Exception:
-                    pass
-        except Exception as exc:
-            log.warning("Could not reconcile broker portfolio on startup: %s", exc)
+            except Exception as db_exc:
+                log.warning("Failed persisting adopted contract #%s to SQLite: %s", cid, db_exc)
 
     async def _sync_recent_broker_trades(self, include_past_days: bool = False) -> None:
         """Reconciles closed contracts from Deriv profit table with pagination.

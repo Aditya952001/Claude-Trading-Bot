@@ -444,10 +444,27 @@ def test_v3_async_e2e_and_dashboard():
             assert bot.store.get_day_stats(1)["total_trades"] >= 1
             assert bot.store.get_day_stats(0)["total_trades"] == 0, "Past-day sync must not count toward today's cap!"
 
+            # Verify _recover_open_trades cleanly adopts Vanilla & Multiplier shortcodes (e.g. '1.00' float field & UP/CALL direction)
+            async def mock_portfolio():
+                return [
+                    {"contract_id": 992001, "underlying_symbol": "R_25", "contract_type": "VANILLALONGPUT", "buy_price": 1.0, "purchase_time": time.time() - 600, "shortcode": "VANILLALONGPUT_R_25_1.00_1798000804_1798002604_S10P_0.422882_0"},
+                    {"contract_id": 992002, "underlying_symbol": "cryBTCUSD", "contract_type": "MULTUP", "buy_price": 1.0, "purchase_time": time.time() - 4200, "shortcode": "MULTUP_cryBTCUSD_1.00_200_1798000000"},
+                ]
+            async def mock_poc_req(payload):
+                if payload.get("proposal_open_contract"):
+                    return {"proposal_open_contract": {"contract_id": payload["contract_id"], "entry_tick": 3000.5}}
+                return {"profit_table": {"transactions": []}}
+            bot.client.portfolio = mock_portfolio
+            bot.client._request = mock_poc_req
+            await bot._recover_open_trades()
+            adopted = {r["contract_id"]: dict(r) for r in bot.store.open_trades()}
+            assert 992001 in adopted and adopted[992001]["direction"] == "short" and adopted[992001]["contract_type"] == "vanilla"
+            assert 992002 in adopted and adopted[992002]["direction"] == "long" and adopted[992002]["contract_type"] == "multiplier"
+
         asyncio.run(run())
         bot.strategy.evaluate = orig_eval
 
-    # Test Active-Only Dashboard HTML + Option A Flexible Date/Range Analytics + Scope Reconciliation
+    # Test Live Dashboard (/) + Separate Past Day Analysis (/history) + Open Position Visibility (>1h too!)
     orig_dir = os.getcwd()
     with tempfile.TemporaryDirectory() as td_dash:
         os.makedirs(os.path.join(td_dash, "data"), exist_ok=True)
@@ -468,6 +485,12 @@ def test_v3_async_e2e_and_dashboard():
             pre_reset_ts = midnight_ist + 1800
             post_reset_ts = max(time.time() - 30.0, SESSION_RESET_EPOCH + 10.0)
             with store._lock, store._db:
+                # Open Multiplier held >1.5h must STILL appear in LIVE RUNNING TRADES on /
+                store._db.execute(
+                    "INSERT INTO trades (contract_id, symbol, contract_type, direction, stake, entry_price, entry_time, status, regime) "
+                    "VALUES (?,?,?,?,?,?,?,?,?)",
+                    (7099, "cryBTCUSD", "multiplier", "long", 1.0, 47000.0, time.time() - 5400.0, "open", "trend"),
+                )
                 # 2 days ago: Vanilla +$3.10
                 store._db.execute(
                     "INSERT INTO trades (contract_id, symbol, contract_type, direction, stake, entry_price, entry_time, exit_time, pnl, status, regime) "
@@ -503,34 +526,43 @@ def test_v3_async_e2e_and_dashboard():
             th = threading.Thread(target=server.serve_forever, daemon=True)
             th.start()
             try:
+                # 1. Pure Live Dashboard (/) shows Today Live + LIVE RUNNING TRADES (1) + /history nav link, NO Past-Day chart clutter
                 for q in ("/", "/?tab=multiplier", "/?tab=vanilla", "/?tab=turbos", "/?tab=touch_notouch"):
                     with urllib.request.urlopen(f"http://127.0.0.1:{port}{q}", timeout=5) as resp:
                         assert resp.status == 200
                         html = resp.read().decode("utf-8")
                         assert "V6.1 Swing FX, Crypto & R_75 Donchian20 ($1)" in html
                         assert "30m R_25 CALL / Strict PUT" in html
-                        assert "Past Days Performance Analysis" in html and yest_iso in html and d2_iso in html
-                        assert "Best Time Window (IST)" in html
+                        assert "LIVE RUNNING TRADES (1)" in html and "7099" in html and "cryBTCUSD" in html
+                        assert "/history?tab=" in html
+                        assert "Daily PnL Bars" not in html and "Past Days Performance Analysis" not in html
                         assert "+$1.50" in html and "-$3.10" not in html
                         for retired in ("🚀 Turbos", "⚡ Rise / Fall", "🎯 Higher / Lower", "📈 Accumulators", "📍 Touch / No Touch", "/?mode=turbos", "/?mode=rise_fall", "/?mode=hybrid"):
                             assert retired not in html, f"Retired method UI leak in dashboard: {retired}"
 
-                # Single past day (active scope): Yesterday shows +$2.40 (excluding -$5.00 retired), Today Live badge stays +$1.50!
-                with urllib.request.urlopen(f"http://127.0.0.1:{port}/?day={yest_iso}&tab=multiplier", timeout=5) as resp:
+                # 2. Separate Past Day Analysis (/history) renders visual bars, IST sessions & range presets cleanly
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/history", timeout=5) as resp:
+                    assert resp.status == 200
+                    html_hist = resp.read().decode("utf-8")
+                    assert "Past Days Performance Analysis" in html_hist and "Best Time Window (IST)" in html_hist
+                    assert yest_iso in html_hist and d2_iso in html_hist and "Back to Live Dashboard" in html_hist
+
+                # 3. Single past day (active scope): Yesterday shows +$2.40 (excluding -$5.00 retired), Back-to-Live button stays +$1.50!
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/history?day={yest_iso}&tab=multiplier", timeout=5) as resp:
                     assert resp.status == 200
                     html_yest = resp.read().decode("utf-8")
                     assert "Viewing Historical Selection:" in html_yest
                     assert "+$2.40" in html_yest and "R_75" in html_yest
-                    assert "Today Live (+$1.50 • 1t)" in html_yest, "Today Live button must not show yesterday's PnL!"
+                    assert "Back to Live Dashboard (+$1.50 • 1t)" in html_yest
 
-                # Single past day (all scope): Yesterday reconciles +$2.40 + -$5.00 = -$2.60 with Retired card!
-                with urllib.request.urlopen(f"http://127.0.0.1:{port}/?start={yest_iso}&end={yest_iso}&scope=all", timeout=5) as resp:
+                # 4. Single past day (all scope): Yesterday reconciles +$2.40 + -$5.00 = -$2.60 with Retired card!
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/history?start={yest_iso}&end={yest_iso}&scope=all", timeout=5) as resp:
                     assert resp.status == 200
                     html_yest_all = resp.read().decode("utf-8")
                     assert "-$2.60" in html_yest_all and "Retired Methods" in html_yest_all and "-$5.00" in html_yest_all
 
-                # Multi-day custom range (d2 -> yesterday, active scope): +$3.10 + +$2.40 = +$5.50!
-                with urllib.request.urlopen(f"http://127.0.0.1:{port}/?start={d2_iso}&end={yest_iso}&scope=active", timeout=5) as resp:
+                # 5. Multi-day custom range (d2 -> yesterday, active scope): +$3.10 + +$2.40 = +$5.50!
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/history?start={d2_iso}&end={yest_iso}&scope=active", timeout=5) as resp:
                     assert resp.status == 200
                     html_rng = resp.read().decode("utf-8")
                     assert "+$5.50" in html_rng and d2_iso in html_rng and yest_iso in html_rng

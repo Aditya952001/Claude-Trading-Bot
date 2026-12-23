@@ -743,9 +743,9 @@ def get_dashboard_data(
             data["book_skipped"][b_key] = skipped_list
         data["eligible_asset_count"] = len(seen_eligible_syms)
 
-        # 2. Open Trades query (live contracts - strictly after today_start_epoch / reset cutoff)
+        # 2. Open Trades query (all active open broker contracts from last 7d; reconciled on startup & 45s loop)
         q_open = "SELECT * FROM trades WHERE (status = 'open' OR pnl IS NULL) AND entry_time >= ? ORDER BY id DESC LIMIT 50"
-        open_rows = cur.execute(q_open, (max(today_start_epoch, time.time() - 3600),)).fetchall()
+        open_rows = cur.execute(q_open, (time.time() - 7 * 86400,)).fetchall()
         open_list = []
         for r in open_rows:
             d = dict(r)
@@ -955,6 +955,7 @@ except ImportError:
                 s_q = query.get("start", [""])[0]
                 e_q = query.get("end", [""])[0]
                 sc_q = query.get("scope", [""])[0]
+                view_q = query.get("view", [""])[0]
                 _toggle_paused_pair(pair_key)
                 self.send_response(302)
                 params_q = [f"tab={tab_q}"]
@@ -962,7 +963,8 @@ except ImportError:
                 if e_q: params_q.append(f"end={e_q}")
                 if day_q and not s_q: params_q.append(f"day={day_q}")
                 if sc_q: params_q.append(f"scope={sc_q}")
-                self.send_header("Location", "/?" + "&".join(params_q))
+                base_p = "/history" if (parsed.path == "/history" or view_q == "history" or s_q or day_q) else "/"
+                self.send_header("Location", f"{base_p}?" + "&".join(params_q))
                 self.end_headers()
                 return
 
@@ -976,33 +978,44 @@ except ImportError:
             requested_start = query.get("start", [""])[0].strip()
             requested_end = query.get("end", [""])[0].strip()
             requested_scope = query.get("scope", ["active"])[0].strip().lower()
-            show_analytics = query.get("analytics", ["1"])[0].strip() != "0"
+            is_history_page = (
+                parsed.path == "/history"
+                or query.get("view", [""])[0].strip().lower() == "history"
+                or bool(requested_day or requested_start or requested_end)
+            )
+
+            # When opening /history directly without explicit dates, load all synced past days cleanly
+            if is_history_page and not requested_day and not requested_start and not requested_end:
+                _probe = get_dashboard_data(scope=requested_scope)
+                requested_start = _probe.get("min_available_day") or _probe.get("today_key")
+                requested_end = _probe.get("today_key")
 
             self.send_response(200)
             self.send_header("Content-type", "text/html; charset=utf-8")
             self.end_headers()
 
-            # Gather data for template
-            d = get_dashboard_data(
-                selected_day=requested_day,
-                start_day=requested_start,
-                end_day=requested_end,
-                scope=requested_scope,
-            )
+            # Live page strictly evaluates Today Live; History page evaluates selected date/range
+            if is_history_page:
+                d = get_dashboard_data(
+                    selected_day=requested_day,
+                    start_day=requested_start,
+                    end_day=requested_end,
+                    scope=requested_scope,
+                )
+            else:
+                d = get_dashboard_data(scope="active")
             norm_scope = d.get("scope", "active")
             logs = get_recent_logs(50)
             is_running = bot_process is not None and bot_process.poll() is None
             pid = bot_process.pid if is_running else "N/A"
 
-            def _build_url(tab=None, start=None, end=None, scope_val=None, analytics_val=None):
+            def _build_url(tab=None, start=None, end=None, scope_val=None):
                 qs = [f"tab={tab or selected_tab}", f"scope={scope_val or norm_scope}"]
                 if start:
                     qs.append(f"start={start}")
                 if end:
                     qs.append(f"end={end}")
-                if analytics_val is False or (analytics_val is None and not show_analytics):
-                    qs.append("analytics=0")
-                return "/?" + "&".join(qs)
+                return "/history?" + "&".join(qs)
 
             # Color helpers with proper negative sign preservation
             pnl_val = d['today_pnl']
@@ -1214,7 +1227,7 @@ except ImportError:
                             <td>{st_badge}</td>
                             <td style="white-space:nowrap;">
                                 <button class="toolbar-btn" style="padding:3px 8px;font-size:11px;" onclick="filterByAsset('{b_key}', '{ar['symbol']}')">Trades</button>
-                                <a class="toolbar-btn" style="padding:3px 8px;font-size:11px;text-decoration:none;" href="/?toggle_pair={b_key}:{ar['symbol']}&tab={b_key}{'&start=' + d['view_start_day'] + '&end=' + d['view_end_day'] if d.get('is_past_day') else ''}&scope={norm_scope}">{tbtn_lbl}</a>
+                                <a class="toolbar-btn" style="padding:3px 8px;font-size:11px;text-decoration:none;" href="/?toggle_pair={b_key}:{ar['symbol']}&tab={b_key}{'&view=history&start=' + d['view_start_day'] + '&end=' + d['view_end_day'] + '&scope=' + norm_scope if is_history_page else ''}">{tbtn_lbl}</a>
                             </td>
                         </tr>
                         """
@@ -1280,14 +1293,13 @@ except ImportError:
             live_t_cnt = int(d.get("live_today_trades") or 0)
             live_t_sign = "+" if live_t_pnl > 0 else ("-" if live_t_pnl < 0 else "")
 
-            url_live = _build_url(start="", end="", scope_val=norm_scope)
+            url_live = f"/?tab={selected_tab}"
             url_yest = _build_url(start=yest_iso, end=yest_iso, scope_val=norm_scope)
             url_3d = _build_url(start=d3_iso, end=today_iso, scope_val=norm_scope)
             url_7d = _build_url(start=d7_iso, end=today_iso, scope_val=norm_scope)
             url_all_avail = _build_url(start=min_iso, end=today_iso, scope_val=norm_scope)
-            url_scope_active = _build_url(start=d["view_start_day"] if d.get("is_past_day") else "", end=d["view_end_day"] if d.get("is_past_day") else "", scope_val="active")
-            url_scope_all = _build_url(start=d["view_start_day"] if d.get("is_past_day") else "", end=d["view_end_day"] if d.get("is_past_day") else "", scope_val="all")
-            url_ana_toggle = _build_url(start=d["view_start_day"] if d.get("is_past_day") else "", end=d["view_end_day"] if d.get("is_past_day") else "", scope_val=norm_scope, analytics_val=(not show_analytics))
+            url_scope_active = _build_url(start=d["view_start_day"], end=d["view_end_day"], scope_val="active")
+            url_scope_all = _build_url(start=d["view_start_day"], end=d["view_end_day"], scope_val="all")
 
             # Build Option A Visual Daily PnL Bars + IST Session Grid + Top/Lagging Assets
             hist_list = d.get("daily_history", [])
@@ -1792,16 +1804,24 @@ except ImportError:
                             <span class="meta-tag">Account: <b>{d['account_id']}</b></span>
                             <span class="meta-tag">Balance: <b>{d['balance']}</b></span>
                             <span class="meta-tag">Clock: <b>{d['ist_time']}</b></span>
-                            <a href="{url_ana_toggle}" class="btn-mode {'btn-hyb active-mode' if show_analytics else ''}" style="padding:5px 12px;font-size:11.5px;">📊 Past Days Analytics {'(Open)' if show_analytics else '(Show)'}</a>
+                            <a href="/?tab={selected_tab}" class="btn-mode {'btn-hyb active-mode' if not is_history_page else ''}" style="padding:5px 12px;font-size:11.5px;">⚡ Live Dashboard</a>
+                            <a href="/history?tab={selected_tab}" class="btn-mode {'btn-hyb active-mode' if is_history_page else ''}" style="padding:5px 12px;font-size:11.5px;">📅 Past Day Analysis</a>
                         </div>
                     </div>
 
-                    <!-- Mode Switcher + Scope Toggle Bar -->
+                    {f"""
+                    <!-- Pure Live Mode Switcher -->
+                    <div class="mode-bar">
+                        <span class="mode-title">Active Mode:</span>
+                        <a class="btn-mode btn-hyb {arena_active}" href="/?mode=arena">★ VANILLA + MULTIPLIER {'(ACTIVE)' if active_mode in ('arena', 'hybrid') else ''}</a>
+                        <a class="btn-mode btn-mult {mult_active}" href="/?mode=multiplier">⚡ MULTIPLIER ONLY {'(ACTIVE)' if active_mode == 'multiplier' else ''}</a>
+                    </div>
+                    """ if not is_history_page else f"""
+                    <!-- Dedicated History Scope & Return Bar -->
                     <div class="mode-bar" style="justify-content:space-between;">
                         <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
-                            <span class="mode-title">Active Mode:</span>
-                            <a class="btn-mode btn-hyb {arena_active}" href="/?mode=arena">★ VANILLA + MULTIPLIER {'(ACTIVE)' if active_mode in ('arena', 'hybrid') else ''}</a>
-                            <a class="btn-mode btn-mult {mult_active}" href="/?mode=multiplier">⚡ MULTIPLIER ONLY {'(ACTIVE)' if active_mode == 'multiplier' else ''}</a>
+                            <a class="btn-mode btn-hyb active-mode" href="{url_live}">⬅ Back to Live Dashboard ({live_t_sign}${abs(live_t_pnl):.2f} • {live_t_cnt}t)</a>
+                            <span class="sub-label">Viewing archived &amp; past days only — Live bot settings untouched</span>
                         </div>
                         <div class="seg" title="Switch between Active V6.1 books only vs full historical account totals">
                             <a class="seg-btn {'active' if norm_scope == 'active' else ''}" href="{url_scope_active}">💎 Active V6.1 Only</a>
@@ -1811,7 +1831,7 @@ except ImportError:
 
                     <!-- Option A Flexible Date / Date Range Selector -->
                     <div class="range-bar">
-                        <form class="range-form" method="get" action="/">
+                        <form class="range-form" method="get" action="/history">
                             <input type="hidden" name="tab" value="{selected_tab}">
                             <input type="hidden" name="scope" value="{norm_scope}">
                             <span style="font-size:12px;font-weight:700;color:#94a3b8;">📅 Select Date / Range ({min_lbl_short} → Today):</span>
@@ -1820,21 +1840,21 @@ except ImportError:
                             <button type="submit" class="toolbar-btn" style="background:#2563eb;border-color:#38bdf8;color:#fff;font-weight:700;padding:6px 12px;">Apply Date / Range</button>
                         </form>
                         <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-                            <a class="toolbar-btn" style="padding:5px 10px;{'border-color:#10b981;color:#34d399;background:rgba(16,185,129,0.14);' if not d.get('is_past_day') else ''}" href="{url_live}">🟢 Today Live ({live_t_sign}${abs(live_t_pnl):.2f} • {live_t_cnt}t)</a>
                             <a class="toolbar-btn" style="padding:5px 10px;" href="{url_yest}">Yesterday</a>
                             <a class="toolbar-btn" style="padding:5px 10px;" href="{url_3d}">Last 3D</a>
                             <a class="toolbar-btn" style="padding:5px 10px;" href="{url_7d}">Last 7D</a>
                             <a class="toolbar-btn" style="padding:5px 10px;" href="{url_all_avail}">All ({d.get('available_days_count', 1)}d from {min_lbl_short})</a>
                         </div>
                     </div>
+                    """}
 
                     {msg}
-                    {past_day_banner_html}
+                    {past_day_banner_html if is_history_page else ''}
 
                     <!-- Global & Per-Method Book KPI Summary Grid -->
                     <div class="kpi-grid">
                         <div class="card">
-                            <div class="card-label">{period_noun} Realized PnL</div>
+                            <div class="card-label">{period_noun if is_history_page else "Today's"} Realized PnL</div>
                             <div class="card-val val-{pnl_class}">{pnl_sign}${abs(pnl_val):.2f}</div>
                             <div class="card-sub">
                                 <span class="stat-badge bg-{pnl_class}">{pnl_sign}{pnl_val:.2f} USD</span>
@@ -1843,7 +1863,7 @@ except ImportError:
                         </div>
 
                         <div class="card">
-                            <div class="card-label">{period_noun} Total Trades</div>
+                            <div class="card-label">{period_noun if is_history_page else "Today's"} Total Trades</div>
                             <div class="card-val val-neutral">{d['today_trades']}</div>
                             <div class="card-sub">
                                 <span class="stat-badge {'bg-green' if d['today_wr'] >= 50 else 'bg-red'}">{d['today_wr']}% Win Rate</span>
@@ -1852,8 +1872,9 @@ except ImportError:
                         </div>
 
                         {method_kpi_cards}
-                        {retired_kpi_card}
+                        {retired_kpi_card if is_history_page else ''}
 
+                        {"" if is_history_page else f"""
                         <div class="card">
                             <div class="card-label">Live Open Positions</div>
                             <div class="card-val {'val-green' if len(d['open_trades']) > 0 else 'val-neutral'}">{len(d['open_trades'])}</div>
@@ -1862,10 +1883,12 @@ except ImportError:
                                 <span>{d.get('eligible_asset_count') or 10} eligible assets</span>
                             </div>
                         </div>
+                        """}
                     </div>
 
-                    <!-- Option A: Visual Past Days & Date-Range Performance Analysis -->
-                    <div class="card section-card" id="analyticsPanel" style="display:{'block' if show_analytics else 'none'};border-color:rgba(34,211,238,0.4);">
+                    {f"""
+                    <!-- Dedicated History Page: Visual Past Days & Date-Range Performance Analysis -->
+                    <div class="card section-card" id="analyticsPanel" style="border-color:rgba(34,211,238,0.4);">
                         <div class="card-header">
                             <div>
                                 <h3>📊 Past Days Performance Analysis — {d.get('analytics_range_label', '')}</h3>
@@ -1899,6 +1922,7 @@ except ImportError:
                             </div>
                         </div>
                     </div>
+                    """ if is_history_page else ''}
 
                     <!-- Interactive Method Tabs & Supported Asset Breakdown -->
                     <div class="card section-card">
@@ -1941,8 +1965,8 @@ except ImportError:
                         </div>
                     </div>
 
-                    <!-- Live Running Trades Section -->
-                    {open_html}
+                    <!-- Live Running Trades Section (Live page only) -->
+                    {open_html if not is_history_page else ''}
 
                     <!-- Recent Trades Table -->
                     <div class="card section-card">
