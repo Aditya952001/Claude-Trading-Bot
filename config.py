@@ -33,7 +33,7 @@ def get_session_reset_epoch() -> float:
     return max(SESSION_RESET_EPOCH, env_ep)
 
 
-PROFIT_PROFILE_V2_VERSION: str = "profit_profile_v7_parallel_20261223"
+PROFIT_PROFILE_V2_VERSION: str = "profit_profile_v7_vanilla4_20261224"
 PROFIT_PROFILE_V3_VERSION: str = PROFIT_PROFILE_V2_VERSION
 
 ALL_TRACKS: Tuple[str, ...] = ("v6", "v7")
@@ -121,10 +121,10 @@ class SymbolConfig:
     supports_accumulator: bool = True
 
 
-# NOTE: Parallel V6 (Old Best) + V7 (New Champion) Portfolio Universe:
+# NOTE: Parallel V6 (Old Best) + V7 (New Champion) Portfolio Universe (15 Assets):
 #   - V6: VANILLA (30m R_25 06-12|18-24 IST) + MULTIPLIER (BTC, ETH, XAU, 5 FX, R_75)
-#   - V7: VANILLA (Dynamic 3m@18-24 / 10m@00-06 / 30m@06-12 IST on R_25)
-#       + MULTIPLIER (BTC adx>=18, ETH 24/7 pullback, R_50, R_10, 1HZ10V, CHF/XAU/GBP/EUR5m/AUD)
+#   - V7: VANILLA Quartet (R_25 Dyn 3m/10m/30m + 1HZ100V 10m Donch20 + 1HZ10V 10m Donch20 + 1HZ90V 10m Donch20)
+#       + MULTIPLIER (BTC adx>=25, ETH 24/7 pullback, R_50, R_10, 1HZ10V, CHF/XAU/GBP/EUR5m/AUD)
 DEFAULT_SYMBOLS: Tuple[SymbolConfig, ...] = (
     # Real Macro Multipliers
     SymbolConfig("cryBTCUSD", AssetClass.CRYPTO, multiplier=200, granularity=300,
@@ -152,8 +152,16 @@ DEFAULT_SYMBOLS: Tuple[SymbolConfig, ...] = (
     SymbolConfig("frxAUDUSD", AssetClass.FOREX, multiplier=300, granularity=900,
                  supports_multiplier=True, supports_rise_fall=False, supports_turbos=False,
                  supports_vanilla=False, supports_higher_lower=False, supports_touch_notouch=False, supports_accumulator=False),
-    # Synthetic Specialists (R_25 Vanilla for V6 & V7, R_75 Mult for V6, R_50/R_10/1HZ10V 5m Mult for V7)
+    # Synthetic Specialists:
+    #   Vanilla (V6: R_25 30m; V7 Quartet: R_25 + 1HZ100V + 1HZ10V + 1HZ90V)
+    #   Multiplier (V6: R_75; V7: R_50, R_10, 1HZ10V 5m)
     SymbolConfig("R_25", AssetClass.SYNTHETIC, multiplier=200, granularity=60,
+                 supports_multiplier=False, supports_rise_fall=False, supports_turbos=False,
+                 supports_vanilla=True, supports_higher_lower=False, supports_touch_notouch=False, supports_accumulator=False),
+    SymbolConfig("1HZ100V", AssetClass.SYNTHETIC, multiplier=100, granularity=60,
+                 supports_multiplier=False, supports_rise_fall=False, supports_turbos=False,
+                 supports_vanilla=True, supports_higher_lower=False, supports_touch_notouch=False, supports_accumulator=False),
+    SymbolConfig("1HZ90V", AssetClass.SYNTHETIC, multiplier=100, granularity=300,
                  supports_multiplier=False, supports_rise_fall=False, supports_turbos=False,
                  supports_vanilla=True, supports_higher_lower=False, supports_touch_notouch=False, supports_accumulator=False),
     SymbolConfig("R_75", AssetClass.SYNTHETIC, multiplier=50, granularity=60,
@@ -167,7 +175,7 @@ DEFAULT_SYMBOLS: Tuple[SymbolConfig, ...] = (
                  supports_vanilla=False, supports_higher_lower=False, supports_touch_notouch=False, supports_accumulator=False),
     SymbolConfig("1HZ10V", AssetClass.SYNTHETIC, multiplier=400, granularity=300,
                  supports_multiplier=True, supports_rise_fall=False, supports_turbos=False,
-                 supports_vanilla=False, supports_higher_lower=False, supports_touch_notouch=False, supports_accumulator=False),
+                 supports_vanilla=True, supports_higher_lower=False, supports_touch_notouch=False, supports_accumulator=False),
 )
 
 

@@ -316,6 +316,8 @@ class MemoryStore:
                         sv = "v7"
                     elif ctype == "multiplier" and sym_u == "FRXEURUSD" and (round(p_time / 300.0) % 3) != 0:
                         sv = "v7"
+                    elif ctype == "vanilla" and sym_u in ("1HZ100V", "1HZ10V", "1HZ90V"):
+                        sv = "v7"
                     elif ctype == "vanilla" and sym_u == "R_25":
                         eps = [int(p) for p in str(t.get("shortcode", "")).split("_") if p.isdigit() and len(p) == 10]
                         dur_m = round((eps[1] - eps[0]) / 60.0) if len(eps) >= 2 else 30
@@ -379,7 +381,7 @@ class MemoryStore:
                         r_k = grp[k_idx]
                         if r_k["kv_sv"] in ("v6", "v7"):
                             continue
-                        target = "v7" if (sym_u in ("R_50", "R_10", "1HZ10V") or k_idx > i) else "v6"
+                        target = "v7" if (sym_u in ("R_50", "R_10", "1HZ10V", "1HZ100V", "1HZ90V") or k_idx > i) else "v6"
                         if r_k["strategy_version"] != target:
                             updates.append((target, int(r_k["id"])))
                     i = j
@@ -399,6 +401,8 @@ class MemoryStore:
                 elif ct == "multiplier" and sym_u == "FRXEURUSD" and (round(p_time / 300.0) % 3) != 0:
                     target = "v7"
                 elif ct == "multiplier" and sym_u == "CRYBTCUSD" and p_time < _V7_BTC_ADX18_END:
+                    target = "v7"
+                elif ct == "vanilla" and sym_u in ("1HZ100V", "1HZ10V", "1HZ90V"):
                     target = "v7"
                 elif ct == "vanilla" and sym_u == "R_25" and not ((6 <= ist_hr < 12) or (18 <= ist_hr < 24)):
                     target = "v7"

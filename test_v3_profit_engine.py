@@ -70,14 +70,14 @@ def _make_bot(tmp_db: str) -> TradingBot:
 
 
 def test_v3_config_and_universe():
-    print("\n--- Test 1: Parallel V6 + V7 Universe (13 Assets), Tracks, Books & Guards ---")
+    print("\n--- Test 1: Parallel V6 + V7 Universe (15 Assets), Tracks, Books & Guards ---")
     syms = {s.symbol: s for s in DEFAULT_SYMBOLS}
     expected = {
         "cryBTCUSD", "cryETHUSD", "frxXAUUSD", "frxEURUSD", "frxGBPUSD", "frxUSDCHF", "frxUSDJPY", "frxAUDUSD",
-        "R_25", "R_75", "R_50", "R_10", "1HZ10V",
+        "R_25", "1HZ100V", "1HZ90V", "R_75", "R_50", "R_10", "1HZ10V",
     }
     assert set(syms.keys()) == expected, f"Unexpected symbols: {set(syms.keys())}"
-    for bad in ("BOOM1000", "BOOM900", "CRASH1000", "CRASH900", "JD25", "JD50", "JD100", "1HZ75V", "1HZ100V", "stpRNG"):
+    for bad in ("BOOM1000", "BOOM900", "CRASH1000", "CRASH900", "JD25", "JD50", "JD100", "1HZ75V", "stpRNG"):
         assert bad not in syms, f"Eliminated bleeder/retired {bad} still in DEFAULT_SYMBOLS!"
     assert syms["cryBTCUSD"].granularity == 300 and syms["cryBTCUSD"].multiplier == 200
     assert syms["cryETHUSD"].granularity == 900 and syms["cryETHUSD"].multiplier == 100
@@ -86,10 +86,12 @@ def test_v3_config_and_universe():
     assert syms["frxUSDJPY"].granularity == 900 and syms["frxUSDJPY"].multiplier == 300 and syms["frxUSDJPY"].supports_multiplier
     assert syms["frxAUDUSD"].granularity == 900 and syms["frxAUDUSD"].multiplier == 300 and syms["frxAUDUSD"].supports_multiplier
     assert syms["R_25"].supports_vanilla and not syms["R_25"].supports_touch_notouch and not syms["R_25"].supports_turbos
+    assert syms["1HZ100V"].supports_vanilla and syms["1HZ100V"].granularity == 60 and not syms["1HZ100V"].supports_multiplier
+    assert syms["1HZ90V"].supports_vanilla and syms["1HZ90V"].granularity == 300 and not syms["1HZ90V"].supports_multiplier
     assert syms["R_75"].supports_multiplier and syms["R_75"].multiplier == 50 and not syms["R_75"].supports_accumulator
     assert syms["R_50"].supports_multiplier and syms["R_50"].granularity == 300 and syms["R_50"].multiplier == 80
     assert syms["R_10"].supports_multiplier and syms["R_10"].granularity == 300 and syms["R_10"].multiplier == 400
-    assert syms["1HZ10V"].supports_multiplier and syms["1HZ10V"].granularity == 300 and syms["1HZ10V"].multiplier == 400
+    assert syms["1HZ10V"].supports_multiplier and syms["1HZ10V"].supports_vanilla and syms["1HZ10V"].granularity == 300 and syms["1HZ10V"].multiplier == 400
     assert ALL_TRACKS == ("v6", "v7") and ACTIVE_TRACKS_DEFAULT == ("v6", "v7")
     assert V6_ACTIVE_BOOKS == ("vanilla", "multiplier")
     assert V3_ACTIVE_BOOKS == V6_ACTIVE_BOOKS and len(ALL_BOOK_TYPES) == 7
@@ -122,9 +124,9 @@ def test_v3_config_and_universe():
     assert RiskConfig().mult_tp_stake_frac == 2.50
     assert RiskConfig().mult_trail_arm_frac == 0.85
     assert RiskConfig().mult_trail_lock_frac == 0.65
-    assert PROFIT_PROFILE_V3_VERSION == "profit_profile_v7_parallel_20261223"
+    assert PROFIT_PROFILE_V3_VERSION == "profit_profile_v7_vanilla4_20261224"
     assert SESSION_RESET_EPOCH >= 1797998100.0
-    print("✓ Test 1 passed: Parallel V6+V7 13-asset portfolio verified!")
+    print("✓ Test 1 passed: Parallel V6+V7 15-asset portfolio verified!")
 
 
 def test_v3_strategy_gates():
@@ -299,6 +301,40 @@ def test_v3_strategy_gates():
     sig_vn7_30m = eng._evaluate_trend_option(van_morn, "R_25", "synthetic", "vanilla", 18.0, True, strategy_version="v7")
     assert sig_vn7_30m is not None and sig_vn7_30m.duration == 30
 
+    # V7 Option B 4-Asset Quartet extensions: 1HZ100V, 1HZ10V, 1HZ90V (10m Donchian20; blocked on V6!)
+    dc20_van = tb_ind.copy()
+    dc20_van.loc[dc20_van.index[-1], ["close", "dc20_hi", "ema_trend", "rsi", "adx", "atr_pctile"]] = [
+        2500.0, 2490.0, 2470.0, 62.0, 20.5, 0.48
+    ]
+    assert eng._evaluate_trend_option(dc20_van, "1HZ100V", "synthetic", "vanilla", 18.0, True, strategy_version="v6") is None
+    assert eng.last_reject.get("1HZ100V") == "vanilla_v6_excluded"
+    sig_100v = eng._evaluate_trend_option(dc20_van, "1HZ100V", "synthetic", "vanilla", 18.0, True, strategy_version="v7")
+    assert sig_100v is not None and sig_100v.duration == 10 and sig_100v.direction == "long"
+    # 1HZ100V rejects 15:00 IST, ADX>=24, or ATR<0.35
+    dc_15 = dc20_van.copy()
+    dc_15.index = pd.DatetimeIndex(list(dc20_van.index[:-1]) + [pd.Timestamp("2026-12-16 09:30", tz="UTC")])
+    assert eng._evaluate_trend_option(dc_15, "1HZ100V", "synthetic", "vanilla", 18.0, True, strategy_version="v7") is None
+    dc_lo_atr = dc20_van.copy()
+    dc_lo_atr.loc[dc_lo_atr.index[-1], "atr_pctile"] = 0.25
+    assert eng._evaluate_trend_option(dc_lo_atr, "1HZ100V", "synthetic", "vanilla", 18.0, True, strategy_version="v7") is None
+
+    # 1HZ10V: 00-06 | 18-24 IST & ADX<20; rejected on V6 & rejected in 08:30 IST
+    dc_10v = dc20_van.copy()
+    dc_10v.loc[dc_10v.index[-1], "adx"] = 18.0
+    assert eng._evaluate_trend_option(dc_10v, "1HZ10V", "synthetic", "vanilla", 18.0, True, strategy_version="v6") is None
+    assert eng._evaluate_trend_option(dc_10v, "1HZ10V", "synthetic", "vanilla", 18.0, True, strategy_version="v7").duration == 10
+    dc_10v_morn = dc_10v.copy()
+    dc_10v_morn.index = pd.DatetimeIndex(list(dc_10v.index[:-1]) + [pd.Timestamp("2026-12-16 03:00", tz="UTC")])
+    assert eng._evaluate_trend_option(dc_10v_morn, "1HZ10V", "synthetic", "vanilla", 18.0, True, strategy_version="v7") is None
+
+    # 1HZ90V: 24/7 (even 15:00 IST) & ADX 16-28; rejected on V6!
+    dc_90v = dc20_van.copy()
+    dc_90v.index = pd.DatetimeIndex(list(dc20_van.index[:-1]) + [pd.Timestamp("2026-12-16 09:30", tz="UTC")])
+    dc_90v.loc[dc_90v.index[-1], ["close", "dc20_lo", "ema_trend", "rsi", "adx"]] = [2450.0, 2460.0, 2480.0, 38.0, 25.5]
+    assert eng._evaluate_trend_option(dc_90v, "1HZ90V", "synthetic", "vanilla", 18.0, True, strategy_version="v6") is None
+    sig_90v = eng._evaluate_trend_option(dc_90v, "1HZ90V", "synthetic", "vanilla", 18.0, True, strategy_version="v7")
+    assert sig_90v is not None and sig_90v.duration == 10 and sig_90v.direction == "short"
+
     # 4. Touch V6: STRICTLY ONETOUCH ONLY on R_25 (excl 09-15, ADX<20, atrp>=0.60) & 1HZ10V (06-12 IST, ADX<22, atrp>=0.45)!
     # NOTOUCH R_10 & 1HZ100V completely rejected! Live parity (unrestricted=False) enforced!
     tnt_ind = tb_ind.copy()
@@ -426,7 +462,9 @@ def test_v3_risk_sizing_and_exits():
         sc_vn3, r_vn3, _ = bot._evaluate_realtime_trade_ai(tr_vn3, 0.50, now=now + 130.0)  # 50s left <= 63s
         assert sc_vn3 and "VANILLA LATE DECAY SHIELD" in r_vn3, (sc_vn3, r_vn3)
 
-        # Parallel Track Daily Loss Cap Isolation: -$7.50 v6:vanilla + -$7.80 v6:multiplier = -$15.30 halts V6 ONLY!
+        # Parallel Track Daily Loss Cap Isolation + V7 4-slot Vanilla concurrency!
+        assert bot.risk_books["v7:vanilla"].max_positions == 4
+        assert bot.risk_books["v6:vanilla"].max_positions == 2
         assert not bot._global_daily_loss_hit()
         assert not bot._global_daily_loss_hit("v6")
         assert not bot._global_daily_loss_hit("v7")
@@ -578,15 +616,17 @@ def test_v3_async_e2e_and_dashboard():
                 {"contract_id": 980003, "purchase_time": ts_0300, "sell_time": ts_0300 + 2800, "buy_price": 1.0, "sell_price": 1.85, "contract_type": "MULTUP", "shortcode": "MULTUP_cryETHUSD_1.00_100"},
                 {"contract_id": 980004, "purchase_time": ts_0245, "sell_time": ts_0245 + 2900, "buy_price": 1.0, "sell_price": 0.09, "contract_type": "MULTDOWN", "shortcode": "MULTDOWN_cryBTCUSD_1.00_200"},
                 {"contract_id": 980006, "purchase_time": ts_0340 + 2, "sell_time": ts_0340 + 2000, "buy_price": 1.0, "sell_price": 0.13, "contract_type": "MULTUP", "shortcode": "MULTUP_cryBTCUSD_1.00_200"},
+                {"contract_id": 980007, "purchase_time": ts_0935 + 3, "sell_time": ts_0935 + 603, "buy_price": 1.0, "sell_price": 2.40, "contract_type": "VANILLALONGCALL", "shortcode": f"VANILLALONGCALL_1HZ100V_1.00_{ts_0935+3}_{ts_0935+603}_S10P_0.22_0"},
+                {"contract_id": 980008, "purchase_time": ts_0935 + 4, "sell_time": ts_0935 + 604, "buy_price": 1.0, "sell_price": 0.00, "contract_type": "VANILLALONGPUT", "shortcode": f"VANILLALONGPUT_1HZ90V_1.00_{ts_0935+4}_{ts_0935+604}_S10P_0.026_0"},
             ])
             s_re.sync_broker_transactions([
                 {"contract_id": 980001, "purchase_time": ts_0935, "sell_time": ts_0935 + 1700, "buy_price": 1.0, "sell_price": 1.45, "contract_type": "VANILLALONGPUT", "shortcode": f"VANILLALONGPUT_R_25_1.00_{ts_0935}_{ts_0935+1800}_S10P_0.4_0"},
                 {"contract_id": 980005, "purchase_time": ts_0340, "sell_time": ts_0340 + 2000, "buy_price": 1.0, "sell_price": 0.11, "contract_type": "MULTUP", "shortcode": "MULTUP_cryBTCUSD_1.00_200"},
             ])
             re_map = {r["contract_id"]: r["strategy_version"] for r in s_re._db.execute("SELECT contract_id, strategy_version FROM trades").fetchall()}
-            assert re_map == {980001: "v6", 980002: "v7", 980003: "v7", 980004: "v7", 980005: "v6", 980006: "v7"}, re_map
+            assert re_map == {980001: "v6", 980002: "v7", 980003: "v7", 980004: "v7", 980005: "v6", 980006: "v7", 980007: "v7", 980008: "v7"}, re_map
 
-            # Verify _recover_open_trades cleanly adopts Vanilla (V7 3m vs V6 30m), restores bars_held age, and disambiguates V6/V7 duplicates
+            # Verify _recover_open_trades cleanly adopts Vanilla (V7 3m vs V6 30m + 1HZ* V7-only), restores bars_held age, and disambiguates V6/V7 duplicates
             async def mock_portfolio():
                 now_p = time.time()
                 return [
@@ -595,6 +635,8 @@ def test_v3_async_e2e_and_dashboard():
                     {"contract_id": 992003, "underlying_symbol": "R_50", "contract_type": "MULTUP", "buy_price": 1.0, "purchase_time": now_p - 300, "shortcode": "MULTUP_R_50_1.00_100_1798000000"},
                     {"contract_id": 992004, "underlying_symbol": "frxGBPUSD", "contract_type": "MULTDOWN", "buy_price": 1.0, "purchase_time": now_p - 29100, "shortcode": "MULTDOWN_frxGBPUSD_1.00_300_1798000000"},
                     {"contract_id": 992005, "underlying_symbol": "frxGBPUSD", "contract_type": "MULTDOWN", "buy_price": 1.0, "purchase_time": now_p - 29000, "shortcode": "MULTDOWN_frxGBPUSD_1.00_300_1798000000"},
+                    {"contract_id": 992006, "underlying_symbol": "1HZ100V", "contract_type": "VANILLALONGCALL", "buy_price": 1.0, "purchase_time": now_p - 120, "expiry_time": now_p + 480, "shortcode": "VANILLALONGCALL_1HZ100V_1.00_1798000800_1798001400_S10P_0.22_0"},
+                    {"contract_id": 992007, "underlying_symbol": "1HZ90V", "contract_type": "VANILLALONGPUT", "buy_price": 1.0, "purchase_time": now_p - 90, "expiry_time": now_p + 510, "shortcode": "VANILLALONGPUT_1HZ90V_1.00_1798000800_1798001400_S10P_0.026_0"},
                 ]
             async def mock_poc_req(payload):
                 if payload.get("proposal_open_contract"):
@@ -609,6 +651,8 @@ def test_v3_async_e2e_and_dashboard():
             assert 992003 in adopted and adopted[992003]["strategy_version"] == "v7"
             assert 992004 in adopted and adopted[992004]["strategy_version"] == "v6"
             assert 992005 in adopted and adopted[992005]["strategy_version"] == "v7"
+            assert 992006 in adopted and adopted[992006]["strategy_version"] == "v7" and adopted[992006]["symbol"] == "1HZ100V"
+            assert 992007 in adopted and adopted[992007]["strategy_version"] == "v7" and adopted[992007]["symbol"] == "1HZ90V"
             assert bot._active_trackers[992002].bars_held >= 13
             assert bot._active_trackers[992004].bars_held >= 32  # restored >8h age cleanly!
 

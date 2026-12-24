@@ -429,7 +429,16 @@ _V7_MULT_SPECS: Dict[str, Tuple[str, float, str]] = {
     "FRXAUDUSD": ("donchian20", 20.0, "weekday_12_24"),
 }
 _TURBOS_V3_ALLOWED = frozenset({"R_25", "R_50", "1HZ100V"})
-_VANILLA_V3_ALLOWED = frozenset({"R_25"})
+_VANILLA_V6_ALLOWED = frozenset({"R_25"})
+_VANILLA_V7_ALLOWED = frozenset({"R_25", "1HZ100V", "1HZ10V", "1HZ90V"})
+_VANILLA_V3_ALLOWED = _VANILLA_V6_ALLOWED
+# V7 Walk-Forward Verified Donchian20 Vanilla Quartet extensions beyond R_25:
+#   symbol -> (dur_min, adx_lo, adx_hi, min_atr_pctile, allowed_ist_hours_or_None)
+_V7_VANILLA_DONCHIAN_SPECS: Dict[str, Tuple[int, float, float, float, Optional[frozenset]]] = {
+    "1HZ100V": (10, 16.0, 24.0, 0.35, frozenset(list(range(6, 12)) + list(range(18, 24)))),
+    "1HZ10V":  (10, 0.0,  20.0, 0.00, frozenset(list(range(0, 6)) + list(range(18, 24)))),
+    "1HZ90V":  (10, 16.0, 28.0, 0.00, None),
+}
 _HL_V3_ALLOWED = frozenset({"R_50"})
 _TNT_V3_ALLOWED = frozenset({"R_25", "1HZ10V"})
 # V6 Walk-Forward Verified ONETOUCH-Only Setups (NOTOUCH removed due to negative live expectancy):
@@ -546,6 +555,36 @@ class StrategyEngine:
             min_payout_mult=float(min_payout_mult),
         )
 
+    def _evaluate_v7_donchian_vanilla(self, last: pd.Series, ts: pd.Timestamp, symbol: str,
+                                      asset_class: str, sym_u: str, hr_ist: int,
+                                      adx: float, atrp: float, et: float) -> Optional[Signal]:
+        """V7 Donchian20 + EMA50 Vanilla continuation for curated 1HZ100V, 1HZ10V, and 1HZ90V."""
+        dur, adx_lo, adx_hi, min_atrp, hrs_ok = _V7_VANILLA_DONCHIAN_SPECS[sym_u]
+        if hrs_ok is not None and hr_ist not in hrs_ok:
+            return self._rej(symbol, "vanilla_window")
+        if not (adx_lo <= adx < adx_hi):
+            return self._rej(symbol, "vanilla_adx_band")
+        if atrp < min_atrp:
+            return self._rej(symbol, "vanilla_low_atr")
+        rsi_v = float(last.get("rsi", 50.0))
+        cl_v = float(last["close"])
+        dc_hi = last.get("dc20_hi")
+        dc_lo = last.get("dc20_lo")
+        if not (np.isfinite(rsi_v) and np.isfinite(cl_v)):
+            return self._rej(symbol, "vanilla_nan")
+        if dc_hi is not None and np.isfinite(dc_hi) and cl_v > float(dc_hi) and cl_v > et and rsi_v < 72.0:
+            v_dir, v_score = "long", 4.5
+        elif dc_lo is not None and np.isfinite(dc_lo) and cl_v < float(dc_lo) and cl_v < et and rsi_v > 28.0:
+            v_dir, v_score = "short", -4.5
+        else:
+            return self._rej(symbol, "vanilla_donchian_setup")
+        conf = min(0.95, 0.68 + max(0.0, adx - 14.0) / 60.0)
+        v_lbl = "CALL" if v_dir == "long" else "PUT"
+        return self._make_option_signal(
+            symbol, asset_class, last, ts, v_dir, v_score, conf, "trend",
+            dur, "m", f"V7 VANILLA {dur}m {sym_u} Donch20 {v_lbl} (IST={hr_ist:02d}, ADX={adx:.1f}, ATR%={atrp:.2f})",
+        )
+
     def _evaluate_trend_option(self, df: pd.DataFrame, symbol: str, asset_class: str,
                                contract_type: str, adx_min: float = 18.0,
                                unrestricted: bool = False,
@@ -565,9 +604,12 @@ class StrategyEngine:
             if sym_u not in _TURBOS_V3_ALLOWED:
                 return self._rej(symbol, "turbos_v3_curated_only")
         if contract_type == "vanilla":
-            if sym_u not in _VANILLA_V3_ALLOWED:
-                return self._rej(symbol, "vanilla_v3_curated_only")
             sv = str(strategy_version or "v6").lower()
+            allowed_v = _VANILLA_V7_ALLOWED if sv == "v7" else _VANILLA_V6_ALLOWED
+            if sym_u not in allowed_v:
+                return self._rej(symbol, "vanilla_v6_excluded" if (sv != "v7" and sym_u in _VANILLA_V7_ALLOWED) else "vanilla_v3_curated_only")
+            if sv == "v7" and sym_u in _V7_VANILLA_DONCHIAN_SPECS:
+                return self._evaluate_v7_donchian_vanilla(last, ts, symbol, asset_class, sym_u, hr_ist, adx, atrp, et)
             if sv == "v7":
                 # V7 Dynamic Expiry R_25 (14d 3-period OOS +$105.06): 3m@18-24, 10m@00-06, 30m@06-12; blocks 12-18
                 if 18 <= hr_ist < 24:

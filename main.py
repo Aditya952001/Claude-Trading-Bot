@@ -35,9 +35,11 @@ from gemini_advisor import GeminiAdvisor
 from memory_and_learning import MemoryStore, SelfLearner
 from risk_manager import (HARD_MAX_TOTAL_OPEN_RISK, OpenPosition, RiskManager,
                           TradeIntent)
-from strategy_engine import (_V6_MULT_SPECS, _V7_MULT_SPECS, StrategyEngine,
-                             compute_indicators, mult_symbol_excluded,
-                             rf_symbol_excluded, symbol_excluded)
+from strategy_engine import (_V6_MULT_SPECS, _V7_MULT_SPECS,
+                             _VANILLA_V6_ALLOWED, _VANILLA_V7_ALLOWED,
+                             StrategyEngine, compute_indicators,
+                             mult_symbol_excluded, rf_symbol_excluded,
+                             symbol_excluded)
 from deriv_timemachine import DerivTimeMachine
 from deriv_exit_planner import DerivExitPlanner, BracketExitPlan
 from telegram_notifier import TelegramNotifier
@@ -165,11 +167,17 @@ class TradingBot:
         mult_slots = 200 if unbounded else 3
         rf_slots = 200 if unbounded else 3
         book_slots = 200 if unbounded else 2
+        vanilla_v7_slots = 200 if unbounded else 4
         mult_risk_cfg = replace(cfg.risk, max_open_positions=mult_slots)
         rf_risk_cfg = replace(cfg.risk, max_open_positions=rf_slots)
         book_risk_cfg = replace(
             cfg.risk,
             max_open_positions=book_slots,
+            max_daily_loss_usd=0.0 if unbounded else float(getattr(cfg, "per_book_daily_loss_usd", 12.00) or 12.00),
+        )
+        vanilla_v7_risk_cfg = replace(
+            cfg.risk,
+            max_open_positions=vanilla_v7_slots,
             max_daily_loss_usd=0.0 if unbounded else float(getattr(cfg, "per_book_daily_loss_usd", 12.00) or 12.00),
         )
 
@@ -180,7 +188,11 @@ class TradingBot:
         if cfg.trade_mode is TradeMode.ARENA:
             self.risk_books = {
                 f"{t}:{b}": RiskManager(
-                    mult_risk_cfg if b == "multiplier" else (rf_risk_cfg if b == "rise_fall" else book_risk_cfg),
+                    mult_risk_cfg if b == "multiplier" else (
+                        rf_risk_cfg if b == "rise_fall" else (
+                            vanilla_v7_risk_cfg if (t == "v7" and b == "vanilla") else book_risk_cfg
+                        )
+                    ),
                     store=self.store, rf_asset_classes=cfg.rf_allowed_assets, book=f"{t}:{b}",
                     unbounded_demo=unbounded,
                 )
@@ -722,10 +734,11 @@ class TradingBot:
                 else:
                     _set_cap("turbos", sc.symbol, sc.asset_class.value, False, "v3_excluded" if not sc.supports_turbos else "unsupported")
 
-                # 4. Vanilla (R_25: V6 30m | V7 Dynamic 3m/10m/30m)
+                # 4. Vanilla (V6: R_25 30m | V7 Quartet: R_25 Dyn 3m/10m/30m + 1HZ100V/1HZ10V/1HZ90V 10m Donch20)
                 vn_contracts = [c for c in avail if c.get("contract_category") == "vanilla"]
                 has_vanilla = False
                 v_bar_label = "+0.00"
+                v_probe_dur = 30 if sym_u == "R_25" else 10
                 if vn_contracts and sc.supports_vanilla and "vanilla" in active_books:
                     try:
                         bar_str = "+0.00"
@@ -733,17 +746,17 @@ class TradingBot:
                             rp = await self.client.request({
                                 "proposal": 1, "amount": round(stake, 2), "basis": "stake",
                                 "contract_type": "VANILLALONGCALL", "currency": self.cfg.deriv.currency,
-                                "underlying_symbol": sc.symbol, "duration": 30, "duration_unit": "m",
+                                "underlying_symbol": sc.symbol, "duration": v_probe_dur, "duration_unit": "m",
                                 "barrier": bar_str,
                             })
                         except DerivAPIError as exc:
                             if "Barriers available are" in str(exc):
                                 b_choices = [x.strip().rstrip(".") for x in str(exc).split("are")[-1].split(",")]
-                                bar_str = b_choices[len(b_choices) // 2]
+                                bar_str = min(b_choices, key=lambda st: abs(float(st)))
                                 rp = await self.client.request({
                                     "proposal": 1, "amount": round(stake, 2), "basis": "stake",
                                     "contract_type": "VANILLALONGCALL", "currency": self.cfg.deriv.currency,
-                                    "underlying_symbol": sc.symbol, "duration": 30, "duration_unit": "m",
+                                    "underlying_symbol": sc.symbol, "duration": v_probe_dur, "duration_unit": "m",
                                     "barrier": bar_str,
                                 })
                             else:
@@ -762,10 +775,23 @@ class TradingBot:
                     _set_cap("vanilla", sc.symbol, sc.asset_class.value, False, "v3_excluded")
                 if has_vanilla:
                     if mode is TradeMode.ARENA:
+                        _v7_van_lbl = {
+                            "R_25": f"Dyn 3m/10m/30m ({v_bar_label})",
+                            "1HZ100V": f"10m Donch20 (06-12|18-24 • {v_bar_label})",
+                            "1HZ10V": f"10m Donch20 (00-06|18-24 • {v_bar_label})",
+                            "1HZ90V": f"10m Donch20 (24/7 ADX16-28 • {v_bar_label})",
+                        }
                         for t in active_tracks:
-                            lbl = f"Dyn 3m/10m/30m ({v_bar_label})" if t == "v7" else f"30m CALL / Strict PUT ({v_bar_label})"
+                            van_allow = _VANILLA_V7_ALLOWED if t == "v7" else _VANILLA_V6_ALLOWED
+                            t_v_ok = sym_u in van_allow
+                            if t_v_ok:
+                                lbl = _v7_van_lbl.get(sym_u, f"10m Donch20 ({v_bar_label})") if t == "v7" else f"30m CALL / Strict PUT ({v_bar_label})"
+                                v_rsn = ""
+                            else:
+                                lbl = ""
+                                v_rsn = "v7_only" if (t == "v6" and sym_u in _VANILLA_V7_ALLOWED) else "v3_excluded"
                             self._arena_capabilities.setdefault(f"{t}:vanilla", {})[sc.symbol] = _cap_rec(
-                                sc.symbol, sc.asset_class.value, True, "", lbl
+                                sc.symbol, sc.asset_class.value, t_v_ok, v_rsn, lbl
                             )
                     else:
                         _set_cap("vanilla", sc.symbol, sc.asset_class.value, True, "", f"30m CALL / Strict PUT ({v_bar_label})")
@@ -1016,7 +1042,7 @@ class TradingBot:
                     sv = "v7"
                 elif ctype == "multiplier" and sym_u == "FRXEURUSD" and (round(p_time / 300.0) % 3) != 0:
                     sv = "v7"
-                elif ctype == "vanilla" and sym_u == "R_25" and dur_m < 20:
+                elif ctype == "vanilla" and (sym_u in ("1HZ100V", "1HZ10V", "1HZ90V") or (sym_u == "R_25" and dur_m < 20)):
                     sv = "v7"
                 elif self._active_tracks() == ("v7",):
                     sv = "v7"
@@ -1599,6 +1625,10 @@ class TradingBot:
                     spec_tbl = _V7_MULT_SPECS if sv == "v7" else _V6_MULT_SPECS
                     if unrestricted and symbol.upper() not in spec_tbl:
                         continue
+                if book_type == "vanilla":
+                    van_allowed = _VANILLA_V7_ALLOWED if sv == "v7" else _VANILLA_V6_ALLOWED
+                    if unrestricted and symbol.upper() not in van_allowed:
+                        continue
                 if book_type == "rise_fall" and not unrestricted and (not self._rf_asset_allowed(sc) or rf_symbol_excluded(symbol)):
                     continue
                 if book_type == "rise_fall" and not unrestricted and not self._rf_session_allowed(sc):
@@ -1826,7 +1856,7 @@ class TradingBot:
             except DerivAPIError as exc:
                 if "Barriers available are" in str(exc):
                     b_choices = [x.strip().rstrip(".") for x in str(exc).split("are")[-1].split(",")]
-                    fallback_bar = b_choices[len(b_choices) // 2]
+                    fallback_bar = min(b_choices, key=lambda st: abs(float(st)))
                     return await self.client.buy_vanilla(
                         symbol=o.symbol, direction=o.direction, stake=o.stake,
                         duration=o.duration, duration_unit=o.duration_unit,

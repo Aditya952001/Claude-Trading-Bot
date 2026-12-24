@@ -121,7 +121,7 @@ def get_recent_logs(lines=45):
 from config import ALL_BOOK_TYPES, ALL_TRACKS, V6_ACTIVE_BOOKS, get_session_reset_epoch
 
 _BOOK_CATALOG = {
-    "vanilla": ("💎 Vanillas", "R_25 CALL / PUT"),
+    "vanilla": ("💎 Vanillas", "R_25 + 1HZ100V/10V/90V ($1)"),
     "multiplier": ("🟣 Multiplier", "FX, Crypto & Synthetic Indices ($1)"),
     "touch_notouch": ("📍 Touch / No Touch", "Retired"),
     "turbos": ("🚀 Turbos", "Retired"),
@@ -133,7 +133,7 @@ _BOOK_CATALOG = {
 _TRACK_BOOK_CATALOG = {
     "v6:vanilla": ("🟦 V6 Vanillas", "30m R_25 CALL / Strict PUT (06-12|18-24 IST)"),
     "v6:multiplier": ("🟦 V6 Multiplier", "9 Assets • FX/Crypto 15m & R_75 5m ($1)"),
-    "v7:vanilla": ("🟪 V7 Vanillas", "Dyn 3m (18-24) | 10m (00-06) | 30m (06-12)"),
+    "v7:vanilla": ("🟪 V7 Vanillas", "4 Assets • R_25 Dyn + 1HZ100V/10V/90V 10m Donch20"),
     "v7:multiplier": ("🟪 V7 Multiplier", "10 Assets • +R_50/R_10/1HZ10V & EUR 5m + 8h FX Cap"),
 }
 
@@ -1249,7 +1249,7 @@ except ImportError:
                         <span class='idle-icon'>⚡</span>
                         <div>
                             <b>No active open contracts right now.</b>
-                            <span class='sub-label'>Parallel 🟦 V6 + 🟪 V7 engines actively scanning {d.get('eligible_asset_count') or 13} markets on closed candles...</span>
+                            <span class='sub-label'>Parallel 🟦 V6 + 🟪 V7 engines actively scanning {d.get('eligible_asset_count') or 15} markets on closed candles...</span>
                         </div>
                     </div>
                 </div>
@@ -1311,7 +1311,7 @@ except ImportError:
                     """
             else:
                 empty_day_label = f"on {d['today_date']}" if d.get("is_past_day") else "yet today"
-                recent_rows = f"<tr><td colspan='10' style='text-align:center;padding:24px;color:#94a3b8;'>⚡ No trades recorded {empty_day_label}. Parallel 🟦 V6 + 🟪 V7 engines monitoring {d.get('eligible_asset_count') or 13} markets on closed candles...</td></tr>"
+                recent_rows = f"<tr><td colspan='10' style='text-align:center;padding:24px;color:#94a3b8;'>⚡ No trades recorded {empty_day_label}. Parallel 🟦 V6 + 🟪 V7 engines monitoring {d.get('eligible_asset_count') or 15} markets on closed candles...</td></tr>"
 
             # Mode & Track Button Highlights
             t_set = {x.strip().lower() for x in active_tracks.split(",") if x.strip()}
@@ -1325,7 +1325,7 @@ except ImportError:
             track_kpi_cards = ""
             for tr_k, tr_title, tr_sub, default_tab in (
                 ("v6", "🟦 V6 OLD BEST", "Baseline • 30m Van + 9 Mult ($1)", "v6:multiplier"),
-                ("v7", "🟪 V7 NEW CHAMPION", "Dyn 3m/10m/30m + 10 Mult ($1)", "v7:multiplier"),
+                ("v7", "🟪 V7 NEW CHAMPION", "4 Van (R_25+1HZ*) + 10 Mult ($1)", "v7:multiplier"),
             ):
                 tm = tracks_map.get(tr_k, {"trades": 0, "wins": 0, "losses": 0, "wr": 0.0, "pnl": 0.0, "vanilla_pnl": 0.0, "mult_pnl": 0.0})
                 tp = tm["pnl"]
@@ -2076,7 +2076,7 @@ except ImportError:
                             <div class="card-val {'val-green' if len(d['open_trades']) > 0 else 'val-neutral'}">{len(d['open_trades'])}</div>
                             <div class="card-sub">
                                 <span class="stat-badge bg-blue">V6: {open_v6} • V7: {open_v7}</span>
-                                <span>{d.get('eligible_asset_count') or 13} eligible assets</span>
+                                <span>{d.get('eligible_asset_count') or 15} eligible assets</span>
                             </div>
                         </div>
                         """}
@@ -2145,8 +2145,8 @@ except ImportError:
                             </div>
                             <div style="background: rgba(15, 23, 42, 0.6); padding: 12px; border-radius: 8px; border: 1px solid #1e293b;">
                                 <div style="color: #94a3b8; font-size: 11px; text-transform: uppercase;">💎 Vanillas Parallel</div>
-                                <div style="font-weight: 700; color: #38bdf8; font-family: 'JetBrains Mono'; margin-top: 2px;">V6 30m | V7 3m/10m/30m</div>
-                                <div style="color: #94a3b8; font-size: 11px; margin-top: 4px;">R_25 • 65/78/85% stepped trail</div>
+                                <div style="font-weight: 700; color: #38bdf8; font-family: 'JetBrains Mono'; margin-top: 2px;">V6 R_25 30m | V7 4-Asset Quartet</div>
+                                <div style="color: #94a3b8; font-size: 11px; margin-top: 4px;">R_25 + 1HZ100V/10V/90V • 65/78/85% trail</div>
                             </div>
                             <div style="background: rgba(15, 23, 42, 0.6); padding: 12px; border-radius: 8px; border: 1px solid #1e293b;">
                                 <div style="color: #94a3b8; font-size: 11px; text-transform: uppercase;">🟣 Multiplier Parallel</div>
