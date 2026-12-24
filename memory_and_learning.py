@@ -32,12 +32,16 @@ import threading
 import time
 from collections import defaultdict
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional, Sequence
 
 from config import LearningConfig, get_session_reset_epoch
 from strategy_engine import COMPONENTS, StrategyParams
 
 log = logging.getLogger("learning")
+_IST_TZ = timezone(timedelta(hours=5, minutes=30))
+PARALLEL_V7_START = datetime(2026, 12, 23, 12, 25, 0, tzinfo=_IST_TZ).timestamp()
+_V7_BTC_ADX18_END = datetime(2026, 12, 24, 12, 27, 0, tzinfo=_IST_TZ).timestamp()
 
 PARAM_BOUNDS = {
     "rsi_long_max": (58.0, 72.0),
@@ -252,8 +256,11 @@ class MemoryStore:
         """Reconciles closed transactions from Deriv profit table on startup.
         Ensures stats, trade counts, and daily PnL persist across server restarts."""
         inserted = 0
-        # Sort ascending by purchase_time so historical transactions are inserted chronologically
-        sorted_txs = sorted(transactions, key=lambda x: int(x.get("purchase_time", 0)))
+        # Sort ascending by (purchase_time, contract_id) so V6 precedes V7 in paired entries
+        sorted_txs = sorted(
+            transactions,
+            key=lambda x: (int(x.get("purchase_time", 0)), int(x.get("contract_id", 0))),
+        )
         with self._lock, self._db:
             for t in sorted_txs:
                 cid = t.get("contract_id")
@@ -300,16 +307,26 @@ class MemoryStore:
                 kv_row = self._db.execute("SELECT value FROM kv WHERE key=?", (f"cid_track:{cid}",)).fetchone()
                 if kv_row and kv_row["value"] in ("v6", "v7"):
                     sv = str(kv_row["value"])
-                else:
+                elif p_time >= PARALLEL_V7_START:
                     sym_u = sym.upper()
+                    ist_hr = datetime.fromtimestamp(p_time, tz=_IST_TZ).hour
                     if ctype == "multiplier" and sym_u in ("R_50", "R_10", "1HZ10V"):
+                        sv = "v7"
+                    elif ctype == "multiplier" and sym_u == "CRYETHUSD" and not ((6 <= ist_hr < 12) or (16 <= ist_hr < 22)):
+                        sv = "v7"
+                    elif ctype == "multiplier" and sym_u == "FRXEURUSD" and (round(p_time / 300.0) % 3) != 0:
                         sv = "v7"
                     elif ctype == "vanilla" and sym_u == "R_25":
                         eps = [int(p) for p in str(t.get("shortcode", "")).split("_") if p.isdigit() and len(p) == 10]
                         dur_m = round((eps[1] - eps[0]) / 60.0) if len(eps) >= 2 else 30
-                        sv = "v7" if dur_m < 20 else "v6"
+                        if dur_m < 20 or not ((6 <= ist_hr < 12) or (18 <= ist_hr < 24)):
+                            sv = "v7"
+                        else:
+                            sv = "v6"
                     else:
                         sv = "v6"
+                else:
+                    sv = "v6"
                 self._db.execute(
                     """
                     INSERT OR IGNORE INTO trades (
@@ -321,7 +338,75 @@ class MemoryStore:
                     (cid, sym, "synced", direction, p_time, s_time, buy, buy, pnl, ctype, sv)
                 )
                 inserted += 1
+            self._reconcile_parallel_versions()
         return inserted
+
+    def _reconcile_parallel_versions(self) -> None:
+        """Disambiguate V6 vs V7 rows in SQLite after container restarts & profit_table sync.
+        Respects explicit `cid_track:<cid>` KV pins; otherwise promotes the 2nd twin (<=25s)
+        to `v7` and applies track-specific window/setup signatures cleanly.
+        """
+        rows = self._db.execute(
+            """
+            SELECT t.id, t.contract_id, t.symbol, t.contract_type, t.direction,
+                   t.entry_time, t.strategy_version, k.value AS kv_sv
+            FROM trades t
+            LEFT JOIN kv k ON k.key = ('cid_track:' || t.contract_id)
+            WHERE t.entry_time >= ?
+            ORDER BY t.entry_time ASC, t.contract_id ASC
+            """,
+            (PARALLEL_V7_START,),
+        ).fetchall()
+        if not rows:
+            return
+        groups = defaultdict(list)
+        for r in rows:
+            groups[(str(r["contract_type"] or ""), str(r["symbol"] or ""), str(r["direction"] or ""))].append(r)
+
+        updates: List[tuple] = []
+        for (ct, sym, _dr), grp in groups.items():
+            sym_u = sym.upper()
+            n = len(grp)
+            in_twin = [False] * n
+            i = 0
+            while i < n:
+                j = i + 1
+                while j < n and abs(float(grp[j]["entry_time"] or 0) - float(grp[i]["entry_time"] or 0)) <= 25.0:
+                    j += 1
+                if j - i >= 2:
+                    for k_idx in range(i, j):
+                        in_twin[k_idx] = True
+                        r_k = grp[k_idx]
+                        if r_k["kv_sv"] in ("v6", "v7"):
+                            continue
+                        target = "v7" if (sym_u in ("R_50", "R_10", "1HZ10V") or k_idx > i) else "v6"
+                        if r_k["strategy_version"] != target:
+                            updates.append((target, int(r_k["id"])))
+                    i = j
+                    continue
+                i += 1
+
+            for idx, r in enumerate(grp):
+                if in_twin[idx] or r["kv_sv"] in ("v6", "v7"):
+                    continue
+                p_time = float(r["entry_time"] or 0.0)
+                ist_hr = datetime.fromtimestamp(p_time, tz=_IST_TZ).hour
+                target = None
+                if ct == "multiplier" and sym_u in ("R_50", "R_10", "1HZ10V"):
+                    target = "v7"
+                elif ct == "multiplier" and sym_u == "CRYETHUSD" and not ((6 <= ist_hr < 12) or (16 <= ist_hr < 22)):
+                    target = "v7"
+                elif ct == "multiplier" and sym_u == "FRXEURUSD" and (round(p_time / 300.0) % 3) != 0:
+                    target = "v7"
+                elif ct == "multiplier" and sym_u == "CRYBTCUSD" and p_time < _V7_BTC_ADX18_END:
+                    target = "v7"
+                elif ct == "vanilla" and sym_u == "R_25" and not ((6 <= ist_hr < 12) or (18 <= ist_hr < 24)):
+                    target = "v7"
+                if target and r["strategy_version"] != target:
+                    updates.append((target, int(r["id"])))
+
+        if updates:
+            self._db.executemany("UPDATE trades SET strategy_version=? WHERE id=?", updates)
 
     def recent_closed(self, limit: int) -> List[dict]:
         with self._lock:

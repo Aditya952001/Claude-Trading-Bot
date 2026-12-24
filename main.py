@@ -950,7 +950,11 @@ class TradingBot:
         # 2. Broker portfolio reconciliation (critical for cloud container restarts)
         if not broker_contracts:
             return
-        for c in broker_contracts:
+        sorted_contracts = sorted(
+            broker_contracts,
+            key=lambda c: (float(c.get("purchase_time", 0)), int(c.get("contract_id", 0))),
+        )
+        for c in sorted_contracts:
             cid = c.get("contract_id")
             if not cid or cid in known_cids:
                 continue

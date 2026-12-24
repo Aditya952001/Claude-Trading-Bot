@@ -565,6 +565,27 @@ def test_v3_async_e2e_and_dashboard():
             assert bot.store.get_day_stats(1)["total_trades"] >= 1
             assert bot.store.get_day_stats(0)["total_trades"] == 0, "Past-day sync must not count toward today's cap!"
 
+            # Verify sync_broker_transactions disambiguates V6 vs V7 twins, 06-12 30m Vanilla pairs, off-window ETH & solo pre-cutover BTC across separate batches
+            from memory_and_learning import MemoryStore
+            s_re = MemoryStore(os.path.join(td, "resync_test.sqlite3"))
+            ts_0935 = int(datetime(2026, 12, 24, 9, 35, 5, tzinfo=ist).timestamp())
+            ts_0300 = int(datetime(2026, 12, 24, 3, 0, 7, tzinfo=ist).timestamp())
+            ts_0245 = int(datetime(2026, 12, 24, 2, 45, 7, tzinfo=ist).timestamp())
+            ts_0340 = int(datetime(2026, 12, 24, 3, 40, 6, tzinfo=ist).timestamp())
+            # Insert higher-cid V7 twin in batch 1 and lower-cid V6 twin in batch 2 to prove batch-split safety!
+            s_re.sync_broker_transactions([
+                {"contract_id": 980002, "purchase_time": ts_0935 + 1, "sell_time": ts_0935 + 1700, "buy_price": 1.0, "sell_price": 1.38, "contract_type": "VANILLALONGPUT", "shortcode": f"VANILLALONGPUT_R_25_1.00_{ts_0935+1}_{ts_0935+1801}_S10P_0.4_0"},
+                {"contract_id": 980003, "purchase_time": ts_0300, "sell_time": ts_0300 + 2800, "buy_price": 1.0, "sell_price": 1.85, "contract_type": "MULTUP", "shortcode": "MULTUP_cryETHUSD_1.00_100"},
+                {"contract_id": 980004, "purchase_time": ts_0245, "sell_time": ts_0245 + 2900, "buy_price": 1.0, "sell_price": 0.09, "contract_type": "MULTDOWN", "shortcode": "MULTDOWN_cryBTCUSD_1.00_200"},
+                {"contract_id": 980006, "purchase_time": ts_0340 + 2, "sell_time": ts_0340 + 2000, "buy_price": 1.0, "sell_price": 0.13, "contract_type": "MULTUP", "shortcode": "MULTUP_cryBTCUSD_1.00_200"},
+            ])
+            s_re.sync_broker_transactions([
+                {"contract_id": 980001, "purchase_time": ts_0935, "sell_time": ts_0935 + 1700, "buy_price": 1.0, "sell_price": 1.45, "contract_type": "VANILLALONGPUT", "shortcode": f"VANILLALONGPUT_R_25_1.00_{ts_0935}_{ts_0935+1800}_S10P_0.4_0"},
+                {"contract_id": 980005, "purchase_time": ts_0340, "sell_time": ts_0340 + 2000, "buy_price": 1.0, "sell_price": 0.11, "contract_type": "MULTUP", "shortcode": "MULTUP_cryBTCUSD_1.00_200"},
+            ])
+            re_map = {r["contract_id"]: r["strategy_version"] for r in s_re._db.execute("SELECT contract_id, strategy_version FROM trades").fetchall()}
+            assert re_map == {980001: "v6", 980002: "v7", 980003: "v7", 980004: "v7", 980005: "v6", 980006: "v7"}, re_map
+
             # Verify _recover_open_trades cleanly adopts Vanilla (V7 3m vs V6 30m), restores bars_held age, and disambiguates V6/V7 duplicates
             async def mock_portfolio():
                 now_p = time.time()
