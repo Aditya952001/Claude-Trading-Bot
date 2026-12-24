@@ -184,10 +184,12 @@ def test_v3_strategy_gates():
     assert eng._evaluate_multiplier_v3(fx_ind, "R_50", "synthetic", strategy_version="v6") is None
     assert eng.last_reject.get("R_50") == "mult_v6_excluded"
 
-    # 2b-v7. V7 Multiplier gates: cryBTCUSD ADX>=18, cryETHUSD 24/7 pullback, R_50/R_10/1HZ10V allowed, R_75/frxUSDJPY excluded!
+    # 2b-v7. V7 Multiplier gates: cryBTCUSD ADX>=25, cryETHUSD 24/7 pullback, R_50/R_10/1HZ10V allowed, R_75/frxUSDJPY excluded!
     btc_v7 = btc_ind.copy()
-    btc_v7.loc[btc_v7.index[-1], "adx"] = 19.5
+    btc_v7.loc[btc_v7.index[-1], "adx"] = 23.5
     assert eng._evaluate_multiplier_v3(btc_v7, "cryBTCUSD", "crypto", strategy_version="v6") is None
+    assert eng._evaluate_multiplier_v3(btc_v7, "cryBTCUSD", "crypto", strategy_version="v7") is None
+    btc_v7.loc[btc_v7.index[-1], "adx"] = 26.0
     sig_btc_v7 = eng._evaluate_multiplier_v3(btc_v7, "cryBTCUSD", "crypto", strategy_version="v7")
     assert sig_btc_v7 is not None and "V7 EMA9x21" in sig_btc_v7.duration_reason
 
@@ -396,14 +398,27 @@ def test_v3_risk_sizing_and_exits():
         sc_hl, r_hl, _ = bot._evaluate_realtime_trade_ai(tr_hl, 1.45, now=now + 255)  # 45s left <= 60s, 91% of +1.59
         assert sc_hl and "DEEP-ITM LOCK" in r_hl, (sc_hl, r_hl)
 
-        # Vanilla V4 wide trailing: +$1.10 -> +$0.75 must NOT close early (cuts off <$1.60 runners),
-        # while +$1.80 -> +$1.15 MUST trigger VANILLA PEAK TRAIL (65% of $1.80 = $1.17 floor).
+        # Vanilla Option B stepped high-peak trailing:
+        # +$1.80 -> +$1.15 triggers 65% floor ($1.17); +$4.00 holds at +$3.25 & locks at +$3.10 (78% floor = $3.12);
+        # +$5.00 holds at +$4.35 & locks at +$4.25 (85% floor = $4.25).
         tr_vn = ActiveTradeTracker(contract_id=4, symbol="R_25", direction="long", stake=1.0, entry_price=3000.0, entry_time=now - 300, contract_type="vanilla", is_valid_to_sell=True, expiry_time=now + 600.0, bid_price=2.15)
         assert bot._evaluate_realtime_trade_ai(tr_vn, 1.10, now=now)[0] is False
         assert bot._evaluate_realtime_trade_ai(tr_vn, 0.75, now=now)[0] is False
         assert bot._evaluate_realtime_trade_ai(tr_vn, 1.80, now=now)[0] is False
         sc_vn, r_vn, _ = bot._evaluate_realtime_trade_ai(tr_vn, 1.15, now=now)
-        assert sc_vn and "VANILLA PEAK TRAIL" in r_vn, (sc_vn, r_vn)
+        assert sc_vn and "VANILLA PEAK TRAIL" in r_vn and "65%" in r_vn, (sc_vn, r_vn)
+
+        tr_vn4 = ActiveTradeTracker(contract_id=40, symbol="R_25", direction="long", stake=1.0, entry_price=3000.0, entry_time=now - 300, contract_type="vanilla", is_valid_to_sell=True, expiry_time=now + 600.0, bid_price=4.10)
+        assert bot._evaluate_realtime_trade_ai(tr_vn4, 4.00, now=now)[0] is False
+        assert bot._evaluate_realtime_trade_ai(tr_vn4, 3.25, now=now)[0] is False
+        sc_vn4, r_vn4, _ = bot._evaluate_realtime_trade_ai(tr_vn4, 3.10, now=now)
+        assert sc_vn4 and "78%" in r_vn4, (sc_vn4, r_vn4)
+
+        tr_vn5 = ActiveTradeTracker(contract_id=41, symbol="R_25", direction="long", stake=1.0, entry_price=3000.0, entry_time=now - 300, contract_type="vanilla", is_valid_to_sell=True, expiry_time=now + 600.0, bid_price=5.25)
+        assert bot._evaluate_realtime_trade_ai(tr_vn5, 5.00, now=now)[0] is False
+        assert bot._evaluate_realtime_trade_ai(tr_vn5, 4.35, now=now)[0] is False
+        sc_vn5, r_vn5, _ = bot._evaluate_realtime_trade_ai(tr_vn5, 4.25, now=now)
+        assert sc_vn5 and "85%" in r_vn5, (sc_vn5, r_vn5)
 
         # Proportional Vanilla Decay Shield for V7 3m (180s) expiry: 63s window (does NOT close at 100s left!)
         tr_vn3 = ActiveTradeTracker(contract_id=5, symbol="R_25", direction="long", stake=1.0, entry_price=3000.0, entry_time=now, contract_type="vanilla", is_valid_to_sell=True, expiry_time=now + 180.0, bid_price=1.80, peak_profit=1.00, strategy_version="v7")
@@ -550,13 +565,15 @@ def test_v3_async_e2e_and_dashboard():
             assert bot.store.get_day_stats(1)["total_trades"] >= 1
             assert bot.store.get_day_stats(0)["total_trades"] == 0, "Past-day sync must not count toward today's cap!"
 
-            # Verify _recover_open_trades cleanly adopts Vanilla (V7 3m vs V6 30m) & Multiplier shortcodes (V7 R_50)
+            # Verify _recover_open_trades cleanly adopts Vanilla (V7 3m vs V6 30m), restores bars_held age, and disambiguates V6/V7 duplicates
             async def mock_portfolio():
                 now_p = time.time()
                 return [
                     {"contract_id": 992001, "underlying_symbol": "R_25", "contract_type": "VANILLALONGPUT", "buy_price": 1.0, "purchase_time": now_p - 60, "expiry_time": now_p + 120, "shortcode": "VANILLALONGPUT_R_25_1.00_1798000804_1798000984_S10P_0.422882_0"},
                     {"contract_id": 992002, "underlying_symbol": "cryBTCUSD", "contract_type": "MULTUP", "buy_price": 1.0, "purchase_time": now_p - 4200, "shortcode": "MULTUP_cryBTCUSD_1.00_200_1798000000"},
                     {"contract_id": 992003, "underlying_symbol": "R_50", "contract_type": "MULTUP", "buy_price": 1.0, "purchase_time": now_p - 300, "shortcode": "MULTUP_R_50_1.00_100_1798000000"},
+                    {"contract_id": 992004, "underlying_symbol": "frxGBPUSD", "contract_type": "MULTDOWN", "buy_price": 1.0, "purchase_time": now_p - 29100, "shortcode": "MULTDOWN_frxGBPUSD_1.00_300_1798000000"},
+                    {"contract_id": 992005, "underlying_symbol": "frxGBPUSD", "contract_type": "MULTDOWN", "buy_price": 1.0, "purchase_time": now_p - 29000, "shortcode": "MULTDOWN_frxGBPUSD_1.00_300_1798000000"},
                 ]
             async def mock_poc_req(payload):
                 if payload.get("proposal_open_contract"):
@@ -569,6 +586,10 @@ def test_v3_async_e2e_and_dashboard():
             assert 992001 in adopted and adopted[992001]["direction"] == "short" and adopted[992001]["contract_type"] == "vanilla" and adopted[992001]["strategy_version"] == "v7"
             assert 992002 in adopted and adopted[992002]["direction"] == "long" and adopted[992002]["contract_type"] == "multiplier" and adopted[992002]["strategy_version"] == "v6"
             assert 992003 in adopted and adopted[992003]["strategy_version"] == "v7"
+            assert 992004 in adopted and adopted[992004]["strategy_version"] == "v6"
+            assert 992005 in adopted and adopted[992005]["strategy_version"] == "v7"
+            assert bot._active_trackers[992002].bars_held >= 13
+            assert bot._active_trackers[992004].bars_held >= 32  # restored >8h age cleanly!
 
         asyncio.run(run())
         bot.strategy.evaluate = orig_eval

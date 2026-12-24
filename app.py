@@ -2146,7 +2146,7 @@ except ImportError:
                             <div style="background: rgba(15, 23, 42, 0.6); padding: 12px; border-radius: 8px; border: 1px solid #1e293b;">
                                 <div style="color: #94a3b8; font-size: 11px; text-transform: uppercase;">💎 Vanillas Parallel</div>
                                 <div style="font-weight: 700; color: #38bdf8; font-family: 'JetBrains Mono'; margin-top: 2px;">V6 30m | V7 3m/10m/30m</div>
-                                <div style="color: #94a3b8; font-size: 11px; margin-top: 4px;">R_25 shared feed • 12-18 IST blocked</div>
+                                <div style="color: #94a3b8; font-size: 11px; margin-top: 4px;">R_25 • 65/78/85% stepped trail</div>
                             </div>
                             <div style="background: rgba(15, 23, 42, 0.6); padding: 12px; border-radius: 8px; border: 1px solid #1e293b;">
                                 <div style="color: #94a3b8; font-size: 11px; text-transform: uppercase;">🟣 Multiplier Parallel</div>

@@ -873,6 +873,8 @@ class TradingBot:
             if broker_contracts is not None else None
         )
 
+        from config import DEFAULT_SYMBOLS
+        default_sym_map = {s.symbol: s for s in DEFAULT_SYMBOLS}
         for t in self.store.open_trades():
             cid = t["contract_id"]
             en_t = float(t.get("entry_time") or 0.0)
@@ -893,6 +895,9 @@ class TradingBot:
                 log.info("Settling previously-open contract #%s (%s) missing from live broker portfolio: pnl=%+.2f",
                          cid, t.get("symbol"), pnl)
                 self.store.log_close_trade(contract_id=cid, exit_price=exit_price, pnl=pnl, exit_time=exit_ts)
+                self._active_trackers.pop(cid, None)
+                for _bk in self.risk_books.values():
+                    _bk.open_positions.pop(cid, None)
                 continue
 
             if live_broker_ids is None and ((ctype == "rise_fall" and (now_ts - en_t > 1200.0)) or (ctype == "multiplier" and (now_ts - en_t > 72000.0))):
@@ -904,6 +909,9 @@ class TradingBot:
                     pnl=0.0,
                     exit_time=en_t + 180.0,
                 )
+                self._active_trackers.pop(cid, None)
+                for _bk in self.risk_books.values():
+                    _bk.open_positions.pop(cid, None)
                 continue
 
             known_cids.add(cid)
@@ -923,6 +931,9 @@ class TradingBot:
                         "that symbol; both will be managed to close and no new entry "
                         "will open there until they settle.",
                         ctype, cid, t["symbol"])
+            sc_rec = self.symbols.get(t["symbol"]) or default_sym_map.get(t["symbol"])
+            gran_rec = max(60, int(sc_rec.granularity if sc_rec else 300))
+            init_bars = max(0, int((now_ts - float(en_t or now_ts)) // gran_rec)) if ctype == "multiplier" else 0
             self._active_trackers[cid] = ActiveTradeTracker(
                 contract_id=cid,
                 symbol=t["symbol"],
@@ -931,6 +942,7 @@ class TradingBot:
                 entry_price=t.get("entry_price", 0.0),
                 entry_time=t.get("entry_time", time.time()),
                 contract_type=ctype,
+                bars_held=init_bars,
                 strategy_version=sv,
                 book_key=book_k,
             )
@@ -938,8 +950,6 @@ class TradingBot:
         # 2. Broker portfolio reconciliation (critical for cloud container restarts)
         if not broker_contracts:
             return
-        from config import DEFAULT_SYMBOLS
-        default_sym_map = {s.symbol: s for s in DEFAULT_SYMBOLS}
         for c in broker_contracts:
             cid = c.get("contract_id")
             if not cid or cid in known_cids:
@@ -991,20 +1001,33 @@ class TradingBot:
             else:
                 sym_u = sym.upper()
                 dur_m = round((exp_time - p_time) / 60.0) if (exp_time > p_time > 0) else 30
+                p_ist_hr = datetime.fromtimestamp(p_time, tz=timezone(timedelta(hours=5, minutes=30))).hour
+                v6_holds_pair = any(
+                    tr.symbol == sym and tr.contract_type == ctype and tr.strategy_version == "v6"
+                    for tr in self._active_trackers.values()
+                )
                 if ctype == "multiplier" and sym_u in _V7_MULT_SPECS and sym_u not in _V6_MULT_SPECS:
+                    sv = "v7"
+                elif ctype == "multiplier" and sym_u == "CRYETHUSD" and not ((6 <= p_ist_hr < 12) or (16 <= p_ist_hr < 22)):
+                    sv = "v7"
+                elif ctype == "multiplier" and sym_u == "FRXEURUSD" and (round(p_time / 300.0) % 3) != 0:
                     sv = "v7"
                 elif ctype == "vanilla" and sym_u == "R_25" and dur_m < 20:
                     sv = "v7"
                 elif self._active_tracks() == ("v7",):
+                    sv = "v7"
+                elif v6_holds_pair and "v7" in self._active_tracks() and (ctype != "multiplier" or sym_u in _V7_MULT_SPECS):
                     sv = "v7"
                 else:
                     sv = "v6"
             if hasattr(self.store, "set_kv"):
                 self.store.set_kv(f"cid_track:{cid}", sv)
             book_k = self._book_key(ctype, sv)
+            gran_adopt = max(60, int(sc_obj.granularity if sc_obj else 300))
+            init_bars = max(0, int((now_ts - p_time) // gran_adopt)) if ctype == "multiplier" else 0
 
-            log.info("Adopting orphaned broker contract %s [%s] on %s (%s, %s, entry=%.4f)",
-                     cid, sv.upper(), sym, ctype, direction, entry_spot)
+            log.info("Adopting orphaned broker contract %s [%s] on %s (%s, %s, entry=%.4f, age_bars=%d)",
+                     cid, sv.upper(), sym, ctype, direction, entry_spot, init_bars)
 
             self._book_for(ctype, sv).open_positions[cid] = OpenPosition(
                 cid, sym, stake, stake, ctype
@@ -1017,6 +1040,7 @@ class TradingBot:
                 entry_price=entry_spot,
                 entry_time=p_time,
                 contract_type=ctype,
+                bars_held=init_bars,
                 expiry_time=exp_time,
                 strategy_version=sv,
                 book_key=book_k,
@@ -1467,11 +1491,13 @@ class TradingBot:
                     max_hold_bars = 96
                 else:
                     max_hold_bars = 16 if sc.granularity >= 3600 else (32 if sc.granularity >= 900 else 60)
-                if tracker.bars_held >= max_hold_bars and (use_v3_swing or profit < 0.150):
+                wall_bars = int(max(0.0, time.time() - float(tracker.entry_time or 0.0)) // max(60, sc.granularity)) if tracker.entry_time > 0 else 0
+                eff_bars = max(tracker.bars_held, wall_bars)
+                if eff_bars >= max_hold_bars and (use_v3_swing or profit < 0.150):
                     tracker.selling = True
-                    tracker.exit_reason = f"Horizon cap reached ({tracker.bars_held} bars, PnL ${profit:+.2f})"
+                    tracker.exit_reason = f"Horizon cap reached ({eff_bars} bars, PnL ${profit:+.2f})"
                     log.info("SWING HORIZON EXIT [%s #%s]: Held %d bars (PnL $%.2f) -> Closing cleanly!",
-                             symbol, cid, tracker.bars_held, profit)
+                             symbol, cid, eff_bars, profit)
                     try:
                         await self.client.sell_contract(cid)
                     except Exception as exc:
@@ -1972,12 +1998,18 @@ class TradingBot:
         peak = float(tracker.peak_profit or 0.0)
 
         if ct == "vanilla":
+            if peak >= 4.50 * stake:
+                lock_frac = 0.85
+            elif peak >= 3.50 * stake:
+                lock_frac = 0.78
+            else:
+                lock_frac = 0.65
             if peak >= 1.60 * stake:
-                floor = max(0.80 * stake, round(peak * 0.65, 2))
+                floor = max(0.80 * stake, round(peak * lock_frac, 2))
                 if current_profit <= floor:
                     return True, (
                         f"VANILLA PEAK TRAIL: Locked ${current_profit:+.2f} "
-                        f"(65% of peak ${peak:+.2f}, bid=${tracker.bid_price:.2f})"
+                        f"({int(round(lock_frac * 100))}% of peak ${peak:+.2f}, bid=${tracker.bid_price:.2f})"
                     ), "profit"
             total_dur = max(60.0, float(tracker.expiry_time - tracker.entry_time)) if tracker.expiry_time > tracker.entry_time else 1800.0
             decay_win = min(150.0, max(45.0, total_dur * 0.35))

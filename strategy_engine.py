@@ -417,7 +417,7 @@ _V6_MULT_SPECS: Dict[str, Tuple[str, float, str]] = {
     "R_75":      ("donchian20", 18.0, "06-24"),
 }
 _V7_MULT_SPECS: Dict[str, Tuple[str, float, str]] = {
-    "CRYBTCUSD": ("ema9x21",    18.0, "24h"),
+    "CRYBTCUSD": ("ema9x21",    25.0, "24h"),
     "CRYETHUSD": ("pullback",   22.0, "24h"),
     "R_50":      ("pullback",   22.0, "06-24"),
     "R_10":      ("ema9x21",    22.0, "24h"),
