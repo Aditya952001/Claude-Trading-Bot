@@ -430,14 +430,13 @@ _V7_MULT_SPECS: Dict[str, Tuple[str, float, str]] = {
 }
 _TURBOS_V3_ALLOWED = frozenset({"R_25", "R_50", "1HZ100V"})
 _VANILLA_V6_ALLOWED = frozenset({"R_25"})
-_VANILLA_V7_ALLOWED = frozenset({"R_25", "1HZ100V", "1HZ10V", "1HZ90V"})
+_VANILLA_V7_ALLOWED = frozenset({"R_25", "1HZ100V", "1HZ10V"})
 _VANILLA_V3_ALLOWED = _VANILLA_V6_ALLOWED
-# V7 Walk-Forward Verified Donchian20 Vanilla Quartet extensions beyond R_25:
+# V7 Walk-Forward Verified 30m Vanilla Trio:
 #   symbol -> (dur_min, adx_lo, adx_hi, min_atr_pctile, allowed_ist_hours_or_None)
 _V7_VANILLA_DONCHIAN_SPECS: Dict[str, Tuple[int, float, float, float, Optional[frozenset]]] = {
-    "1HZ100V": (10, 16.0, 24.0, 0.35, frozenset(list(range(6, 12)) + list(range(18, 24)))),
-    "1HZ10V":  (10, 0.0,  20.0, 0.00, frozenset(list(range(0, 6)) + list(range(18, 24)))),
-    "1HZ90V":  (10, 16.0, 28.0, 0.00, None),
+    "1HZ100V": (30, 16.0, 24.0, 0.35, frozenset(list(range(6, 12)) + list(range(18, 24)))),
+    "1HZ10V":  (30, 0.0,  20.0, 0.00, frozenset(list(range(0, 6)) + list(range(18, 24)))),
 }
 _HL_V3_ALLOWED = frozenset({"R_50"})
 _TNT_V3_ALLOWED = frozenset({"R_25", "1HZ10V"})
@@ -558,7 +557,7 @@ class StrategyEngine:
     def _evaluate_v7_donchian_vanilla(self, last: pd.Series, ts: pd.Timestamp, symbol: str,
                                       asset_class: str, sym_u: str, hr_ist: int,
                                       adx: float, atrp: float, et: float) -> Optional[Signal]:
-        """V7 Donchian20 + EMA50 Vanilla continuation for curated 1HZ100V, 1HZ10V, and 1HZ90V."""
+        """V7 Donchian20 + EMA50 30m Vanilla continuation for curated 1HZ100V and 1HZ10V."""
         dur, adx_lo, adx_hi, min_atrp, hrs_ok = _V7_VANILLA_DONCHIAN_SPECS[sym_u]
         if hrs_ok is not None and hr_ist not in hrs_ok:
             return self._rej(symbol, "vanilla_window")
@@ -611,21 +610,19 @@ class StrategyEngine:
             if sv == "v7" and sym_u in _V7_VANILLA_DONCHIAN_SPECS:
                 return self._evaluate_v7_donchian_vanilla(last, ts, symbol, asset_class, sym_u, hr_ist, adx, atrp, et)
             if sv == "v7":
-                # V7 Dynamic Expiry R_25 (14d 3-period OOS +$105.06): 3m@18-24, 10m@00-06, 30m@06-12; blocks 12-18
+                # V7 30m R_25 across 00-06, 06-12 & 18-24 IST (blocks 12-18 deadzone)
                 if 18 <= hr_ist < 24:
                     if not (16.0 <= adx < 24.0):
                         return self._rej(symbol, "vanilla_adx_band")
-                    v_dur = 3
                 elif 0 <= hr_ist < 6:
                     if not (16.0 <= adx < 28.0):
                         return self._rej(symbol, "vanilla_adx_band")
-                    v_dur = 10
                 elif 6 <= hr_ist < 12:
                     if not (16.0 <= adx < 24.0):
                         return self._rej(symbol, "vanilla_adx_band")
-                    v_dur = 30
                 else:
                     return self._rej(symbol, "vanilla_r25_window")
+                v_dur = 30
             else:
                 if adx < 16.0 or adx >= 24.0:
                     return self._rej(symbol, "vanilla_adx_band")
@@ -651,6 +648,16 @@ class StrategyEngine:
                 return self._rej(symbol, "vanilla_weak_candle")
             if v_dir == "short" and (adx >= 22.0 or body_ratio < 0.50):
                 return self._rej(symbol, "vanilla_put_strict")
+            if sv == "v7":
+                atr_v = float(last["atr"])
+                cl_v = float(last["close"])
+                if abs(cl_v - es) / atr_v > 1.80:
+                    return self._rej(symbol, "vanilla_chasing_ema")
+                if v_dir == "short" and len(df) >= 4:
+                    prev3 = df.iloc[-4:-1]
+                    rng3 = (float(prev3["high"].max()) - float(prev3["low"].min())) / atr_v
+                    if rng3 >= 2.2:
+                        return self._rej(symbol, "vanilla_put_no_pause")
             conf = min(0.95, 0.65 + (adx - 16.0) / 60.0)
             v_lbl = "CALL" if v_dir == "long" else "PUT"
             return self._make_option_signal(

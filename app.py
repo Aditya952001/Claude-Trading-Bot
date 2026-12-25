@@ -133,8 +133,8 @@ _BOOK_CATALOG = {
 _TRACK_BOOK_CATALOG = {
     "v6:vanilla": ("🟦 V6 Vanillas", "30m R_25 CALL / Strict PUT (06-12|18-24 IST)"),
     "v6:multiplier": ("🟦 V6 Multiplier", "9 Assets • FX/Crypto 15m & R_75 5m ($1)"),
-    "v7:vanilla": ("🟪 V7 Vanillas", "4 Assets • R_25 Dyn + 1HZ100V/10V/90V 10m Donch20"),
-    "v7:multiplier": ("🟪 V7 Multiplier", "10 Assets • +R_50/R_10/1HZ10V & EUR 5m + 8h FX Cap"),
+    "v7:vanilla": ("🟪 V7 Vanillas", "3 Assets (30m) • R_25 2-Stack + 1HZ100V/10V Donch20"),
+    "v7:multiplier": ("🟪 V7 Multiplier", "10 Assets • +R_50/R_10/1HZ10V & Sideways Cut"),
 }
 
 
@@ -1325,7 +1325,7 @@ except ImportError:
             track_kpi_cards = ""
             for tr_k, tr_title, tr_sub, default_tab in (
                 ("v6", "🟦 V6 OLD BEST", "Baseline • 30m Van + 9 Mult ($1)", "v6:multiplier"),
-                ("v7", "🟪 V7 NEW CHAMPION", "4 Van (R_25+1HZ*) + 10 Mult ($1)", "v7:multiplier"),
+                ("v7", "🟪 V7 NEW CHAMPION", "3 Van (30m + R_25 2x) + 10 Mult ($1)", "v7:multiplier"),
             ):
                 tm = tracks_map.get(tr_k, {"trades": 0, "wins": 0, "losses": 0, "wr": 0.0, "pnl": 0.0, "vanilla_pnl": 0.0, "mult_pnl": 0.0})
                 tp = tm["pnl"]
@@ -2145,8 +2145,8 @@ except ImportError:
                             </div>
                             <div style="background: rgba(15, 23, 42, 0.6); padding: 12px; border-radius: 8px; border: 1px solid #1e293b;">
                                 <div style="color: #94a3b8; font-size: 11px; text-transform: uppercase;">💎 Vanillas Parallel</div>
-                                <div style="font-weight: 700; color: #38bdf8; font-family: 'JetBrains Mono'; margin-top: 2px;">V6 R_25 30m | V7 4-Asset Quartet</div>
-                                <div style="color: #94a3b8; font-size: 11px; margin-top: 4px;">R_25 + 1HZ100V/10V/90V • 65/78/85% trail</div>
+                                <div style="font-weight: 700; color: #38bdf8; font-family: 'JetBrains Mono'; margin-top: 2px;">V6 R_25 30m | V7 30m Trio + 2x Stack</div>
+                                <div style="color: #94a3b8; font-size: 11px; margin-top: 4px;">R_25 2-Stack + 1HZ100V/10V 30m • Trend Trail</div>
                             </div>
                             <div style="background: rgba(15, 23, 42, 0.6); padding: 12px; border-radius: 8px; border: 1px solid #1e293b;">
                                 <div style="color: #94a3b8; font-size: 11px; text-transform: uppercase;">🟣 Multiplier Parallel</div>

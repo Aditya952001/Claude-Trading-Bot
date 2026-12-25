@@ -238,6 +238,7 @@ class TradingBot:
             )
         self._cfg_sym_map: Dict[str, SymbolConfig] = {s.symbol: s for s in cfg.symbols}
         self._closed_markets: set[str] = set()
+        self._verified_open_markets: set[str] = set()
         self._feed_backoff_until: Dict[str, float] = {}
         # Equity for sizing/limits must include the other book's open stakes,
         # while closed-market positions do not consume active open slots.
@@ -286,6 +287,7 @@ class TradingBot:
         self._in_flight_orders: set[tuple[str, str]] = set()
         self._pair_last_open: Dict[tuple[str, str], float] = {}
         self._pair_meta: Dict[tuple[str, str], dict] = {}
+        self._bar_ind_cache: Dict[str, tuple[float, dict]] = {}
         cap_keys = (
             [f"{t}:{b}" for t in self._tracks for b in ALL_BOOK_TYPES]
             if cfg.trade_mode is TradeMode.ARENA else list(ALL_BOOK_TYPES)
@@ -315,7 +317,38 @@ class TradingBot:
 
     def _mark_market_closed(self, symbol: str, backoff_sec: float = 1800.0) -> None:
         self._closed_markets.add(symbol)
+        self._verified_open_markets.discard(symbol)
         self._feed_backoff_until[symbol] = max(self._feed_backoff_until.get(symbol, 0.0), time.time() + backoff_sec)
+
+    def _live_trend_snapshot(self, symbol: str) -> Optional[dict]:
+        """Return cached latest-bar (close, ema_fast, ema_slow, adx) for runtime trade management."""
+        feed = self.feeds.get(symbol)
+        if not feed:
+            return None
+        df = feed.frame()
+        if df is None or len(df) < 60:
+            return None
+        try:
+            last_ts = float(df.index[-1].timestamp())
+        except Exception:
+            last_ts = float(len(df))
+        cached = self._bar_ind_cache.get(symbol)
+        if cached and cached[0] == last_ts:
+            return cached[1]
+        try:
+            ind = compute_indicators(df.tail(180), self.cfg.strategy)
+            row = ind.iloc[-1]
+            c = float(row["close"])
+            ef = float(row["ema_fast"])
+            es = float(row["ema_slow"])
+            adx = float(row["adx"])
+            if not all(map(math.isfinite, (c, ef, es, adx))):
+                return None
+            snap = {"close": c, "ema_fast": ef, "ema_slow": es, "adx": adx}
+            self._bar_ind_cache[symbol] = (last_ts, snap)
+            return snap
+        except Exception:
+            return None
 
     def _active_tracks(self) -> tuple[str, ...]:
         if self.cfg.trade_mode is TradeMode.ARENA:
@@ -605,13 +638,20 @@ class TradingBot:
     async def _validate_symbols(self, symbols_subset: Optional[list] = None) -> None:
         """Keep only symbols that are actively open today and supported under the selected trade_mode."""
         market_status = {}
-        try:
-            res = await self.client.request({"active_symbols": "brief"})
-            for s in res.get("active_symbols", []):
-                sym = s.get("underlying_symbol", s.get("symbol"))
-                market_status[sym] = s
-        except Exception as exc:
-            log.warning("Could not fetch active_symbols brief (%s); will check individually", exc)
+        for attempt in range(2):
+            try:
+                res = await self.client.request({"active_symbols": "brief"})
+                for s in res.get("active_symbols", []):
+                    sym = s.get("underlying_symbol", s.get("symbol"))
+                    market_status[sym] = s
+                if market_status:
+                    break
+            except Exception as exc:
+                if attempt == 0:
+                    await asyncio.sleep(0.5)
+                else:
+                    log.warning("Could not fetch active_symbols brief (%s); will verify individually", exc)
+        was_closed_before = set(self._closed_markets)
 
         mode = self.cfg.trade_mode
         active_books = set(self._active_books())
@@ -646,7 +686,8 @@ class TradingBot:
             if sc.symbol in market_status:
                 s_info = market_status[sc.symbol]
                 if s_info.get("exchange_is_open") == 0 or s_info.get("is_trading_suspended") == 1:
-                    self._closed_markets.add(sc.symbol)
+                    self._mark_market_closed(sc.symbol)
+                    self.symbols.pop(sc.symbol, None)
                     log.info("%s: market is closed or suspended; skipping", sc.symbol)
                     for ck in cap_targets:
                         self._arena_capabilities.setdefault(ck, {})[sc.symbol] = _cap_rec(
@@ -654,6 +695,10 @@ class TradingBot:
                         )
                     continue
                 self._closed_markets.discard(sc.symbol)
+                self._verified_open_markets.add(sc.symbol)
+            elif sc.symbol in was_closed_before:
+                self._mark_market_closed(sc.symbol)
+                continue
 
             try:
                 await asyncio.sleep(0.18)
@@ -754,11 +799,11 @@ class TradingBot:
                 else:
                     _set_cap("turbos", sc.symbol, sc.asset_class.value, False, "v3_excluded" if not sc.supports_turbos else "unsupported")
 
-                # 4. Vanilla (V6: R_25 30m | V7 Quartet: R_25 Dyn 3m/10m/30m + 1HZ100V/1HZ10V/1HZ90V 10m Donch20)
+                # 4. Vanilla (V6: R_25 30m | V7 Trio 30m: R_25 2-Stack + 1HZ100V/1HZ10V Donch20)
                 vn_contracts = [c for c in avail if c.get("contract_category") == "vanilla"]
                 has_vanilla = False
                 v_bar_label = "+0.00"
-                v_probe_dur = 30 if sym_u == "R_25" else 10
+                v_probe_dur = 30 if sym_u in ("R_25", "1HZ100V", "1HZ10V") else 10
                 if vn_contracts and sc.supports_vanilla and "vanilla" in active_books:
                     try:
                         bar_str = "+0.00"
@@ -796,10 +841,9 @@ class TradingBot:
                 if has_vanilla:
                     if mode is TradeMode.ARENA:
                         _v7_van_lbl = {
-                            "R_25": f"Dyn 3m/10m/30m ({v_bar_label})",
-                            "1HZ100V": f"10m Donch20 (06-12|18-24 • {v_bar_label})",
-                            "1HZ10V": f"10m Donch20 (00-06|18-24 • {v_bar_label})",
-                            "1HZ90V": f"10m Donch20 (24/7 ADX16-28 • {v_bar_label})",
+                            "R_25": f"30m CALL/Calm-PUT + 2-Stack ({v_bar_label})",
+                            "1HZ100V": f"30m Donch20 (06-12|18-24 • {v_bar_label})",
+                            "1HZ10V": f"30m Donch20 (00-06|18-24 • {v_bar_label})",
                         }
                         for t in active_tracks:
                             van_allow = _VANILLA_V7_ALLOWED if t == "v7" else _VANILLA_V6_ALLOWED
@@ -884,12 +928,19 @@ class TradingBot:
 
             except Exception as exc:
                 if isinstance(exc, DerivAPIError) and (exc.code == "MarketIsClosed" or "closed" in exc.message.lower()):
-                    self._closed_markets.add(sc.symbol)
+                    self._mark_market_closed(sc.symbol)
+                    self.symbols.pop(sc.symbol, None)
                     log.info("%s: market is closed (%s); skipping", sc.symbol, exc.message)
                     for ck in cap_targets:
                         self._arena_capabilities.setdefault(ck, {})[sc.symbol] = _cap_rec(
                             sc.symbol, sc.asset_class.value, False, "market_closed"
                         )
+                elif sc.symbol in was_closed_before or (
+                    not market_status and sc.asset_class in (AssetClass.FOREX, AssetClass.COMMODITIES)
+                ):
+                    self._mark_market_closed(sc.symbol)
+                    self.symbols.pop(sc.symbol, None)
+                    log.info("%s: cannot confirm market open (%s); keeping closed", sc.symbol, exc)
                 else:
                     log.info("%s: contracts_for notice (%s); using config capabilities", sc.symbol, exc)
                     self.symbols[sc.symbol] = sc
@@ -1082,7 +1133,7 @@ class TradingBot:
                      cid, sv.upper(), sym, ctype, direction, entry_spot, init_bars)
 
             self._book_for(ctype, sv).open_positions[cid] = OpenPosition(
-                cid, sym, stake, stake, ctype
+                cid, sym, stake, stake, ctype, direction=direction, opened_at=p_time
             )
             self._active_trackers[cid] = ActiveTradeTracker(
                 contract_id=cid,
@@ -1322,8 +1373,7 @@ class TradingBot:
                                  sym, wait_sec, attempt + 1)
                         await asyncio.sleep(wait_sec)
                         continue
-                    rate_limited_out = True
-                    log.warning("%s: subscription throttled (%s); keeping symbol and deferring to 60s watchdog", sym, exc.code)
+                    rate_limited_out = exc.code
                     break
                 if isinstance(exc, DerivAPIError) and (exc.code == "MarketIsClosed" or "closed" in exc.message.lower()):
                     self._mark_market_closed(sym)
@@ -1332,11 +1382,19 @@ class TradingBot:
                     log.warning("%s: subscribe_candles failed (%s); skipping for now", sym, exc)
                 break
         if not subscribed:
-            if rate_limited_out:
+            unverified_fx_holiday = (
+                sc.asset_class in (AssetClass.FOREX, AssetClass.COMMODITIES)
+                and sym not in self._verified_open_markets
+            )
+            if rate_limited_out and sym not in self._closed_markets and not unverified_fx_holiday:
+                log.warning("%s: subscription throttled (%s); keeping symbol and deferring to 60s watchdog", sym, rate_limited_out)
                 feed.last_ohlc_ts = 0.0
                 self.feeds[sym] = feed
                 return True
+            if rate_limited_out:
+                log.warning("%s: throttled (%s) while market unverified/closed; skipping for now", sym, rate_limited_out)
             self.symbols.pop(sym, None)
+            self.feeds.pop(sym, None)
             return False
         return True
 
@@ -1664,16 +1722,23 @@ class TradingBot:
                 if not self._leg_enabled(book_type, symbol):
                     continue
                 book_key = self._book_key(book_type, sv)
-                if any(
-                    t.symbol == symbol and t.contract_type == book_type
+                same_open = [
+                    t for t in self._active_trackers.values()
+                    if t.symbol == symbol and t.contract_type == book_type
                     and t.strategy_version == sv and not t.selling
-                    for t in self._active_trackers.values()
-                ):
-                    continue
+                ]
+                is_v7_r25_stack = (sv == "v7" and book_type == "vanilla" and symbol.upper() == "R_25")
+                if same_open:
+                    if not is_v7_r25_stack or len(same_open) >= 2:
+                        continue
+                    latest_entry_ts = max(float(t.entry_time or 0.0) for t in same_open)
+                    if (time.time() - latest_entry_ts) < 300.0:
+                        continue
                 if (book_key, symbol) in self._in_flight_orders:
                     continue
-                if unrestricted and (time.time() - self._pair_last_open.get((book_key, symbol), 0.0)) < 180.0:
-                    continue
+                if unrestricted and not (sv == "v7" and book_type == "vanilla"):
+                    if (time.time() - self._pair_last_open.get((book_key, symbol), 0.0)) < 180.0:
+                        continue
 
                 b_sig = self.strategy.evaluate(
                     symbol, sc.asset_class.value, feed.frame(), params,
@@ -1681,6 +1746,8 @@ class TradingBot:
                     strategy_version=sv,
                 )
                 if b_sig is None:
+                    continue
+                if is_v7_r25_stack and same_open and any(t.direction != b_sig.direction for t in same_open):
                     continue
 
                 if balance is None:
@@ -1793,7 +1860,10 @@ class TradingBot:
                 if o.contract_type not in ("multiplier", "accumulator") and getattr(o, "duration", 0):
                     mult_s = 60.0 if getattr(o, "duration_unit", "m") == "m" else (1.0 if getattr(o, "duration_unit", "m") == "s" else 2.0)
                     est_expiry = time.time() + float(o.duration) * mult_s
-                self._book_for(o.contract_type, sv).register_open(cid, o.symbol, o.risk_amount, o.stake, contract_type=o.contract_type)
+                self._book_for(o.contract_type, sv).register_open(
+                    cid, o.symbol, o.risk_amount, o.stake,
+                    contract_type=o.contract_type, direction=o.direction, opened_at=time.time(),
+                )
                 self._active_trackers[cid] = ActiveTradeTracker(
                     contract_id=cid, symbol=o.symbol, direction=o.direction,
                     stake=o.stake, entry_price=entry_spot, entry_time=time.time(),
@@ -2074,17 +2144,32 @@ class TradingBot:
         peak = float(tracker.peak_profit or 0.0)
 
         if ct == "vanilla":
+            sv_tr = str(getattr(tracker, "strategy_version", "") or "").lower()
+            trend_relaxed = False
             if peak >= 4.50 * stake:
                 lock_frac = 0.85
             elif peak >= 3.50 * stake:
                 lock_frac = 0.78
             else:
                 lock_frac = 0.65
+                if sv_tr == "v7" and time_left >= 480.0:
+                    snap = self._live_trend_snapshot(tracker.symbol)
+                    if snap:
+                        trend_intact = (
+                            (snap["close"] > snap["ema_fast"] > snap["ema_slow"])
+                            if tracker.direction == "long"
+                            else (snap["close"] < snap["ema_fast"] < snap["ema_slow"])
+                        )
+                        if trend_intact:
+                            lock_frac = 0.45
+                            trend_relaxed = True
             if peak >= 1.60 * stake:
-                floor = max(0.80 * stake, round(peak * lock_frac, 2))
+                min_floor = 0.50 * stake if trend_relaxed else 0.80 * stake
+                floor = max(min_floor, round(peak * lock_frac, 2))
                 if current_profit <= floor:
+                    trail_lbl = "VANILLA TREND TRAIL" if trend_relaxed else "VANILLA PEAK TRAIL"
                     return True, (
-                        f"VANILLA PEAK TRAIL: Locked ${current_profit:+.2f} "
+                        f"{trail_lbl}: Locked ${current_profit:+.2f} "
                         f"({int(round(lock_frac * 100))}% of peak ${peak:+.2f}, bid=${tracker.bid_price:.2f})"
                     ), "profit"
             total_dur = max(60.0, float(tracker.expiry_time - tracker.entry_time)) if tracker.expiry_time > tracker.entry_time else 1800.0
@@ -2160,6 +2245,37 @@ class TradingBot:
                 if current_profit <= floor:
                     return True, (f"V3 SWING TRAIL LOCK: Secured ${current_profit:+.2f} "
                                   f"(Floor ${floor:.2f} = {lock_frac*100:.0f}% of peak ${tracker.peak_profit:+.2f})"), "profit"
+            # V7 Sideways Rescue Exit: trim stuck negative Multipliers only when
+            # held 45-60m without reaching +$0.25 and live trend/ADX has broken.
+            if str(getattr(tracker, "strategy_version", "") or "").lower() == "v7":
+                _v7_sw_specs = {
+                    "R_10":      (45 * 60, -0.20, 0.25),
+                    "1HZ10V":    (45 * 60, -0.20, 0.25),
+                    "R_50":      (60 * 60, -0.25, 0.25),
+                    "CRYETHUSD": (60 * 60, -0.25, 0.25),
+                }
+                sw = _v7_sw_specs.get(tracker.symbol.upper())
+                if sw:
+                    min_sec, max_pnl_f, max_peak_f = sw
+                    if (
+                        elapsed_sec >= min_sec
+                        and tracker.peak_profit < max_peak_f * stake
+                        and current_profit <= max_pnl_f * stake
+                    ):
+                        snap = self._live_trend_snapshot(tracker.symbol)
+                        if snap:
+                            ema_flipped = (
+                                (snap["ema_fast"] < snap["ema_slow"])
+                                if tracker.direction == "long"
+                                else (snap["ema_fast"] > snap["ema_slow"])
+                            )
+                            weak_adx = snap["adx"] < 17.5
+                            if ema_flipped or weak_adx:
+                                why = "ADX<17.5" if weak_adx else "EMA flipped"
+                                return True, (
+                                    f"V7 SIDEWAYS RESCUE: Cut stalled loser at ${current_profit:+.2f} "
+                                    f"after {int(elapsed_sec // 60)}m (peak ${tracker.peak_profit:+.2f}, {why})"
+                                ), "loss"
             return False, "", ""
 
         # -------------------------------------------------------------

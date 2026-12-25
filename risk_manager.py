@@ -107,6 +107,8 @@ class OpenPosition:
     risk_amount: float
     stake: float
     contract_type: str = "multiplier"
+    direction: str = ""
+    opened_at: float = 0.0
 
 
 class RiskManager:
@@ -219,8 +221,13 @@ class RiskManager:
             log.info("New risk day %s, start equity %.2f | Symbol cooldowns reset", today, self.day_start_equity)
             self._save()
 
-    def register_open(self, contract_id: int, symbol: str, risk_amount: float, stake: float, contract_type: str = "multiplier") -> None:
-        self.open_positions[contract_id] = OpenPosition(contract_id, symbol, risk_amount, stake, contract_type)
+    def register_open(self, contract_id: int, symbol: str, risk_amount: float, stake: float,
+                      contract_type: str = "multiplier", direction: str = "",
+                      opened_at: Optional[float] = None) -> None:
+        self.open_positions[contract_id] = OpenPosition(
+            contract_id, symbol, risk_amount, stake, contract_type,
+            direction, float(opened_at if opened_at is not None else self.clock()),
+        )
         self.trades_today += 1
         self._save()
 
@@ -614,8 +621,26 @@ class RiskManager:
         if not self.unbounded_demo and len(self._slot_open_positions()) >= self.max_positions:
             veto.append("max open positions reached")
         ctype = getattr(intent, "contract_type", "multiplier")
-        if any(p.symbol == intent.symbol and getattr(p, "contract_type", "multiplier") == ctype for p in self.open_positions.values()):
-            veto.append(f"{ctype} position already open on symbol")
+        same_sym_open = [
+            p for p in self.open_positions.values()
+            if p.symbol == intent.symbol and getattr(p, "contract_type", "multiplier") == ctype
+        ]
+        allow_v7_stack = (
+            self._strategy_version() == "v7"
+            and ctype == "vanilla"
+            and intent.symbol.upper() == "R_25"
+        )
+        if same_sym_open:
+            if allow_v7_stack and len(same_sym_open) < 2:
+                if any(p.direction and p.direction != intent.direction for p in same_sym_open):
+                    veto.append(f"V7 {intent.symbol} stack requires same direction")
+                else:
+                    latest_open = max((float(getattr(p, "opened_at", 0.0) or 0.0) for p in same_sym_open), default=0.0)
+                    if latest_open > 0 and (now - latest_open) < 300.0:
+                        wait_s = int(max(1, 300.0 - (now - latest_open)))
+                        veto.append(f"V7 {intent.symbol} stack spacing ({wait_s}s left of 5m gap)")
+            else:
+                veto.append(f"{ctype} position already open on symbol")
         cooldown = 0 if (self.unbounded_demo or ctype != "multiplier") else (self.cfg.symbol_cooldown_bars * intent.granularity)
         if cooldown > 0 and now - self.last_close_ts.get(intent.symbol, 0) < cooldown:
             veto.append("symbol cooldown after last close")

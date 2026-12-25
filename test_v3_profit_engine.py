@@ -71,14 +71,14 @@ def _make_bot(tmp_db: str) -> TradingBot:
 
 
 def test_v3_config_and_universe():
-    print("\n--- Test 1: Parallel V6 + V7 Universe (15 Assets), Tracks, Books & Guards ---")
+    print("\n--- Test 1: Parallel V6 + V7 Universe (14 Assets), Tracks, Books & Guards ---")
     syms = {s.symbol: s for s in DEFAULT_SYMBOLS}
     expected = {
         "cryBTCUSD", "cryETHUSD", "frxXAUUSD", "frxEURUSD", "frxGBPUSD", "frxUSDCHF", "frxUSDJPY", "frxAUDUSD",
-        "R_25", "1HZ100V", "1HZ90V", "R_75", "R_50", "R_10", "1HZ10V",
+        "R_25", "1HZ100V", "R_75", "R_50", "R_10", "1HZ10V",
     }
     assert set(syms.keys()) == expected, f"Unexpected symbols: {set(syms.keys())}"
-    for bad in ("BOOM1000", "BOOM900", "CRASH1000", "CRASH900", "JD25", "JD50", "JD100", "1HZ75V", "stpRNG"):
+    for bad in ("BOOM1000", "BOOM900", "CRASH1000", "CRASH900", "JD25", "JD50", "JD100", "1HZ75V", "1HZ90V", "stpRNG"):
         assert bad not in syms, f"Eliminated bleeder/retired {bad} still in DEFAULT_SYMBOLS!"
     assert syms["cryBTCUSD"].granularity == 300 and syms["cryBTCUSD"].multiplier == 200
     assert syms["cryETHUSD"].granularity == 900 and syms["cryETHUSD"].multiplier == 100
@@ -88,7 +88,6 @@ def test_v3_config_and_universe():
     assert syms["frxAUDUSD"].granularity == 900 and syms["frxAUDUSD"].multiplier == 300 and syms["frxAUDUSD"].supports_multiplier
     assert syms["R_25"].supports_vanilla and not syms["R_25"].supports_touch_notouch and not syms["R_25"].supports_turbos
     assert syms["1HZ100V"].supports_vanilla and syms["1HZ100V"].granularity == 60 and not syms["1HZ100V"].supports_multiplier
-    assert syms["1HZ90V"].supports_vanilla and syms["1HZ90V"].granularity == 300 and not syms["1HZ90V"].supports_multiplier
     assert syms["R_75"].supports_multiplier and syms["R_75"].multiplier == 50 and not syms["R_75"].supports_accumulator
     assert syms["R_50"].supports_multiplier and syms["R_50"].granularity == 300 and syms["R_50"].multiplier == 80
     assert syms["R_10"].supports_multiplier and syms["R_10"].granularity == 300 and syms["R_10"].multiplier == 400
@@ -125,9 +124,9 @@ def test_v3_config_and_universe():
     assert RiskConfig().mult_tp_stake_frac == 2.50
     assert RiskConfig().mult_trail_arm_frac == 0.85
     assert RiskConfig().mult_trail_lock_frac == 0.65
-    assert PROFIT_PROFILE_V3_VERSION == "profit_profile_v7_vanilla4_20261224"
+    assert PROFIT_PROFILE_V3_VERSION == "profit_profile_v7_trio30m_20261225"
     assert SESSION_RESET_EPOCH >= 1797998100.0
-    print("✓ Test 1 passed: Parallel V6+V7 15-asset portfolio verified!")
+    print("✓ Test 1 passed: Parallel V6+V7 14-asset portfolio verified!")
 
 
 def test_v3_strategy_gates():
@@ -254,8 +253,8 @@ def test_v3_strategy_gates():
     # CALL requires body>=0.40; PUT requires adx<22 & body>=0.50!
     tb_raw = _make_ohlc(220, freq="1min", drift=0.0005, base=3000.0)
     tb_ind = compute_indicators(tb_raw, eng.cfg)
-    tb_ind.loc[tb_ind.index[-1], ["adx", "atr_pctile", "atr", "ema_fast", "ema_slow", "ema_trend", "rsi", "ext_trend_z", "body_ratio"]] = [
-        20.5, 0.40, 2.0, 3020.0, 3010.0, 3000.0, 56.0, 0.60, 0.55
+    tb_ind.loc[tb_ind.index[-1], ["close", "adx", "atr_pctile", "atr", "ema_fast", "ema_slow", "ema_trend", "rsi", "ext_trend_z", "body_ratio"]] = [
+        3012.0, 20.5, 0.40, 2.0, 3020.0, 3010.0, 3000.0, 56.0, 0.60, 0.55
     ]
     tb_ind.index = pd.DatetimeIndex(list(tb_ind.index[:-1]) + [pd.Timestamp("2026-12-16 14:00", tz="UTC")])  # 19:30 IST allowed
     # Parity check: works even when unrestricted=False (Pre-Live / Live parity!)
@@ -268,19 +267,31 @@ def test_v3_strategy_gates():
     assert eng._evaluate_trend_option(van_weak, "R_25", "synthetic", "vanilla", 18.0, False) is None
     assert eng.last_reject.get("R_25") == "vanilla_weak_candle"
 
-    # PUT strict gate: adx=20.5, body=0.55 PASSES; adx=22.5 or body=0.45 REJECTED!
+    # PUT strict gate: adx=20.5, body=0.55, tight prev3 pause (<2.2 ATR) & close near EMA21 PASSES
     tb_put = tb_ind.copy()
-    tb_put.loc[tb_put.index[-1], ["ema_fast", "ema_slow", "ema_trend", "rsi", "ext_trend_z", "adx", "body_ratio"]] = [
-        2980.0, 2990.0, 3000.0, 44.0, -0.60, 20.5, 0.55
+    tb_put.loc[tb_put.index[-4:-1], "high"] = 2991.0
+    tb_put.loc[tb_put.index[-4:-1], "low"] = 2989.0
+    tb_put.loc[tb_put.index[-1], ["close", "ema_fast", "ema_slow", "ema_trend", "rsi", "ext_trend_z", "adx", "body_ratio"]] = [
+        2988.0, 2980.0, 2990.0, 3000.0, 44.0, -0.60, 20.5, 0.55
     ]
     sig_vn_p = eng._evaluate_trend_option(tb_put, "R_25", "synthetic", "vanilla", 18.0, False)
     assert sig_vn_p is not None and sig_vn_p.duration == 30 and sig_vn_p.direction == "short"
+    assert eng._evaluate_trend_option(tb_put, "R_25", "synthetic", "vanilla", 18.0, True, strategy_version="v7").duration == 30
+    tb_put_noisy = tb_put.copy()
+    tb_put_noisy.loc[tb_put_noisy.index[-3], "high"] = 3000.0
+    tb_put_noisy.loc[tb_put_noisy.index[-3], "low"] = 2980.0
+    assert eng._evaluate_trend_option(tb_put_noisy, "R_25", "synthetic", "vanilla", 18.0, True, strategy_version="v7") is None
+    assert eng.last_reject.get("R_25") == "vanilla_put_no_pause"
+    tb_chase = tb_ind.copy()
+    tb_chase.loc[tb_chase.index[-1], "close"] = 3020.0
+    assert eng._evaluate_trend_option(tb_chase, "R_25", "synthetic", "vanilla", 18.0, True, strategy_version="v7") is None
+    assert eng.last_reject.get("R_25") == "vanilla_chasing_ema"
     tb_put_hi_adx = tb_put.copy()
     tb_put_hi_adx.loc[tb_put_hi_adx.index[-1], "adx"] = 22.8
     assert eng._evaluate_trend_option(tb_put_hi_adx, "R_25", "synthetic", "vanilla", 18.0, False) is None
     assert eng.last_reject.get("R_25") == "vanilla_put_strict"
 
-    # Non-R_25 rejected; 15:00 IST (09:30 UTC) chop rejected; V6 02:00 IST rejected while V7 uses 10m (ADX<28)!
+    # Non-R_25 rejected; 15:00 IST (09:30 UTC) chop rejected; V6 02:00 IST rejected while V7 uses 30m (ADX<28)!
     assert eng._evaluate_trend_option(tb_ind, "R_10", "synthetic", "vanilla", 18.0, True) is None
     van_15 = tb_ind.copy()
     van_15.index = pd.DatetimeIndex(list(tb_ind.index[:-1]) + [pd.Timestamp("2026-12-16 09:30", tz="UTC")])  # 15:00 IST
@@ -288,21 +299,21 @@ def test_v3_strategy_gates():
     assert eng._evaluate_trend_option(van_15, "R_25", "synthetic", "vanilla", 18.0, True, strategy_version="v7") is None
     assert eng.last_reject.get("R_25") == "vanilla_r25_window"
 
-    # V7 Dynamic Vanillas: 19:30 IST -> 3m; 02:00 IST (20:30 UTC prev) ADX 25.5 -> 10m; 08:30 IST -> 30m
-    sig_vn7_3m = eng._evaluate_trend_option(tb_ind, "R_25", "synthetic", "vanilla", 18.0, True, strategy_version="v7")
-    assert sig_vn7_3m is not None and sig_vn7_3m.duration == 3
+    # V7 30m R_25 across 19:30 IST, 02:00 IST (ADX 25.5), and 08:30 IST
+    sig_vn7_eve = eng._evaluate_trend_option(tb_ind, "R_25", "synthetic", "vanilla", 18.0, True, strategy_version="v7")
+    assert sig_vn7_eve is not None and sig_vn7_eve.duration == 30
     van_night = tb_ind.copy()
     van_night.index = pd.DatetimeIndex(list(tb_ind.index[:-1]) + [pd.Timestamp("2026-12-16 20:30", tz="UTC")])  # 02:00 IST
     van_night.loc[van_night.index[-1], "adx"] = 25.5
     assert eng._evaluate_trend_option(van_night, "R_25", "synthetic", "vanilla", 18.0, True, strategy_version="v6") is None
-    sig_vn7_10m = eng._evaluate_trend_option(van_night, "R_25", "synthetic", "vanilla", 18.0, True, strategy_version="v7")
-    assert sig_vn7_10m is not None and sig_vn7_10m.duration == 10
+    sig_vn7_night = eng._evaluate_trend_option(van_night, "R_25", "synthetic", "vanilla", 18.0, True, strategy_version="v7")
+    assert sig_vn7_night is not None and sig_vn7_night.duration == 30
     van_morn = tb_ind.copy()
     van_morn.index = pd.DatetimeIndex(list(tb_ind.index[:-1]) + [pd.Timestamp("2026-12-16 03:00", tz="UTC")])  # 08:30 IST
     sig_vn7_30m = eng._evaluate_trend_option(van_morn, "R_25", "synthetic", "vanilla", 18.0, True, strategy_version="v7")
     assert sig_vn7_30m is not None and sig_vn7_30m.duration == 30
 
-    # V7 Option B 4-Asset Quartet extensions: 1HZ100V, 1HZ10V, 1HZ90V (10m Donchian20; blocked on V6!)
+    # V7 30m Donchian20 extensions: 1HZ100V & 1HZ10V at 30m (blocked on V6!); 1HZ90V retired from both!
     dc20_van = tb_ind.copy()
     dc20_van.loc[dc20_van.index[-1], ["close", "dc20_hi", "ema_trend", "rsi", "adx", "atr_pctile"]] = [
         2500.0, 2490.0, 2470.0, 62.0, 20.5, 0.48
@@ -310,7 +321,7 @@ def test_v3_strategy_gates():
     assert eng._evaluate_trend_option(dc20_van, "1HZ100V", "synthetic", "vanilla", 18.0, True, strategy_version="v6") is None
     assert eng.last_reject.get("1HZ100V") == "vanilla_v6_excluded"
     sig_100v = eng._evaluate_trend_option(dc20_van, "1HZ100V", "synthetic", "vanilla", 18.0, True, strategy_version="v7")
-    assert sig_100v is not None and sig_100v.duration == 10 and sig_100v.direction == "long"
+    assert sig_100v is not None and sig_100v.duration == 30 and sig_100v.direction == "long"
     # 1HZ100V rejects 15:00 IST, ADX>=24, or ATR<0.35
     dc_15 = dc20_van.copy()
     dc_15.index = pd.DatetimeIndex(list(dc20_van.index[:-1]) + [pd.Timestamp("2026-12-16 09:30", tz="UTC")])
@@ -319,22 +330,20 @@ def test_v3_strategy_gates():
     dc_lo_atr.loc[dc_lo_atr.index[-1], "atr_pctile"] = 0.25
     assert eng._evaluate_trend_option(dc_lo_atr, "1HZ100V", "synthetic", "vanilla", 18.0, True, strategy_version="v7") is None
 
-    # 1HZ10V: 00-06 | 18-24 IST & ADX<20; rejected on V6 & rejected in 08:30 IST
+    # 1HZ10V: 30m in 00-06 | 18-24 IST & ADX<20; rejected on V6 & rejected in 08:30 IST
     dc_10v = dc20_van.copy()
     dc_10v.loc[dc_10v.index[-1], "adx"] = 18.0
     assert eng._evaluate_trend_option(dc_10v, "1HZ10V", "synthetic", "vanilla", 18.0, True, strategy_version="v6") is None
-    assert eng._evaluate_trend_option(dc_10v, "1HZ10V", "synthetic", "vanilla", 18.0, True, strategy_version="v7").duration == 10
+    assert eng._evaluate_trend_option(dc_10v, "1HZ10V", "synthetic", "vanilla", 18.0, True, strategy_version="v7").duration == 30
     dc_10v_morn = dc_10v.copy()
     dc_10v_morn.index = pd.DatetimeIndex(list(dc_10v.index[:-1]) + [pd.Timestamp("2026-12-16 03:00", tz="UTC")])
     assert eng._evaluate_trend_option(dc_10v_morn, "1HZ10V", "synthetic", "vanilla", 18.0, True, strategy_version="v7") is None
 
-    # 1HZ90V: 24/7 (even 15:00 IST) & ADX 16-28; rejected on V6!
+    # 1HZ90V retired from BOTH V6 and V7 Vanillas!
     dc_90v = dc20_van.copy()
-    dc_90v.index = pd.DatetimeIndex(list(dc20_van.index[:-1]) + [pd.Timestamp("2026-12-16 09:30", tz="UTC")])
-    dc_90v.loc[dc_90v.index[-1], ["close", "dc20_lo", "ema_trend", "rsi", "adx"]] = [2450.0, 2460.0, 2480.0, 38.0, 25.5]
     assert eng._evaluate_trend_option(dc_90v, "1HZ90V", "synthetic", "vanilla", 18.0, True, strategy_version="v6") is None
-    sig_90v = eng._evaluate_trend_option(dc_90v, "1HZ90V", "synthetic", "vanilla", 18.0, True, strategy_version="v7")
-    assert sig_90v is not None and sig_90v.duration == 10 and sig_90v.direction == "short"
+    assert eng._evaluate_trend_option(dc_90v, "1HZ90V", "synthetic", "vanilla", 18.0, True, strategy_version="v7") is None
+    assert eng.last_reject.get("1HZ90V") == "vanilla_v3_curated_only"
 
     # 4. Touch V6: STRICTLY ONETOUCH ONLY on R_25 (excl 09-15, ADX<20, atrp>=0.60) & 1HZ10V (06-12 IST, ADX<22, atrp>=0.45)!
     # NOTOUCH R_10 & 1HZ100V completely rejected! Live parity (unrestricted=False) enforced!
@@ -457,6 +466,35 @@ def test_v3_risk_sizing_and_exits():
         sc_vn5, r_vn5, _ = bot._evaluate_realtime_trade_ai(tr_vn5, 4.25, now=now)
         assert sc_vn5 and "85%" in r_vn5, (sc_vn5, r_vn5)
 
+        # V7 Trend-Aware Profit Lock (>=8m left & live trend aligned -> 45% floor; V6 stays 65%!)
+        up_df = _make_ohlc(90, freq="1min", drift=0.002, base=3000.0)
+        up_feed = CandleFeed("R_25", 60)
+        up_feed._load_history([
+            {"epoch": int(t.timestamp()), "open": float(r["open"]), "high": float(r["high"]),
+             "low": float(r["low"]), "close": float(r["close"])}
+            for t, r in up_df.iterrows()
+        ])
+        bot.feeds["R_25"] = up_feed
+        tr_vn7 = ActiveTradeTracker(contract_id=42, symbol="R_25", direction="long", stake=1.0, entry_price=3000.0, entry_time=now - 300, contract_type="vanilla", is_valid_to_sell=True, expiry_time=now + 600.0, bid_price=2.20, peak_profit=2.00, strategy_version="v7")
+        assert bot._evaluate_realtime_trade_ai(tr_vn7, 1.20, now=now)[0] is False  # >45% ($0.90) & >=8m left with uptrend intact!
+        sc_t7, r_t7, _ = bot._evaluate_realtime_trade_ai(tr_vn7, 0.88, now=now)
+        assert sc_t7 and "VANILLA TREND TRAIL" in r_t7 and "45%" in r_t7, (sc_t7, r_t7)
+
+        # V7 Multiplier Sideways Rescue (45m on R_10/1HZ10V, 60m on R_50/cryETHUSD when peak<+$0.25 & ADX/EMA broken; V6 untouched!)
+        dn_df = _make_ohlc(90, freq="5min", drift=-0.002, base=100.0)
+        dn_feed = CandleFeed("R_50", 300)
+        dn_feed._load_history([
+            {"epoch": int(t.timestamp()), "open": float(r["open"]), "high": float(r["high"]),
+             "low": float(r["low"]), "close": float(r["close"])}
+            for t, r in dn_df.iterrows()
+        ])
+        bot.feeds["R_50"] = dn_feed
+        tr_sw7 = ActiveTradeTracker(contract_id=43, symbol="R_50", direction="long", stake=1.0, entry_price=100.0, entry_time=now - 62 * 60, contract_type="multiplier", peak_profit=0.12, strategy_version="v7")
+        sc_sw7, r_sw7, act_sw7 = bot._evaluate_realtime_trade_ai(tr_sw7, -0.28, now=now)
+        assert sc_sw7 and act_sw7 == "loss" and "V7 SIDEWAYS RESCUE" in r_sw7, (sc_sw7, r_sw7)
+        tr_sw6 = ActiveTradeTracker(contract_id=44, symbol="R_50", direction="long", stake=1.0, entry_price=100.0, entry_time=now - 62 * 60, contract_type="multiplier", peak_profit=0.12, strategy_version="v6")
+        assert bot._evaluate_realtime_trade_ai(tr_sw6, -0.28, now=now)[0] is False
+
         # Proportional Vanilla Decay Shield for V7 3m (180s) expiry: 63s window (does NOT close at 100s left!)
         tr_vn3 = ActiveTradeTracker(contract_id=5, symbol="R_25", direction="long", stake=1.0, entry_price=3000.0, entry_time=now, contract_type="vanilla", is_valid_to_sell=True, expiry_time=now + 180.0, bid_price=1.80, peak_profit=1.00, strategy_version="v7")
         assert bot._evaluate_realtime_trade_ai(tr_vn3, 0.50, now=now + 80.0)[0] is False  # 100s left > 63s
@@ -552,7 +590,7 @@ def test_v3_async_e2e_and_dashboard():
             if sym == "cryBTCUSD" and contract_type == "multiplier":
                 return Signal(sym, ac, "long", 4.6, 0.85, "trend", c, 200.0, ts, {"adx": 26.0}, {}, duration=0, duration_unit="m", duration_reason=f"{strategy_version.upper()} EMA9x21")
             if sym == "R_25" and contract_type == "vanilla":
-                vdur = 3 if strategy_version == "v7" else 30
+                vdur = 30
                 return Signal(sym, ac, "long", 4.5, 0.78, "trend", c, 3.0, ts, {"adx": 20.0}, {}, duration=vdur, duration_unit="m", duration_reason=f"{strategy_version.upper()} VANILLA {vdur}m R_25 CALL")
             return None
 
@@ -565,10 +603,33 @@ def test_v3_async_e2e_and_dashboard():
             assert bought[0][0] == "multiplier" and bought[0][2]["stop_loss"] == 0.85 and bought[0][2]["take_profit"] == 2.50
             assert bought[1][0] == "multiplier" and bought[1][2]["stop_loss"] == 0.85 and bought[1][2]["take_profit"] == 2.50
             assert bought[2][0] == "vanilla" and bought[2][2]["duration"] == 30
-            assert bought[3][0] == "vanilla" and bought[3][2]["duration"] == 3
+            assert bought[3][0] == "vanilla" and bought[3][2]["duration"] == 30
             open_rows_db = {r["contract_id"]: r["strategy_version"] for r in bot.store.open_trades()}
             assert open_rows_db[bought[0][1]] == "v6" and open_rows_db[bought[1][1]] == "v7"
             assert open_rows_db[bought[2][1]] == "v6" and open_rows_db[bought[3][1]] == "v7"
+
+            # Verify V7 R_25 2-Stacking: <5m blocked; >=5m opposite dir blocked; >=5m same dir opens 2nd (max 2)! V6 stays 1 slot!
+            v7_r25_cid = bought[3][1]
+            await bot._process_symbol("R_25")
+            assert len(bought) == 4, f"Must not stack before 5m gap, got {bought}"
+            bot._active_trackers[v7_r25_cid].entry_time = time.time() - 310.0
+            bot.risk_books["v7:vanilla"].open_positions[v7_r25_cid].opened_at = time.time() - 310.0
+            rm_v7v = bot.risk_books["v7:vanilla"]
+            opp_dec = rm_v7v.evaluate(TradeIntent("R_25", "synthetic", "short", 1000.0, 3.0, 0.80, "trend", 0, 1.0, 60, "vanilla", 30, "m"), 5000.0)
+            assert not opp_dec.approved and "same direction" in "; ".join(opp_dec.reasons), opp_dec.reasons
+            await bot._process_symbol("R_25")
+            assert len(bought) == 5 and bought[4][0] == "vanilla", f"Expected 2nd same-dir V7 R_25 stack, got {bought}"
+            assert len([t for t in bot._active_trackers.values() if t.symbol == "R_25" and t.strategy_version == "v7"]) == 2
+            max2_dec = rm_v7v.evaluate(TradeIntent("R_25", "synthetic", "long", 1000.0, 3.0, 0.80, "trend", 0, 1.0, 60, "vanilla", 30, "m"), 5000.0)
+            assert not max2_dec.approved and "already open" in "; ".join(max2_dec.reasons), max2_dec.reasons
+            # 0m Post-Close Instant Re-Entry (NO wait after win or loss!)
+            c2 = bought[4][1]
+            rm_v7v.register_close(v7_r25_cid, 1.20)
+            rm_v7v.register_close(c2, -1.00)
+            bot._active_trackers.pop(v7_r25_cid, None)
+            bot._active_trackers.pop(c2, None)
+            await bot._process_symbol("R_25")
+            assert len(bought) == 6, f"Expected 0m instant re-entry after close, got {bought}"
 
             # Verify live POC tick triggers V3 SWING TRAIL LOCK on BTC Multiplier once peak >= +0.90 -> falls <= 65%
             btc_cid = bought[0][1]
@@ -929,7 +990,29 @@ def test_v6_v7_isolation_and_closed_market_slots():
         dec_open_fx = rm_m6.evaluate(r75_intent, 7000.0)
         assert not dec_open_fx.approved and "max open positions reached" in "; ".join(dec_open_fx.reasons), dec_open_fx
 
-    print("✓ Test 5 passed: V6/V7 rolling+shadow isolation and closed-market FX slot exemption verified!")
+        # 3. Holiday closed-market FX pair must NOT slip back via RateLimit fallback when active_symbols fails
+        async def verify_holiday_guard():
+            async def fail_active_req(payload):
+                if "active_symbols" in payload:
+                    raise DerivAPIError("RateLimit", "Too many requests")
+                if "contracts_for" in payload:
+                    return {"contracts_for": {"available": [{"contract_category": "multiplier", "multiplier_range": [100, 300]}]}}
+                return {}
+            async def rate_limited_sub(*args, **kwargs):
+                raise DerivAPIError("RateLimit", "Too many requests")
+            bot._closed_markets.add("frxUSDCHF")
+            bot._verified_open_markets.discard("frxUSDCHF")
+            bot.client.request = fail_active_req
+            bot.client.subscribe_candles = rate_limited_sub
+            chf_sc = next(s for s in DEFAULT_SYMBOLS if s.symbol == "frxUSDCHF")
+            await bot._validate_symbols(symbols_subset=[chf_sc])
+            assert "frxUSDCHF" not in bot.symbols, "Previously closed FX market must not re-enable without confirmed open active_symbols!"
+            bot.symbols["frxUSDCHF"] = chf_sc
+            ok_sub = await bot._subscribe_symbol_feed("frxUSDCHF", chf_sc)
+            assert ok_sub is False and "frxUSDCHF" not in bot.symbols and "frxUSDCHF" not in bot.feeds
+        asyncio.run(verify_holiday_guard())
+
+    print("✓ Test 5 passed: V6/V7 isolation, closed-market slot exemption & holiday rate-limit fix verified!")
 
 
 if __name__ == "__main__":
