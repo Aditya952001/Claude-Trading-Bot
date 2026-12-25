@@ -34,6 +34,7 @@ from config import (
 )
 from deriv_client import CandleFeed, DerivAPIError, DerivClient
 from main import ActiveTradeTracker, TradingBot, _is_fx_weekend_closed
+from memory_and_learning import MemoryStore
 from risk_manager import METHOD_BENCH_PROFILES, RiskManager, TradeIntent
 from strategy_engine import Signal, StrategyConfig, StrategyEngine, StrategyParams, compute_indicators
 
@@ -837,9 +838,104 @@ def test_v3_async_e2e_and_dashboard():
     print("✓ Test 4 passed: Async E2E, V5 LowPayoutGuard, Weekend FX Flatten & Dashboard 200 OK verified!")
 
 
+def test_v6_v7_isolation_and_closed_market_slots():
+    """Verify V6/V7 adaptive rolling & shadow isolation + closed-market slot exemption."""
+    with tempfile.TemporaryDirectory() as td:
+        dbp = os.path.join(td, "iso.sqlite3")
+        store = MemoryStore(dbp)
+        now = time.time()
+
+        # 1. V7 logs 25 decaying R_25 vanilla trades (spanning yesterday + today so rolling decay fires,
+        #    without hitting today's hard_day stop); V6 logs 2 winning V6 R_25 vanilla trades.
+        v7_pnls = [-1.00, 0.55, -1.00, -0.60, 0.45] * 4 + [-1.00, 0.55, -1.00, -1.00, 0.40]
+        for i, vpnl in enumerate(v7_pnls):
+            cid = 9000 + i
+            en_t = (now - 90000 + i * 60) if i < 20 else (now - 600 + (i - 20) * 60)
+            store.log_open_trade(
+                contract_id=cid, symbol="R_25", asset_class="synthetic", direction="long",
+                entry_time=en_t, entry_price=2900.0, stake=1.0, multiplier=0,
+                risk_amount=1.0, sl_amount=1.0, tp_amount=2.0, regime="trend",
+                confidence=0.7, score=4.0, contract_type="vanilla", strategy_version="v7",
+            )
+            store.log_close_trade(cid, 2899.0 if vpnl < 0 else 2901.0, vpnl, exit_time=en_t + 30)
+
+        for i in range(2):
+            cid = 9100 + i
+            store.log_open_trade(
+                contract_id=cid, symbol="R_25", asset_class="synthetic", direction="long",
+                entry_time=now - 500 + i * 10, entry_price=2900.0, stake=1.0, multiplier=0,
+                risk_amount=1.0, sl_amount=1.0, tp_amount=2.0, regime="trend",
+                confidence=0.7, score=4.0, contract_type="vanilla", strategy_version="v6",
+            )
+            store.log_close_trade(cid, 2902.0, 1.05, exit_time=now - 400 + i * 10)
+
+        cfg = Config.from_env()
+        rm_v6 = RiskManager(cfg.risk, store=store, book="v6:vanilla")
+        rm_v7 = RiskManager(cfg.risk, store=store, book="v7:vanilla")
+
+        # V6 must stay ACTIVE despite V7's 25 losses; V7 triggers rolling decay SHADOW.
+        g6 = rm_v6.pair_gate_status("vanilla", "R_25", now=now, auto_update=True)
+        g7 = rm_v7.pair_gate_status("vanilla", "R_25", now=now, auto_update=True)
+        assert g6["mode"] == "active", f"V6 leaked V7 decay into shadow: {g6}"
+        assert g7["mode"] == "shadow", f"V7 should enter rolling decay shadow: {g7}"
+
+        # Shadow trades logged for V7 must not count toward V6 recovery, and vice versa.
+        bot = _make_bot(dbp)
+        bmap6 = bot._book_for("vanilla", "v6")._load_bench_map("v6:vanilla")
+        bmap6["R_25"] = {
+            "mode": "shadow", "day": rm_v6._ist_day(now), "until": 0.0,
+            "strikes_today": 0, "consec_day_benches": 0, "min_entry_ts": 0.0,
+            "shadow_since": now - 10.0, "last_promote_ts": 0.0, "reason": "test",
+        }
+        bot._book_for("vanilla", "v6")._save_bench_map("v6:vanilla", bmap6)
+        for _ in range(4):
+            store.log_shadow_trade("R_25", "vanilla", "long", 2900.0, 2902.0, 1.05, ts=now, strategy_version="v7")
+        g6_after = bot._book_for("vanilla", "v6").pair_gate_status("vanilla", "R_25", now=now + 1.0, auto_update=False)
+        assert g6_after["mode"] == "shadow" and g6_after["shadow_n"] == 0, f"V7 shadows promoted V6: {g6_after}"
+
+        # End-to-end _open_shadow_virtual + _settle_shadow_on_bar tags strategy_version per track cleanly
+        fake_v6 = Signal("R_25", "synthetic", "long", 4.0, 0.72, "trend", 2900.0, 1.5, pd.Timestamp.now("UTC"), {}, {}, duration=30, duration_unit="m")
+        bot._open_shadow_virtual("v6:vanilla", fake_v6, 2900.0, 30, "m", base_ct="vanilla")
+        bot._shadow_open[("v6:vanilla", "R_25")]["expiry_ts"] = time.time() - 1.0
+        bot._settle_shadow_on_bar("R_25", 2903.0, 2903.5, 2899.5)
+        sv_rows = store._db.execute("SELECT strategy_version FROM shadow_trades ORDER BY id DESC LIMIT 1").fetchall()
+        assert sv_rows and sv_rows[0][0] == "v6", sv_rows
+        assert len(store.get_shadow_trades("vanilla", "R_25", since_ts=now - 10.0, strategy_version="v6")) == 1
+
+        # 2. Closed-market FX positions must NOT block open-market Multiplier slots (e.g. R_75).
+        bot._closed_markets.update({"frxUSDCHF", "frxGBPUSD", "frxEURUSD"})
+        rm_m6 = bot._book_for("multiplier", "v6")
+        rm_m6.register_open(8001, "frxUSDCHF", 0.85, 1.0, contract_type="multiplier")
+        rm_m6.register_open(8002, "frxGBPUSD", 0.85, 1.0, contract_type="multiplier")
+        rm_m6.register_open(8003, "frxEURUSD", 0.85, 1.0, contract_type="multiplier")
+        assert len(rm_m6.open_positions) == 3
+
+        r75_intent = TradeIntent(
+            symbol="R_75", asset_class="synthetic", direction="short",
+            entry_price=50000.0, atr=100.0, confidence=0.80, regime="trend",
+            multiplier=50, tick_age_sec=1.0, granularity=60, contract_type="multiplier",
+        )
+        dec_closed_fx = rm_m6.evaluate(r75_intent, 7000.0)
+        assert dec_closed_fx.approved, f"Closed FX should not block R_75 slot: {dec_closed_fx.reasons}"
+        assert rm_m6._equity(7000.0) >= 7003.0  # Frozen FX stakes still count in equity
+
+        # Once FX markets reopen, the 3 open FX trades count against slots again!
+        bot._closed_markets.clear()
+        if _is_fx_weekend_closed():
+            for s in ("frxUSDCHF", "frxGBPUSD", "frxEURUSD"):
+                bot._closed_markets.discard(s)
+        # Simulate open market directly to keep test deterministic even on weekends
+        rm_m6.is_market_open_fn = lambda sym: True
+        dec_open_fx = rm_m6.evaluate(r75_intent, 7000.0)
+        assert not dec_open_fx.approved and "max open positions reached" in "; ".join(dec_open_fx.reasons), dec_open_fx
+
+    print("✓ Test 5 passed: V6/V7 rolling+shadow isolation and closed-market FX slot exemption verified!")
+
+
 if __name__ == "__main__":
     test_v3_config_and_universe()
     test_v3_strategy_gates()
     test_v3_risk_sizing_and_exits()
     test_v3_async_e2e_and_dashboard()
+    test_v6_v7_isolation_and_closed_market_slots()
     print("\n🎉 ALL V3 PROFIT ENGINE UNIT + E2E TESTS PASSED 100%!")

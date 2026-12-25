@@ -236,13 +236,18 @@ class TradingBot:
                 or self.risk_books.get("v7:multiplier")
                 or next(iter(self.risk_books.values()))
             )
-        # Equity for sizing/limits must include the other book's open stakes.
+        self._cfg_sym_map: Dict[str, SymbolConfig] = {s.symbol: s for s in cfg.symbols}
+        self._closed_markets: set[str] = set()
+        self._feed_backoff_until: Dict[str, float] = {}
+        # Equity for sizing/limits must include the other book's open stakes,
+        # while closed-market positions do not consume active open slots.
         for name, book in self.risk_books.items():
             others = [b for n, b in self.risk_books.items() if n != name and b is not book]
             if others:
                 book.other_stakes_fn = (
                     lambda others=others: sum(p.stake for b in others
                                               for p in b.open_positions.values()))
+            book.is_market_open_fn = (lambda sym, _self=self: not _self._is_symbol_market_closed(sym))
         # Dynamic symbol ownership in HYBRID mode is derived from each book's
         # open positions: the book that opens first holds the symbol until the
         # contract closes. This is not a static split — both books scan their
@@ -270,7 +275,6 @@ class TradingBot:
         self._last_bar_close_minute: int = -1
         self._last_candle_resync_time: float = time.time()
         self._last_feed_watchdog_time: float = time.time()
-        self._feed_backoff_until: Dict[str, float] = {}
         self._weekend_flattened: bool = False
 
         self.symbols: Dict[str, SymbolConfig] = {}
@@ -297,8 +301,22 @@ class TradingBot:
         self._flattened = False
 
     # ------------------------------------------------------------------ #
-    # Strategy isolation helpers
+    # Strategy & market-state isolation helpers
     # ------------------------------------------------------------------ #
+    def _is_symbol_market_closed(self, symbol: str) -> bool:
+        """Return True when a symbol's market is known closed (weekend or broker holiday)."""
+        now = time.time()
+        if symbol in self._closed_markets or now < self._feed_backoff_until.get(symbol, 0.0):
+            return True
+        sc = self.symbols.get(symbol) or self._cfg_sym_map.get(symbol)
+        if sc and _is_fx_weekend_closed(now) and sc.asset_class in (AssetClass.FOREX, AssetClass.COMMODITIES):
+            return True
+        return False
+
+    def _mark_market_closed(self, symbol: str, backoff_sec: float = 1800.0) -> None:
+        self._closed_markets.add(symbol)
+        self._feed_backoff_until[symbol] = max(self._feed_backoff_until.get(symbol, 0.0), time.time() + backoff_sec)
+
     def _active_tracks(self) -> tuple[str, ...]:
         if self.cfg.trade_mode is TradeMode.ARENA:
             return tuple(getattr(self.cfg, "active_tracks", ALL_TRACKS) or ALL_TRACKS)
@@ -628,12 +646,14 @@ class TradingBot:
             if sc.symbol in market_status:
                 s_info = market_status[sc.symbol]
                 if s_info.get("exchange_is_open") == 0 or s_info.get("is_trading_suspended") == 1:
+                    self._closed_markets.add(sc.symbol)
                     log.info("%s: market is closed or suspended; skipping", sc.symbol)
                     for ck in cap_targets:
                         self._arena_capabilities.setdefault(ck, {})[sc.symbol] = _cap_rec(
                             sc.symbol, sc.asset_class.value, False, "market_closed"
                         )
                     continue
+                self._closed_markets.discard(sc.symbol)
 
             try:
                 await asyncio.sleep(0.18)
@@ -849,6 +869,7 @@ class TradingBot:
                 if not any_ok:
                     continue
 
+                self._closed_markets.discard(sc.symbol)
                 self.symbols[sc.symbol] = replace(
                     sc,
                     multiplier=eff_mult,
@@ -863,6 +884,7 @@ class TradingBot:
 
             except Exception as exc:
                 if isinstance(exc, DerivAPIError) and (exc.code == "MarketIsClosed" or "closed" in exc.message.lower()):
+                    self._closed_markets.add(sc.symbol)
                     log.info("%s: market is closed (%s); skipping", sc.symbol, exc.message)
                     for ck in cap_targets:
                         self._arena_capabilities.setdefault(ck, {})[sc.symbol] = _cap_rec(
@@ -1288,6 +1310,7 @@ class TradingBot:
                 self.feeds[sym] = feed
                 self._feed_subs.append(sub)
                 self._sym_subs[sym] = sub
+                self._closed_markets.discard(sym)
                 log.info("Streaming %s (%ss candles), %d bars loaded", sym, sc.granularity, len(feed.frame()))
                 subscribed = True
                 break
@@ -1303,6 +1326,7 @@ class TradingBot:
                     log.warning("%s: subscription throttled (%s); keeping symbol and deferring to 60s watchdog", sym, exc.code)
                     break
                 if isinstance(exc, DerivAPIError) and (exc.code == "MarketIsClosed" or "closed" in exc.message.lower()):
+                    self._mark_market_closed(sym)
                     log.warning("%s: market is presently closed (%s); skipping for now", sym, exc.message)
                 else:
                     log.warning("%s: subscribe_candles failed (%s); skipping for now", sym, exc)
@@ -1512,6 +1536,8 @@ class TradingBot:
                     try:
                         await self.client.sell_contract(cid)
                     except Exception as exc:
+                        if "MarketIsClosed" in str(exc) or "market is presently closed" in str(exc).lower():
+                            self._mark_market_closed(symbol)
                         log.warning("sell_contract #%s failed: %s", cid, exc)
                         tracker.selling = False
                     continue
@@ -1531,6 +1557,8 @@ class TradingBot:
                     try:
                         await self.client.sell_contract(cid)
                     except Exception as exc:
+                        if "MarketIsClosed" in str(exc) or "market is presently closed" in str(exc).lower():
+                            self._mark_market_closed(symbol)
                         log.warning("sell_contract #%s failed: %s", cid, exc)
                         tracker.selling = False
                     continue
@@ -1804,6 +1832,9 @@ class TradingBot:
             except DerivAPIError as exc:
                 if exc.code == "LowPayoutGuard":
                     log.info("Order skipped by V5 payout guard [%s %s]: %s", o.contract_type, o.symbol, exc.message)
+                elif exc.code == "MarketIsClosed" or "closed" in exc.message.lower():
+                    self._mark_market_closed(o.symbol)
+                    log.info("Order skipped: market closed [%s %s]: %s", o.contract_type, o.symbol, exc.message)
                 else:
                     log.error("Order rejected by Deriv [%s %s]: %s", o.contract_type, o.symbol, exc)
             except Exception as exc:
@@ -1933,10 +1964,12 @@ class TradingBot:
             bar_off = off if sig.direction == "long" else -off
         min_mult = float(getattr(sig, "min_payout_mult", 0.0) or 0.0)
         est_profit = round(max(0.42, min_mult - 1.0), 2) if min_mult > 1.0 else 0.42
+        sv_str = book_type.split(":", 1)[0].lower() if ":" in str(book_type) else ""
         self._shadow_open[(book_type, sig.symbol)] = {
             "symbol": sig.symbol,
             "book_key": book_type,
             "contract_type": ct_base,
+            "strategy_version": sv_str,
             "direction": sig.direction,
             "variant": variant,
             "barrier_sign": 1 if bar_off >= 0 else -1,
@@ -1998,12 +2031,21 @@ class TradingBot:
             else:
                 pnl = 1.09 if dir_move >= -0.25 * atr else -1.00
 
+            sv_sh = str(rec.get("strategy_version") or (bk.split(":", 1)[0] if ":" in str(bk) else "") or "").lower() or None
             if self.store and hasattr(self.store, "log_shadow_trade"):
-                self.store.log_shadow_trade(
-                    symbol=sym, contract_type=bt, direction=rec["direction"],
-                    entry_price=ep, exit_price=close_p, pnl=pnl,
-                    reason="shadow_bar_settle", ts=now,
-                )
+                try:
+                    self.store.log_shadow_trade(
+                        symbol=sym, contract_type=bt, direction=rec["direction"],
+                        entry_price=ep, exit_price=close_p, pnl=pnl,
+                        reason="shadow_bar_settle", ts=now,
+                        strategy_version=sv_sh,
+                    )
+                except TypeError:
+                    self.store.log_shadow_trade(
+                        symbol=sym, contract_type=bt, direction=rec["direction"],
+                        entry_price=ep, exit_price=close_p, pnl=pnl,
+                        reason="shadow_bar_settle", ts=now,
+                    )
             gate = self._book_for(rec.get("book_key") or bk).pair_gate_status(bt, sym, now=now, auto_update=False)
             log.info("👻 SHADOW SETTLE [%s] %s %s pnl=%+.2f -> mode=%s (%d/%d win)",
                      (rec.get("book_key") or bk).upper(), sym, rec["direction"].upper(), pnl, gate.get("mode"),
@@ -2657,6 +2699,9 @@ class TradingBot:
                         if self._weekend_flattened:
                             self._weekend_flattened = False
                             self._feed_backoff_until.clear()
+                            for _sym, _sc in self._cfg_sym_map.items():
+                                if _sc.asset_class in (AssetClass.FOREX, AssetClass.COMMODITIES):
+                                    self._closed_markets.discard(_sym)
 
                 # Periodic broker reconciliation: sync recently settled broker trades every 5 minutes (avoids RateLimit)
                 if time.time() - getattr(self, "_last_broker_trade_sync", 0.0) >= 300.0:
@@ -2825,6 +2870,8 @@ class TradingBot:
             try:
                 await self.client.sell_contract(cid)
             except Exception as exc:
+                if "MarketIsClosed" in str(exc) or "market is presently closed" in str(exc).lower():
+                    self._mark_market_closed(tracker.symbol)
                 log.warning("Weekend flatten skipped for %s #%s (%s)", tracker.symbol, cid, exc)
                 tracker.selling = False
 
@@ -2861,11 +2908,12 @@ class TradingBot:
                 self._sym_subs[sym] = new_sub
                 self._feed_subs.append(new_sub)
                 self._feed_backoff_until.pop(sym, None)
+                self._closed_markets.discard(sym)
                 log.info("✓ DEAD FEED RECOVERED [%s]: Live OHLC subscription restored (%d bars)", sym, len(feed.frame()))
             except Exception as exc:
                 msg = str(exc)
                 if "MarketIsClosed" in msg or "closed" in msg.lower():
-                    self._feed_backoff_until[sym] = time.time() + 1800.0
+                    self._mark_market_closed(sym)
                     log.info("Closed market detected for %s (%s); pausing feed watchdog 30m", sym, msg)
                 else:
                     log.warning("Dead-feed recovery failed for %s (%s); will retry next cycle", sym, exc)
@@ -2895,10 +2943,13 @@ class TradingBot:
                 candles = res.get("candles", [])
                 if candles:
                     feed._load_history(candles)
+                    self._closed_markets.discard(sym)
                     resynced += 1
                 await asyncio.sleep(0.3)
-            except Exception:
-                pass
+            except Exception as exc:
+                msg = str(exc)
+                if "MarketIsClosed" in msg or "closed" in msg.lower():
+                    self._mark_market_closed(sym)
         log.info("✓ HOURLY CANDLE RE-SYNC COMPLETE: Refreshed %d/%d active symbols!", resynced, len(self.feeds))
 
     async def _flatten_all(self) -> None:

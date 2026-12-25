@@ -117,7 +117,8 @@ CREATE TABLE IF NOT EXISTS shadow_trades (
     entry_price REAL,
     exit_price REAL,
     pnl REAL,
-    reason TEXT
+    reason TEXT,
+    strategy_version TEXT DEFAULT ''
 );
 """
 
@@ -150,6 +151,7 @@ class MemoryStore:
             "ALTER TABLE trades ADD COLUMN peak_profit REAL DEFAULT 0.0",
             "ALTER TABLE trades ADD COLUMN exit_reason TEXT DEFAULT ''",
             "ALTER TABLE trades ADD COLUMN strategy_version TEXT DEFAULT 'v6'",
+            "ALTER TABLE shadow_trades ADD COLUMN strategy_version TEXT DEFAULT ''",
         ):
             try:
                 self._db.execute(ddl)
@@ -484,14 +486,20 @@ class MemoryStore:
         }
 
     def get_pair_rolling_stats(self, contract_type: str, symbol: str,
-                               limit: int = 30, min_entry_ts: float = 0.0) -> dict:
+                               limit: int = 30, min_entry_ts: float = 0.0,
+                               strategy_version: Optional[str] = None) -> dict:
         """Rolling sample statistics (mean EV, std, t-stat) scoped after min_entry_ts (V2 cutoff / recovery)."""
         with self._lock:
+            clauses = ["contract_type=?", "symbol=?", "status='closed'", "pnl IS NOT NULL", "entry_time >= ?"]
+            args: list = [contract_type, symbol, float(min_entry_ts or 0.0)]
+            if strategy_version:
+                clauses.append("LOWER(COALESCE(strategy_version, 'v6'))=?")
+                args.append(str(strategy_version).lower())
+            args.append(int(limit))
             rows = self._db.execute(
-                "SELECT pnl FROM trades WHERE contract_type=? AND symbol=? AND status='closed' "
-                "AND pnl IS NOT NULL AND entry_time >= ? "
+                f"SELECT pnl FROM trades WHERE {' AND '.join(clauses)} "
                 "ORDER BY COALESCE(exit_time, entry_time) DESC LIMIT ?",
-                (contract_type, symbol, float(min_entry_ts or 0.0), int(limit)),
+                tuple(args),
             ).fetchall()
         n = len(rows)
         if not n:
@@ -511,22 +519,31 @@ class MemoryStore:
 
     def log_shadow_trade(self, symbol: str, contract_type: str, direction: str,
                          entry_price: float, exit_price: float, pnl: float,
-                         reason: str = "", ts: Optional[float] = None) -> None:
+                         reason: str = "", ts: Optional[float] = None,
+                         strategy_version: Optional[str] = None) -> None:
+        sv = str(strategy_version or "").lower()
         with self._lock, self._db:
             self._db.execute(
-                "INSERT INTO shadow_trades (ts, symbol, contract_type, direction, entry_price, exit_price, pnl, reason) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO shadow_trades (ts, symbol, contract_type, direction, entry_price, exit_price, pnl, reason, strategy_version) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (float(ts or time.time()), symbol, contract_type, direction,
-                 float(entry_price), float(exit_price), float(pnl), str(reason)),
+                 float(entry_price), float(exit_price), float(pnl), str(reason), sv),
             )
 
     def get_shadow_trades(self, contract_type: str, symbol: str,
-                          since_ts: float = 0.0, limit: int = 20) -> List[dict]:
+                          since_ts: float = 0.0, limit: int = 20,
+                          strategy_version: Optional[str] = None) -> List[dict]:
         with self._lock:
+            clauses = ["contract_type=?", "symbol=?", "ts >= ?"]
+            args: list = [contract_type, symbol, float(since_ts)]
+            if strategy_version:
+                clauses.append("LOWER(COALESCE(strategy_version, ''))=?")
+                args.append(str(strategy_version).lower())
+            args.append(int(limit))
             rows = self._db.execute(
-                "SELECT * FROM shadow_trades WHERE contract_type=? AND symbol=? AND ts >= ? "
+                f"SELECT * FROM shadow_trades WHERE {' AND '.join(clauses)} "
                 "ORDER BY ts DESC LIMIT ?",
-                (contract_type, symbol, float(since_ts), int(limit)),
+                tuple(args),
             ).fetchall()
             return [dict(r) for r in rows]
 

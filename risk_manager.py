@@ -130,6 +130,7 @@ class RiskManager:
         self.unbounded_demo = unbounded_demo
         self.rf_asset_classes = tuple(rf_asset_classes or ())
         self.other_stakes_fn = None
+        self.is_market_open_fn = None
         # effective (clamped) limits — strictly enforced unless unbounded_demo=True
         self.max_risk = min(cfg.max_risk_per_trade, HARD_MAX_RISK_PER_TRADE)
         self.max_dd = 0.0 if unbounded_demo else min(cfg.max_daily_drawdown, HARD_MAX_DAILY_DRAWDOWN)
@@ -249,6 +250,20 @@ class RiskManager:
     # ------------------------------------------------------------------ #
     # Method-Aware 3-Tier Adaptive Auto-Bench & Shadow Probation
     # ------------------------------------------------------------------ #
+    def _strategy_version(self) -> Optional[str]:
+        """Extract track id (`v6` / `v7`) from prefixed ledger book keys like `v6:vanilla`."""
+        return self.book.split(":", 1)[0].lower() if ":" in (self.book or "") else None
+
+    def _slot_open_positions(self) -> List[OpenPosition]:
+        """Open positions whose underlying market is currently open (closed-market positions cannot block active slots)."""
+        if callable(self.is_market_open_fn):
+            return [p for p in self.open_positions.values() if self.is_market_open_fn(p.symbol)]
+        return list(self.open_positions.values())
+
+    def _active_open_risk(self) -> float:
+        """Total risk amount across positions whose underlying market is currently open."""
+        return sum(p.risk_amount for p in self._slot_open_positions())
+
     def _ist_day(self, ts: float) -> str:
         return datetime.fromtimestamp(ts, tz=IST_TZ).strftime("%Y-%m-%d")
 
@@ -343,8 +358,15 @@ class RiskManager:
 
         # 3. Tier-3 Shadow Probation recovery check
         shadow_n, shadow_wins = 0, 0
+        sv = self._strategy_version()
         if rec.get("mode") == "shadow" and self.store and hasattr(self.store, "get_shadow_trades"):
-            sh_rows = self.store.get_shadow_trades(ctype, symbol, since_ts=float(rec.get("shadow_since") or 0.0), limit=12)
+            try:
+                sh_rows = self.store.get_shadow_trades(
+                    ctype, symbol, since_ts=float(rec.get("shadow_since") or 0.0), limit=12,
+                    strategy_version=sv,
+                )
+            except TypeError:
+                sh_rows = self.store.get_shadow_trades(ctype, symbol, since_ts=float(rec.get("shadow_since") or 0.0), limit=12)
             shadow_n = len(sh_rows)
             shadow_wins = sum(1 for r in sh_rows if float(r.get("pnl") or 0.0) > 0)
             sh_pnl = sum(float(r.get("pnl") or 0.0) for r in sh_rows)
@@ -394,9 +416,15 @@ class RiskManager:
                     dirty = True
                 elif (now - float(rec.get("last_promote_ts") or 0.0) >= 6 * 3600) and self.store and hasattr(self.store, "get_pair_rolling_stats"):
                     try:
-                        roll = self.store.get_pair_rolling_stats(ctype, symbol, limit=prof["roll_n"], min_entry_ts=eff_min_ts)
+                        roll = self.store.get_pair_rolling_stats(
+                            ctype, symbol, limit=prof["roll_n"], min_entry_ts=eff_min_ts,
+                            strategy_version=sv,
+                        )
                     except TypeError:
-                        roll = self.store.get_pair_rolling_stats(ctype, symbol, limit=prof["roll_n"])
+                        try:
+                            roll = self.store.get_pair_rolling_stats(ctype, symbol, limit=prof["roll_n"], min_entry_ts=eff_min_ts)
+                        except TypeError:
+                            roll = self.store.get_pair_rolling_stats(ctype, symbol, limit=prof["roll_n"])
                     if roll["n"] >= prof["roll_n"] and roll["avg_pnl"] <= prof["roll_ev"] and roll["t_stat"] <= -1.65:
                         rec["mode"] = "shadow"
                         rec["shadow_since"] = now
@@ -583,7 +611,7 @@ class RiskManager:
 
         if not self.unbounded_demo and self.trades_today >= self.dynamic_max_trades():
             veto.append(f"max trades per day reached ({self.trades_today}/{self.dynamic_max_trades()})")
-        if not self.unbounded_demo and len(self.open_positions) >= self.max_positions:
+        if not self.unbounded_demo and len(self._slot_open_positions()) >= self.max_positions:
             veto.append("max open positions reached")
         ctype = getattr(intent, "contract_type", "multiplier")
         if any(p.symbol == intent.symbol and getattr(p, "contract_type", "multiplier") == ctype for p in self.open_positions.values()):
@@ -680,7 +708,7 @@ class RiskManager:
             stake = math.floor(stake * 100) / 100  # round down to cent
 
             risk_amount = stake
-            total_open = sum(p.risk_amount for p in self.open_positions.values()) + risk_amount
+            total_open = self._active_open_risk() + risk_amount
             if total_open > self.max_open_risk * equity:
                 return RiskDecision(False, reasons=[
                     f"total open risk {total_open:.2f} > cap {self.max_open_risk * equity:.2f}"])
@@ -713,7 +741,7 @@ class RiskManager:
             eff_tp = max(eff_sl * 1.5, tp_frac_fixed or (eff_sl * self.cfg.reward_risk))
             risk_amount = round(stake * eff_sl, 2)
             tp_amount = round(stake * eff_tp, 2)
-            total_open = sum(p.risk_amount for p in self.open_positions.values()) + risk_amount
+            total_open = self._active_open_risk() + risk_amount
             if total_open > self.max_open_risk * equity:
                 return RiskDecision(False, reasons=[
                     f"total open risk {total_open:.2f} > cap {self.max_open_risk * equity:.2f}"])
@@ -766,7 +794,7 @@ class RiskManager:
         if risk_amount <= 0 or risk_amount >= stake:
             return RiskDecision(False, reasons=["degenerate risk amount"])
 
-        total_open = sum(p.risk_amount for p in self.open_positions.values()) + risk_amount
+        total_open = self._active_open_risk() + risk_amount
         if total_open > self.max_open_risk * equity:
             return RiskDecision(False, reasons=[
                 f"total open risk {total_open:.2f} > cap {self.max_open_risk * equity:.2f}"])
