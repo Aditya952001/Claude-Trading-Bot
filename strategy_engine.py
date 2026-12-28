@@ -417,26 +417,16 @@ _V6_MULT_SPECS: Dict[str, Tuple[str, float, str]] = {
     "R_75":      ("donchian20", 18.0, "06-24"),
 }
 _V7_MULT_SPECS: Dict[str, Tuple[str, float, str]] = {
-    "CRYBTCUSD": ("ema9x21",    25.0, "24h"),
     "CRYETHUSD": ("pullback",   22.0, "24h"),
-    "R_50":      ("pullback",   22.0, "06-24"),
-    "R_10":      ("ema9x21",    22.0, "24h"),
-    "1HZ10V":    ("donchian10", 20.0, "24h"),
-    "FRXUSDCHF": ("pullback",   18.0, "weekday_12_24"),
-    "FRXXAUUSD": ("pullback",   18.0, "weekday_12_24"),
-    "FRXGBPUSD": ("pullback",   18.0, "weekday_12_24"),
-    "FRXEURUSD": ("ema9x21",    20.0, "weekday_12_24"),
-    "FRXAUDUSD": ("donchian20", 20.0, "weekday_12_24"),
 }
 _TURBOS_V3_ALLOWED = frozenset({"R_25", "R_50", "1HZ100V"})
 _VANILLA_V6_ALLOWED = frozenset({"R_25"})
-_VANILLA_V7_ALLOWED = frozenset({"R_25", "1HZ100V", "1HZ10V"})
+_VANILLA_V7_ALLOWED = frozenset({"R_25", "1HZ100V"})
 _VANILLA_V3_ALLOWED = _VANILLA_V6_ALLOWED
-# V7 Walk-Forward Verified 30m Vanilla Trio:
+# V7 Walk-Forward Verified 30m Vanilla Profit Core extension:
 #   symbol -> (dur_min, adx_lo, adx_hi, min_atr_pctile, allowed_ist_hours_or_None)
 _V7_VANILLA_DONCHIAN_SPECS: Dict[str, Tuple[int, float, float, float, Optional[frozenset]]] = {
-    "1HZ100V": (30, 16.0, 24.0, 0.35, frozenset(list(range(6, 12)) + list(range(18, 24)))),
-    "1HZ10V":  (30, 0.0,  20.0, 0.00, frozenset(list(range(0, 6)) + list(range(18, 24)))),
+    "1HZ100V": (30, 16.0, 24.0, 0.35, frozenset(range(18, 24))),
 }
 _HL_V3_ALLOWED = frozenset({"R_50"})
 _TNT_V3_ALLOWED = frozenset({"R_25", "1HZ10V"})
@@ -557,7 +547,7 @@ class StrategyEngine:
     def _evaluate_v7_donchian_vanilla(self, last: pd.Series, ts: pd.Timestamp, symbol: str,
                                       asset_class: str, sym_u: str, hr_ist: int,
                                       adx: float, atrp: float, et: float) -> Optional[Signal]:
-        """V7 Donchian20 + EMA50 30m Vanilla continuation for curated 1HZ100V and 1HZ10V."""
+        """V7 Donchian20 + EMA50 30m Vanilla continuation for curated evening 1HZ100V."""
         dur, adx_lo, adx_hi, min_atrp, hrs_ok = _V7_VANILLA_DONCHIAN_SPECS[sym_u]
         if hrs_ok is not None and hr_ist not in hrs_ok:
             return self._rej(symbol, "vanilla_window")

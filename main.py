@@ -37,7 +37,7 @@ from risk_manager import (HARD_MAX_TOTAL_OPEN_RISK, OpenPosition, RiskManager,
                           TradeIntent)
 from strategy_engine import (_V6_MULT_SPECS, _V7_MULT_SPECS,
                              _VANILLA_V6_ALLOWED, _VANILLA_V7_ALLOWED,
-                             StrategyEngine, compute_indicators,
+                             StrategyEngine,
                              mult_symbol_excluded, rf_symbol_excluded,
                              symbol_excluded)
 from deriv_timemachine import DerivTimeMachine
@@ -287,7 +287,6 @@ class TradingBot:
         self._in_flight_orders: set[tuple[str, str]] = set()
         self._pair_last_open: Dict[tuple[str, str], float] = {}
         self._pair_meta: Dict[tuple[str, str], dict] = {}
-        self._bar_ind_cache: Dict[str, tuple[float, dict]] = {}
         cap_keys = (
             [f"{t}:{b}" for t in self._tracks for b in ALL_BOOK_TYPES]
             if cfg.trade_mode is TradeMode.ARENA else list(ALL_BOOK_TYPES)
@@ -319,36 +318,6 @@ class TradingBot:
         self._closed_markets.add(symbol)
         self._verified_open_markets.discard(symbol)
         self._feed_backoff_until[symbol] = max(self._feed_backoff_until.get(symbol, 0.0), time.time() + backoff_sec)
-
-    def _live_trend_snapshot(self, symbol: str) -> Optional[dict]:
-        """Return cached latest-bar (close, ema_fast, ema_slow, adx) for runtime trade management."""
-        feed = self.feeds.get(symbol)
-        if not feed:
-            return None
-        df = feed.frame()
-        if df is None or len(df) < 60:
-            return None
-        try:
-            last_ts = float(df.index[-1].timestamp())
-        except Exception:
-            last_ts = float(len(df))
-        cached = self._bar_ind_cache.get(symbol)
-        if cached and cached[0] == last_ts:
-            return cached[1]
-        try:
-            ind = compute_indicators(df.tail(180), self.cfg.strategy)
-            row = ind.iloc[-1]
-            c = float(row["close"])
-            ef = float(row["ema_fast"])
-            es = float(row["ema_slow"])
-            adx = float(row["adx"])
-            if not all(map(math.isfinite, (c, ef, es, adx))):
-                return None
-            snap = {"close": c, "ema_fast": ef, "ema_slow": es, "adx": adx}
-            self._bar_ind_cache[symbol] = (last_ts, snap)
-            return snap
-        except Exception:
-            return None
 
     def _active_tracks(self) -> tuple[str, ...]:
         if self.cfg.trade_mode is TradeMode.ARENA:
@@ -799,11 +768,11 @@ class TradingBot:
                 else:
                     _set_cap("turbos", sc.symbol, sc.asset_class.value, False, "v3_excluded" if not sc.supports_turbos else "unsupported")
 
-                # 4. Vanilla (V6: R_25 30m | V7 Trio 30m: R_25 2-Stack + 1HZ100V/1HZ10V Donch20)
+                # 4. Vanilla (V6: R_25 30m | V7 Profit Core 30m: R_25 2-Stack + 1HZ100V Evening Donch20)
                 vn_contracts = [c for c in avail if c.get("contract_category") == "vanilla"]
                 has_vanilla = False
                 v_bar_label = "+0.00"
-                v_probe_dur = 30 if sym_u in ("R_25", "1HZ100V", "1HZ10V") else 10
+                v_probe_dur = 30 if sym_u in ("R_25", "1HZ100V") else 10
                 if vn_contracts and sc.supports_vanilla and "vanilla" in active_books:
                     try:
                         bar_str = "+0.00"
@@ -842,8 +811,7 @@ class TradingBot:
                     if mode is TradeMode.ARENA:
                         _v7_van_lbl = {
                             "R_25": f"30m CALL/Calm-PUT + 2-Stack ({v_bar_label})",
-                            "1HZ100V": f"30m Donch20 (06-12|18-24 • {v_bar_label})",
-                            "1HZ10V": f"30m Donch20 (00-06|18-24 • {v_bar_label})",
+                            "1HZ100V": f"30m Donch20 (18-24 IST • {v_bar_label})",
                         }
                         for t in active_tracks:
                             van_allow = _VANILLA_V7_ALLOWED if t == "v7" else _VANILLA_V6_ALLOWED
@@ -1109,7 +1077,7 @@ class TradingBot:
                     tr.symbol == sym and tr.contract_type == ctype and tr.strategy_version == "v6"
                     for tr in self._active_trackers.values()
                 )
-                if ctype == "multiplier" and sym_u in _V7_MULT_SPECS and sym_u not in _V6_MULT_SPECS:
+                if ctype == "multiplier" and ((sym_u in _V7_MULT_SPECS and sym_u not in _V6_MULT_SPECS) or sym_u in ("R_50", "R_10", "1HZ10V")):
                     sv = "v7"
                 elif ctype == "multiplier" and sym_u == "CRYETHUSD" and not ((6 <= p_ist_hr < 12) or (16 <= p_ist_hr < 22)):
                     sv = "v7"
@@ -2144,32 +2112,17 @@ class TradingBot:
         peak = float(tracker.peak_profit or 0.0)
 
         if ct == "vanilla":
-            sv_tr = str(getattr(tracker, "strategy_version", "") or "").lower()
-            trend_relaxed = False
             if peak >= 4.50 * stake:
                 lock_frac = 0.85
             elif peak >= 3.50 * stake:
                 lock_frac = 0.78
             else:
                 lock_frac = 0.65
-                if sv_tr == "v7" and time_left >= 480.0:
-                    snap = self._live_trend_snapshot(tracker.symbol)
-                    if snap:
-                        trend_intact = (
-                            (snap["close"] > snap["ema_fast"] > snap["ema_slow"])
-                            if tracker.direction == "long"
-                            else (snap["close"] < snap["ema_fast"] < snap["ema_slow"])
-                        )
-                        if trend_intact:
-                            lock_frac = 0.45
-                            trend_relaxed = True
             if peak >= 1.60 * stake:
-                min_floor = 0.50 * stake if trend_relaxed else 0.80 * stake
-                floor = max(min_floor, round(peak * lock_frac, 2))
+                floor = max(0.80 * stake, round(peak * lock_frac, 2))
                 if current_profit <= floor:
-                    trail_lbl = "VANILLA TREND TRAIL" if trend_relaxed else "VANILLA PEAK TRAIL"
                     return True, (
-                        f"{trail_lbl}: Locked ${current_profit:+.2f} "
+                        f"VANILLA PEAK TRAIL: Locked ${current_profit:+.2f} "
                         f"({int(round(lock_frac * 100))}% of peak ${peak:+.2f}, bid=${tracker.bid_price:.2f})"
                     ), "profit"
             total_dur = max(60.0, float(tracker.expiry_time - tracker.entry_time)) if tracker.expiry_time > tracker.entry_time else 1800.0
@@ -2245,37 +2198,6 @@ class TradingBot:
                 if current_profit <= floor:
                     return True, (f"V3 SWING TRAIL LOCK: Secured ${current_profit:+.2f} "
                                   f"(Floor ${floor:.2f} = {lock_frac*100:.0f}% of peak ${tracker.peak_profit:+.2f})"), "profit"
-            # V7 Sideways Rescue Exit: trim stuck negative Multipliers only when
-            # held 45-60m without reaching +$0.25 and live trend/ADX has broken.
-            if str(getattr(tracker, "strategy_version", "") or "").lower() == "v7":
-                _v7_sw_specs = {
-                    "R_10":      (45 * 60, -0.20, 0.25),
-                    "1HZ10V":    (45 * 60, -0.20, 0.25),
-                    "R_50":      (60 * 60, -0.25, 0.25),
-                    "CRYETHUSD": (60 * 60, -0.25, 0.25),
-                }
-                sw = _v7_sw_specs.get(tracker.symbol.upper())
-                if sw:
-                    min_sec, max_pnl_f, max_peak_f = sw
-                    if (
-                        elapsed_sec >= min_sec
-                        and tracker.peak_profit < max_peak_f * stake
-                        and current_profit <= max_pnl_f * stake
-                    ):
-                        snap = self._live_trend_snapshot(tracker.symbol)
-                        if snap:
-                            ema_flipped = (
-                                (snap["ema_fast"] < snap["ema_slow"])
-                                if tracker.direction == "long"
-                                else (snap["ema_fast"] > snap["ema_slow"])
-                            )
-                            weak_adx = snap["adx"] < 17.5
-                            if ema_flipped or weak_adx:
-                                why = "ADX<17.5" if weak_adx else "EMA flipped"
-                                return True, (
-                                    f"V7 SIDEWAYS RESCUE: Cut stalled loser at ${current_profit:+.2f} "
-                                    f"after {int(elapsed_sec // 60)}m (peak ${tracker.peak_profit:+.2f}, {why})"
-                                ), "loss"
             return False, "", ""
 
         # -------------------------------------------------------------

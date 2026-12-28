@@ -71,14 +71,14 @@ def _make_bot(tmp_db: str) -> TradingBot:
 
 
 def test_v3_config_and_universe():
-    print("\n--- Test 1: Parallel V6 + V7 Universe (14 Assets), Tracks, Books & Guards ---")
+    print("\n--- Test 1: Parallel V6 + V7 Universe (11 Assets), Tracks, Books & Guards ---")
     syms = {s.symbol: s for s in DEFAULT_SYMBOLS}
     expected = {
         "cryBTCUSD", "cryETHUSD", "frxXAUUSD", "frxEURUSD", "frxGBPUSD", "frxUSDCHF", "frxUSDJPY", "frxAUDUSD",
-        "R_25", "1HZ100V", "R_75", "R_50", "R_10", "1HZ10V",
+        "R_25", "1HZ100V", "R_75",
     }
     assert set(syms.keys()) == expected, f"Unexpected symbols: {set(syms.keys())}"
-    for bad in ("BOOM1000", "BOOM900", "CRASH1000", "CRASH900", "JD25", "JD50", "JD100", "1HZ75V", "1HZ90V", "stpRNG"):
+    for bad in ("BOOM1000", "BOOM900", "CRASH1000", "CRASH900", "JD25", "JD50", "JD100", "1HZ75V", "1HZ90V", "1HZ10V", "R_50", "R_10", "stpRNG"):
         assert bad not in syms, f"Eliminated bleeder/retired {bad} still in DEFAULT_SYMBOLS!"
     assert syms["cryBTCUSD"].granularity == 300 and syms["cryBTCUSD"].multiplier == 200
     assert syms["cryETHUSD"].granularity == 900 and syms["cryETHUSD"].multiplier == 100
@@ -89,9 +89,6 @@ def test_v3_config_and_universe():
     assert syms["R_25"].supports_vanilla and not syms["R_25"].supports_touch_notouch and not syms["R_25"].supports_turbos
     assert syms["1HZ100V"].supports_vanilla and syms["1HZ100V"].granularity == 60 and not syms["1HZ100V"].supports_multiplier
     assert syms["R_75"].supports_multiplier and syms["R_75"].multiplier == 50 and not syms["R_75"].supports_accumulator
-    assert syms["R_50"].supports_multiplier and syms["R_50"].granularity == 300 and syms["R_50"].multiplier == 80
-    assert syms["R_10"].supports_multiplier and syms["R_10"].granularity == 300 and syms["R_10"].multiplier == 400
-    assert syms["1HZ10V"].supports_multiplier and syms["1HZ10V"].supports_vanilla and syms["1HZ10V"].granularity == 300 and syms["1HZ10V"].multiplier == 400
     assert ALL_TRACKS == ("v6", "v7") and ACTIVE_TRACKS_DEFAULT == ("v6", "v7")
     assert V6_ACTIVE_BOOKS == ("vanilla", "multiplier")
     assert V3_ACTIVE_BOOKS == V6_ACTIVE_BOOKS and len(ALL_BOOK_TYPES) == 7
@@ -124,9 +121,9 @@ def test_v3_config_and_universe():
     assert RiskConfig().mult_tp_stake_frac == 2.50
     assert RiskConfig().mult_trail_arm_frac == 0.85
     assert RiskConfig().mult_trail_lock_frac == 0.65
-    assert PROFIT_PROFILE_V3_VERSION == "profit_profile_v7_trio30m_20261225"
+    assert PROFIT_PROFILE_V3_VERSION == "profit_profile_v7_core_20261228"
     assert SESSION_RESET_EPOCH >= 1797998100.0
-    print("✓ Test 1 passed: Parallel V6+V7 14-asset portfolio verified!")
+    print("✓ Test 1 passed: Parallel V6+V7 11-asset portfolio verified!")
 
 
 def test_v3_strategy_gates():
@@ -186,55 +183,28 @@ def test_v3_strategy_gates():
     assert eng._evaluate_multiplier_v3(fx_ind, "R_50", "synthetic", strategy_version="v6") is None
     assert eng.last_reject.get("R_50") == "mult_v6_excluded"
 
-    # 2b-v7. V7 Multiplier gates: cryBTCUSD ADX>=25, cryETHUSD 24/7 pullback, R_50/R_10/1HZ10V allowed, R_75/frxUSDJPY excluded!
-    btc_v7 = btc_ind.copy()
-    btc_v7.loc[btc_v7.index[-1], "adx"] = 23.5
-    assert eng._evaluate_multiplier_v3(btc_v7, "cryBTCUSD", "crypto", strategy_version="v6") is None
-    assert eng._evaluate_multiplier_v3(btc_v7, "cryBTCUSD", "crypto", strategy_version="v7") is None
-    btc_v7.loc[btc_v7.index[-1], "adx"] = 26.0
-    sig_btc_v7 = eng._evaluate_multiplier_v3(btc_v7, "cryBTCUSD", "crypto", strategy_version="v7")
-    assert sig_btc_v7 is not None and "V7 EMA9x21" in sig_btc_v7.duration_reason
-
+    # 2b-v7. V7 Multiplier Profit Core: ONLY cryETHUSD (24/7 pullback) allowed; losing pairs excluded!
     eth_v7 = fx_ind.copy()
     eth_v7.index = pd.DatetimeIndex(list(eth_v7.index[:-1]) + [pd.Timestamp("2026-12-16 20:00", tz="UTC")])  # 01:30 IST
     eth_v7.loc[eth_v7.index[-1], "adx"] = 22.5
-    assert eng._evaluate_multiplier_v3(eth_v7, "cryETHUSD", "crypto", strategy_version="v7") is not None
+    sig_eth_v7 = eng._evaluate_multiplier_v3(eth_v7, "cryETHUSD", "crypto", strategy_version="v7")
+    assert sig_eth_v7 is not None and "V7" in sig_eth_v7.duration_reason
 
-    r50_ind = fx_ind.copy()
-    r50_ind.index = pd.DatetimeIndex(list(r50_ind.index[:-1]) + [pd.Timestamp("2026-12-16 07:00", tz="UTC")])  # 12:30 IST
-    assert eng._evaluate_multiplier_v3(r50_ind, "R_50", "synthetic", strategy_version="v7") is not None
-    r50_sleep = r50_ind.copy()
-    r50_sleep.index = pd.DatetimeIndex(list(r50_sleep.index[:-1]) + [pd.Timestamp("2026-12-16 20:00", tz="UTC")])  # 01:30 IST
-    assert eng._evaluate_multiplier_v3(r50_sleep, "R_50", "synthetic", strategy_version="v7") is None
-    assert eng._evaluate_multiplier_v3(btc_ind, "R_10", "synthetic", strategy_version="v7") is not None
+    for excluded_sym, cls in [
+        ("cryBTCUSD", "crypto"), ("R_50", "synthetic"), ("R_10", "synthetic"),
+        ("1HZ10V", "synthetic"), ("R_75", "synthetic"), ("frxUSDJPY", "forex"), ("frxEURUSD", "forex"),
+    ]:
+        assert eng._evaluate_multiplier_v3(btc_ind if cls != "forex" else fx_ind, excluded_sym, cls, strategy_version="v7") is None
+        assert eng.last_reject.get(excluded_sym) == "mult_v7_excluded", (excluded_sym, eng.last_reject.get(excluded_sym))
 
-    dc10_ind = compute_indicators(_make_ohlc(260, freq="5min", start="2026-12-15 00:00", drift=0.0005, base=1000.0), eng.cfg)
-    dc10_ind.loc[dc10_ind.index[-1], ["adx", "ema_trend", "dc10_hi"]] = [21.0, 950.0, float(dc10_ind["close"].iloc[-1]) - 5.0]
-    assert eng._evaluate_multiplier_v3(dc10_ind, "1HZ10V", "synthetic", strategy_version="v7") is not None
-    assert eng._evaluate_multiplier_v3(dc10_ind, "R_75", "synthetic", strategy_version="v7") is None
-    assert eng.last_reject.get("R_75") == "mult_v7_excluded"
-    assert eng._evaluate_multiplier_v3(fx_ind, "frxUSDJPY", "forex", strategy_version="v7") is None
-    assert eng.last_reject.get("frxUSDJPY") == "mult_v7_excluded"
-
-    # Shared frxEURUSD 300s stream: V7 evaluates native 5m EMA9x21 (any 5m bar), V6 gates on 15m close (% 15 == 10)
+    # Shared frxEURUSD 300s stream: V6 gates on 15m close (% 15 == 10), V7 excludes EUR
     eur_5m = _make_ohlc(900, freq="5min", start="2026-12-13 00:00", drift=0.0001, base=1.0800)
     eur_wait = eur_5m.copy()
     eur_wait.index = pd.date_range(end=pd.Timestamp("2026-12-16 12:05", tz="UTC"), periods=len(eur_wait), freq="5min")
     assert eng.evaluate("frxEURUSD", "forex", eur_wait, params, contract_type="multiplier", unrestricted=True, strategy_version="v6") is None
     assert eng.last_reject.get("frxEURUSD") == "mult_wait_15m_close"
-    eng.evaluate("frxEURUSD", "forex", eur_wait, params, contract_type="multiplier", unrestricted=True, strategy_version="v7")
-    assert eng.last_reject.get("frxEURUSD") != "mult_wait_15m_close"
-    eur_v7_df = eur_wait.copy()
-    eur_v7_df.iloc[-20:, eur_v7_df.columns.get_loc("close")] *= 0.990
-    eur_v7_df.iloc[-1, eur_v7_df.columns.get_loc("close")] *= 1.025
-    eur_v7_df.iloc[-1, eur_v7_df.columns.get_loc("high")] *= 1.026
-    eur_v7_df_ind = compute_indicators(eur_v7_df, eng.cfg)
-    eur_v7_df_ind.loc[eur_v7_df_ind.index[-1], "adx"] = 22.0
-    eur_v7_df_ind.loc[eur_v7_df_ind.index[-1], "ema_trend"] = float(eur_v7_df_ind["close"].iloc[-1]) - 0.005
-    eur_v7_df_ind.loc[eur_v7_df_ind.index[-2], ["ema_fast", "ema_slow"]] = [1.080, 1.082]
-    eur_v7_df_ind.loc[eur_v7_df_ind.index[-1], ["ema_fast", "ema_slow"]] = [1.085, 1.083]
-    sig_eur_v7 = eng._evaluate_multiplier_v3(eur_v7_df_ind, "frxEURUSD", "forex", strategy_version="v7")
-    assert sig_eur_v7 is not None and "V7 EMA9x21" in sig_eur_v7.duration_reason
+    assert eng.evaluate("frxEURUSD", "forex", eur_wait, params, contract_type="multiplier", unrestricted=True, strategy_version="v7") is None
+    assert eng.last_reject.get("frxEURUSD") == "mult_v7_excluded"
 
     # 2c. Synthetic R_75 1m->5m Donchian20+E50 Multiplier gates cleanly on 5m boundaries
     r75_1m = _make_ohlc(350, freq="1min", start="2026-12-16 08:00", drift=0.001, base=40000.0)
@@ -313,7 +283,7 @@ def test_v3_strategy_gates():
     sig_vn7_30m = eng._evaluate_trend_option(van_morn, "R_25", "synthetic", "vanilla", 18.0, True, strategy_version="v7")
     assert sig_vn7_30m is not None and sig_vn7_30m.duration == 30
 
-    # V7 30m Donchian20 extensions: 1HZ100V & 1HZ10V at 30m (blocked on V6!); 1HZ90V retired from both!
+    # V7 30m Donchian20 extension: 1HZ100V ONLY during evening 18-24 IST (blocked on V6 & morning!); 1HZ10V & 1HZ90V retired!
     dc20_van = tb_ind.copy()
     dc20_van.loc[dc20_van.index[-1], ["close", "dc20_hi", "ema_trend", "rsi", "adx", "atr_pctile"]] = [
         2500.0, 2490.0, 2470.0, 62.0, 20.5, 0.48
@@ -322,7 +292,11 @@ def test_v3_strategy_gates():
     assert eng.last_reject.get("1HZ100V") == "vanilla_v6_excluded"
     sig_100v = eng._evaluate_trend_option(dc20_van, "1HZ100V", "synthetic", "vanilla", 18.0, True, strategy_version="v7")
     assert sig_100v is not None and sig_100v.duration == 30 and sig_100v.direction == "long"
-    # 1HZ100V rejects 15:00 IST, ADX>=24, or ATR<0.35
+    # 1HZ100V rejects 08:30 IST morning, 15:00 IST afternoon, ADX>=24, or ATR<0.35
+    dc_morn = dc20_van.copy()
+    dc_morn.index = pd.DatetimeIndex(list(dc20_van.index[:-1]) + [pd.Timestamp("2026-12-16 03:00", tz="UTC")])  # 08:30 IST
+    assert eng._evaluate_trend_option(dc_morn, "1HZ100V", "synthetic", "vanilla", 18.0, True, strategy_version="v7") is None
+    assert eng.last_reject.get("1HZ100V") == "vanilla_window"
     dc_15 = dc20_van.copy()
     dc_15.index = pd.DatetimeIndex(list(dc20_van.index[:-1]) + [pd.Timestamp("2026-12-16 09:30", tz="UTC")])
     assert eng._evaluate_trend_option(dc_15, "1HZ100V", "synthetic", "vanilla", 18.0, True, strategy_version="v7") is None
@@ -330,20 +304,11 @@ def test_v3_strategy_gates():
     dc_lo_atr.loc[dc_lo_atr.index[-1], "atr_pctile"] = 0.25
     assert eng._evaluate_trend_option(dc_lo_atr, "1HZ100V", "synthetic", "vanilla", 18.0, True, strategy_version="v7") is None
 
-    # 1HZ10V: 30m in 00-06 | 18-24 IST & ADX<20; rejected on V6 & rejected in 08:30 IST
-    dc_10v = dc20_van.copy()
-    dc_10v.loc[dc_10v.index[-1], "adx"] = 18.0
-    assert eng._evaluate_trend_option(dc_10v, "1HZ10V", "synthetic", "vanilla", 18.0, True, strategy_version="v6") is None
-    assert eng._evaluate_trend_option(dc_10v, "1HZ10V", "synthetic", "vanilla", 18.0, True, strategy_version="v7").duration == 30
-    dc_10v_morn = dc_10v.copy()
-    dc_10v_morn.index = pd.DatetimeIndex(list(dc_10v.index[:-1]) + [pd.Timestamp("2026-12-16 03:00", tz="UTC")])
-    assert eng._evaluate_trend_option(dc_10v_morn, "1HZ10V", "synthetic", "vanilla", 18.0, True, strategy_version="v7") is None
-
-    # 1HZ90V retired from BOTH V6 and V7 Vanillas!
-    dc_90v = dc20_van.copy()
-    assert eng._evaluate_trend_option(dc_90v, "1HZ90V", "synthetic", "vanilla", 18.0, True, strategy_version="v6") is None
-    assert eng._evaluate_trend_option(dc_90v, "1HZ90V", "synthetic", "vanilla", 18.0, True, strategy_version="v7") is None
-    assert eng.last_reject.get("1HZ90V") == "vanilla_v3_curated_only"
+    # 1HZ10V and 1HZ90V both retired from V6 & V7 Vanillas!
+    for ret_sym in ("1HZ10V", "1HZ90V"):
+        assert eng._evaluate_trend_option(dc20_van, ret_sym, "synthetic", "vanilla", 18.0, True, strategy_version="v6") is None
+        assert eng._evaluate_trend_option(dc20_van, ret_sym, "synthetic", "vanilla", 18.0, True, strategy_version="v7") is None
+        assert eng.last_reject.get(ret_sym) == "vanilla_v3_curated_only"
 
     # 4. Touch V6: STRICTLY ONETOUCH ONLY on R_25 (excl 09-15, ADX<20, atrp>=0.60) & 1HZ10V (06-12 IST, ADX<22, atrp>=0.45)!
     # NOTOUCH R_10 & 1HZ100V completely rejected! Live parity (unrestricted=False) enforced!
@@ -466,34 +431,13 @@ def test_v3_risk_sizing_and_exits():
         sc_vn5, r_vn5, _ = bot._evaluate_realtime_trade_ai(tr_vn5, 4.25, now=now)
         assert sc_vn5 and "85%" in r_vn5, (sc_vn5, r_vn5)
 
-        # V7 Trend-Aware Profit Lock (>=8m left & live trend aligned -> 45% floor; V6 stays 65%!)
-        up_df = _make_ohlc(90, freq="1min", drift=0.002, base=3000.0)
-        up_feed = CandleFeed("R_25", 60)
-        up_feed._load_history([
-            {"epoch": int(t.timestamp()), "open": float(r["open"]), "high": float(r["high"]),
-             "low": float(r["low"]), "close": float(r["close"])}
-            for t, r in up_df.iterrows()
-        ])
-        bot.feeds["R_25"] = up_feed
-        tr_vn7 = ActiveTradeTracker(contract_id=42, symbol="R_25", direction="long", stake=1.0, entry_price=3000.0, entry_time=now - 300, contract_type="vanilla", is_valid_to_sell=True, expiry_time=now + 600.0, bid_price=2.20, peak_profit=2.00, strategy_version="v7")
-        assert bot._evaluate_realtime_trade_ai(tr_vn7, 1.20, now=now)[0] is False  # >45% ($0.90) & >=8m left with uptrend intact!
-        sc_t7, r_t7, _ = bot._evaluate_realtime_trade_ai(tr_vn7, 0.88, now=now)
-        assert sc_t7 and "VANILLA TREND TRAIL" in r_t7 and "45%" in r_t7, (sc_t7, r_t7)
+        # Tight 65% Peak Trail restored on V7 too (no 45% giveback) & no early sideways cut on ETH Multiplier!
+        tr_vn7 = ActiveTradeTracker(contract_id=42, symbol="R_25", direction="long", stake=1.0, entry_price=3000.0, entry_time=now - 300, contract_type="vanilla", is_valid_to_sell=True, expiry_time=now + 600.0, bid_price=2.28, peak_profit=2.00, strategy_version="v7")
+        sc_t7, r_t7, _ = bot._evaluate_realtime_trade_ai(tr_vn7, 1.28, now=now)
+        assert sc_t7 and "VANILLA PEAK TRAIL" in r_t7 and "65%" in r_t7, (sc_t7, r_t7)
 
-        # V7 Multiplier Sideways Rescue (45m on R_10/1HZ10V, 60m on R_50/cryETHUSD when peak<+$0.25 & ADX/EMA broken; V6 untouched!)
-        dn_df = _make_ohlc(90, freq="5min", drift=-0.002, base=100.0)
-        dn_feed = CandleFeed("R_50", 300)
-        dn_feed._load_history([
-            {"epoch": int(t.timestamp()), "open": float(r["open"]), "high": float(r["high"]),
-             "low": float(r["low"]), "close": float(r["close"])}
-            for t, r in dn_df.iterrows()
-        ])
-        bot.feeds["R_50"] = dn_feed
-        tr_sw7 = ActiveTradeTracker(contract_id=43, symbol="R_50", direction="long", stake=1.0, entry_price=100.0, entry_time=now - 62 * 60, contract_type="multiplier", peak_profit=0.12, strategy_version="v7")
-        sc_sw7, r_sw7, act_sw7 = bot._evaluate_realtime_trade_ai(tr_sw7, -0.28, now=now)
-        assert sc_sw7 and act_sw7 == "loss" and "V7 SIDEWAYS RESCUE" in r_sw7, (sc_sw7, r_sw7)
-        tr_sw6 = ActiveTradeTracker(contract_id=44, symbol="R_50", direction="long", stake=1.0, entry_price=100.0, entry_time=now - 62 * 60, contract_type="multiplier", peak_profit=0.12, strategy_version="v6")
-        assert bot._evaluate_realtime_trade_ai(tr_sw6, -0.28, now=now)[0] is False
+        tr_eth7 = ActiveTradeTracker(contract_id=43, symbol="cryETHUSD", direction="long", stake=1.0, entry_price=3000.0, entry_time=now - 62 * 60, contract_type="multiplier", peak_profit=0.12, strategy_version="v7")
+        assert bot._evaluate_realtime_trade_ai(tr_eth7, -0.28, now=now)[0] is False  # No sideways early cut!
 
         # Proportional Vanilla Decay Shield for V7 3m (180s) expiry: 63s window (does NOT close at 100s left!)
         tr_vn3 = ActiveTradeTracker(contract_id=5, symbol="R_25", direction="long", stake=1.0, entry_price=3000.0, entry_time=now, contract_type="vanilla", is_valid_to_sell=True, expiry_time=now + 180.0, bid_price=1.80, peak_profit=1.00, strategy_version="v7")
@@ -558,9 +502,9 @@ def test_v3_async_e2e_and_dashboard():
         bot.client.sell_contract = mock_sell
         bot.client.subscribe_contract = mock_sub
 
-        # Seed capabilities cleanly for BTC and R_25
+        # Seed capabilities cleanly for ETH (parallel V6+V7), BTC (V6 only), and R_25
         syms_cfg = {s.symbol: s for s in DEFAULT_SYMBOLS}
-        for sym, freq in [("cryBTCUSD", "1h"), ("R_25", "1min")]:
+        for sym, freq in [("cryETHUSD", "1h"), ("cryBTCUSD", "1h"), ("R_25", "1min")]:
             df = _make_ohlc(260, freq=freq, start="2026-12-01 00:00", drift=0.001, base=1000.0)
             sc = syms_cfg[sym]
             feed = CandleFeed(sym, sc.granularity)
@@ -587,7 +531,7 @@ def test_v3_async_e2e_and_dashboard():
         def forced_v3_eval(sym, ac, frame, params, contract_type="rise_fall", unrestricted=False, strategy_version="v6"):
             ts = frame.index[-1]
             c = float(frame["close"].iloc[-1])
-            if sym == "cryBTCUSD" and contract_type == "multiplier":
+            if sym in ("cryETHUSD", "cryBTCUSD") and contract_type == "multiplier":
                 return Signal(sym, ac, "long", 4.6, 0.85, "trend", c, 200.0, ts, {"adx": 26.0}, {}, duration=0, duration_unit="m", duration_reason=f"{strategy_version.upper()} EMA9x21")
             if sym == "R_25" and contract_type == "vanilla":
                 vdur = 30
@@ -597,50 +541,53 @@ def test_v3_async_e2e_and_dashboard():
         bot.strategy.evaluate = forced_v3_eval
 
         async def run():
-            await bot._process_symbol("cryBTCUSD")
+            await bot._process_symbol("cryETHUSD")
             await bot._process_symbol("R_25")
-            assert len(bought) == 4, f"Expected BOTH V6 & V7 parallel trades (2 Mult + 2 Van), got {bought}"
+            assert len(bought) == 4, f"Expected BOTH V6 & V7 parallel trades (2 ETH Mult + 2 R_25 Van), got {bought}"
+            await bot._process_symbol("cryBTCUSD")
+            assert len(bought) == 5 and bought[4][2]["symbol"] == "cryBTCUSD", f"Expected cryBTCUSD in V6 only, got {bought}"
+            btc_only_db = {r["contract_id"]: r["strategy_version"] for r in bot.store.open_trades()}
+            assert btc_only_db[bought[4][1]] == "v6"
             assert bought[0][0] == "multiplier" and bought[0][2]["stop_loss"] == 0.85 and bought[0][2]["take_profit"] == 2.50
             assert bought[1][0] == "multiplier" and bought[1][2]["stop_loss"] == 0.85 and bought[1][2]["take_profit"] == 2.50
             assert bought[2][0] == "vanilla" and bought[2][2]["duration"] == 30
             assert bought[3][0] == "vanilla" and bought[3][2]["duration"] == 30
-            open_rows_db = {r["contract_id"]: r["strategy_version"] for r in bot.store.open_trades()}
-            assert open_rows_db[bought[0][1]] == "v6" and open_rows_db[bought[1][1]] == "v7"
-            assert open_rows_db[bought[2][1]] == "v6" and open_rows_db[bought[3][1]] == "v7"
+            assert btc_only_db[bought[0][1]] == "v6" and btc_only_db[bought[1][1]] == "v7"
+            assert btc_only_db[bought[2][1]] == "v6" and btc_only_db[bought[3][1]] == "v7"
 
             # Verify V7 R_25 2-Stacking: <5m blocked; >=5m opposite dir blocked; >=5m same dir opens 2nd (max 2)! V6 stays 1 slot!
             v7_r25_cid = bought[3][1]
             await bot._process_symbol("R_25")
-            assert len(bought) == 4, f"Must not stack before 5m gap, got {bought}"
+            assert len(bought) == 5, f"Must not stack before 5m gap, got {bought}"
             bot._active_trackers[v7_r25_cid].entry_time = time.time() - 310.0
             bot.risk_books["v7:vanilla"].open_positions[v7_r25_cid].opened_at = time.time() - 310.0
             rm_v7v = bot.risk_books["v7:vanilla"]
             opp_dec = rm_v7v.evaluate(TradeIntent("R_25", "synthetic", "short", 1000.0, 3.0, 0.80, "trend", 0, 1.0, 60, "vanilla", 30, "m"), 5000.0)
             assert not opp_dec.approved and "same direction" in "; ".join(opp_dec.reasons), opp_dec.reasons
             await bot._process_symbol("R_25")
-            assert len(bought) == 5 and bought[4][0] == "vanilla", f"Expected 2nd same-dir V7 R_25 stack, got {bought}"
+            assert len(bought) == 6 and bought[5][0] == "vanilla", f"Expected 2nd same-dir V7 R_25 stack, got {bought}"
             assert len([t for t in bot._active_trackers.values() if t.symbol == "R_25" and t.strategy_version == "v7"]) == 2
             max2_dec = rm_v7v.evaluate(TradeIntent("R_25", "synthetic", "long", 1000.0, 3.0, 0.80, "trend", 0, 1.0, 60, "vanilla", 30, "m"), 5000.0)
             assert not max2_dec.approved and "already open" in "; ".join(max2_dec.reasons), max2_dec.reasons
             # 0m Post-Close Instant Re-Entry (NO wait after win or loss!)
-            c2 = bought[4][1]
+            c2 = bought[5][1]
             rm_v7v.register_close(v7_r25_cid, 1.20)
             rm_v7v.register_close(c2, -1.00)
             bot._active_trackers.pop(v7_r25_cid, None)
             bot._active_trackers.pop(c2, None)
             await bot._process_symbol("R_25")
-            assert len(bought) == 6, f"Expected 0m instant re-entry after close, got {bought}"
+            assert len(bought) == 7, f"Expected 0m instant re-entry after close, got {bought}"
 
-            # Verify live POC tick triggers V3 SWING TRAIL LOCK on BTC Multiplier once peak >= +0.90 -> falls <= 65%
-            btc_cid = bought[0][1]
-            await bot._on_contract_update(btc_cid, {"proposal_open_contract": {"contract_id": btc_cid, "entry_tick": 1200.0, "profit": 1.10}})
-            await bot._on_contract_update(btc_cid, {"proposal_open_contract": {"contract_id": btc_cid, "entry_tick": 1200.0, "profit": 0.68}})
-            assert btc_cid in sold, f"Expected BTC V3 Swing Trail close at +0.68 <= 0.65*1.10, sold={sold}"
+            # Verify live POC tick triggers V3 SWING TRAIL LOCK on ETH Multiplier once peak >= +0.90 -> falls <= 65%
+            eth_cid = bought[0][1]
+            await bot._on_contract_update(eth_cid, {"proposal_open_contract": {"contract_id": eth_cid, "entry_tick": 1200.0, "profit": 1.10}})
+            await bot._on_contract_update(eth_cid, {"proposal_open_contract": {"contract_id": eth_cid, "entry_tick": 1200.0, "profit": 0.68}})
+            assert eth_cid in sold, f"Expected ETH V3 Swing Trail close at +0.68 <= 0.65*1.10, sold={sold}"
 
             # Verify V7 FX 8h time-horizon cap closes a V7 FX position >=8h old
             syms_all = {s.symbol: s for s in DEFAULT_SYMBOLS}
             bot.symbols["frxXAUUSD"] = syms_all["frxXAUUSD"]
-            bot.feeds["frxXAUUSD"] = bot.feeds["cryBTCUSD"]
+            bot.feeds["frxXAUUSD"] = bot.feeds["cryETHUSD"]
             bot._active_trackers[88801] = ActiveTradeTracker(
                 88801, "frxXAUUSD", "long", 1.0, 3600.0, time.time() - 8 * 3600 - 30,
                 contract_type="multiplier", strategy_version="v7", book_key="v7:multiplier",
@@ -691,12 +638,14 @@ def test_v3_async_e2e_and_dashboard():
             # Verify _recover_open_trades cleanly adopts Vanilla (V7 3m vs V6 30m + 1HZ* V7-only), restores bars_held age, and disambiguates V6/V7 duplicates
             async def mock_portfolio():
                 now_p = time.time()
+                ts_morn = datetime(2026, 12, 24, 9, 0, tzinfo=ist).timestamp()
                 return [
                     {"contract_id": 992001, "underlying_symbol": "R_25", "contract_type": "VANILLALONGPUT", "buy_price": 1.0, "purchase_time": now_p - 60, "expiry_time": now_p + 120, "shortcode": "VANILLALONGPUT_R_25_1.00_1798000804_1798000984_S10P_0.422882_0"},
                     {"contract_id": 992002, "underlying_symbol": "cryBTCUSD", "contract_type": "MULTUP", "buy_price": 1.0, "purchase_time": now_p - 4200, "shortcode": "MULTUP_cryBTCUSD_1.00_200_1798000000"},
                     {"contract_id": 992003, "underlying_symbol": "R_50", "contract_type": "MULTUP", "buy_price": 1.0, "purchase_time": now_p - 300, "shortcode": "MULTUP_R_50_1.00_100_1798000000"},
                     {"contract_id": 992004, "underlying_symbol": "frxGBPUSD", "contract_type": "MULTDOWN", "buy_price": 1.0, "purchase_time": now_p - 29100, "shortcode": "MULTDOWN_frxGBPUSD_1.00_300_1798000000"},
-                    {"contract_id": 992005, "underlying_symbol": "frxGBPUSD", "contract_type": "MULTDOWN", "buy_price": 1.0, "purchase_time": now_p - 29000, "shortcode": "MULTDOWN_frxGBPUSD_1.00_300_1798000000"},
+                    {"contract_id": 992005, "underlying_symbol": "cryETHUSD", "contract_type": "MULTUP", "buy_price": 1.0, "purchase_time": ts_morn, "shortcode": "MULTUP_cryETHUSD_1.00_100_1798000000"},
+                    {"contract_id": 992008, "underlying_symbol": "cryETHUSD", "contract_type": "MULTUP", "buy_price": 1.0, "purchase_time": ts_morn + 60, "shortcode": "MULTUP_cryETHUSD_1.00_100_1798000000"},
                     {"contract_id": 992006, "underlying_symbol": "1HZ100V", "contract_type": "VANILLALONGCALL", "buy_price": 1.0, "purchase_time": now_p - 120, "expiry_time": now_p + 480, "shortcode": "VANILLALONGCALL_1HZ100V_1.00_1798000800_1798001400_S10P_0.22_0"},
                     {"contract_id": 992007, "underlying_symbol": "1HZ90V", "contract_type": "VANILLALONGPUT", "buy_price": 1.0, "purchase_time": now_p - 90, "expiry_time": now_p + 510, "shortcode": "VANILLALONGPUT_1HZ90V_1.00_1798000800_1798001400_S10P_0.026_0"},
                 ]
@@ -712,7 +661,8 @@ def test_v3_async_e2e_and_dashboard():
             assert 992002 in adopted and adopted[992002]["direction"] == "long" and adopted[992002]["contract_type"] == "multiplier" and adopted[992002]["strategy_version"] == "v6"
             assert 992003 in adopted and adopted[992003]["strategy_version"] == "v7"
             assert 992004 in adopted and adopted[992004]["strategy_version"] == "v6"
-            assert 992005 in adopted and adopted[992005]["strategy_version"] == "v7"
+            assert 992005 in adopted and adopted[992005]["strategy_version"] == "v6"
+            assert 992008 in adopted and adopted[992008]["strategy_version"] == "v7"
             assert 992006 in adopted and adopted[992006]["strategy_version"] == "v7" and adopted[992006]["symbol"] == "1HZ100V"
             assert 992007 in adopted and adopted[992007]["strategy_version"] == "v7" and adopted[992007]["symbol"] == "1HZ90V"
             assert bot._active_trackers[992002].bars_held >= 13
