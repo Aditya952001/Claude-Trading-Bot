@@ -121,7 +121,7 @@ def test_v3_config_and_universe():
     assert RiskConfig().mult_tp_stake_frac == 2.50
     assert RiskConfig().mult_trail_arm_frac == 0.85
     assert RiskConfig().mult_trail_lock_frac == 0.65
-    assert PROFIT_PROFILE_V3_VERSION == "profit_profile_v7_core_20261228"
+    assert PROFIT_PROFILE_V3_VERSION == "profit_profile_v7_optb_20261230"
     assert SESSION_RESET_EPOCH >= 1797998100.0
     print("✓ Test 1 passed: Parallel V6+V7 11-asset portfolio verified!")
 
@@ -183,12 +183,18 @@ def test_v3_strategy_gates():
     assert eng._evaluate_multiplier_v3(fx_ind, "R_50", "synthetic", strategy_version="v6") is None
     assert eng.last_reject.get("R_50") == "mult_v6_excluded"
 
-    # 2b-v7. V7 Multiplier Profit Core: ONLY cryETHUSD (24/7 pullback) allowed; losing pairs excluded!
+    # 2b-v7. V7 Multiplier Option B: ONLY cryETHUSD (24/7 pullback + 1h top-down trend) allowed!
     eth_v7 = fx_ind.copy()
-    eth_v7.index = pd.DatetimeIndex(list(eth_v7.index[:-1]) + [pd.Timestamp("2026-12-16 20:00", tz="UTC")])  # 01:30 IST
+    eth_v7.index = pd.date_range("2026-12-14 03:30", periods=len(eth_v7), freq="15min", tz="UTC")
+    eth_v7.loc[eth_v7.index[:-2], "close"] = np.linspace(3400.0, 3685.0, len(eth_v7) - 2)
     eth_v7.loc[eth_v7.index[-1], "adx"] = 22.5
     sig_eth_v7 = eng._evaluate_multiplier_v3(eth_v7, "cryETHUSD", "crypto", strategy_version="v7")
     assert sig_eth_v7 is not None and "V7" in sig_eth_v7.duration_reason
+    # Counter-trend completed 1h bar blocks V7 cryETHUSD long bounce!
+    eth_v7_1h_down = eth_v7.copy()
+    eth_v7_1h_down.loc[eth_v7_1h_down.index[:-2], "close"] = np.linspace(4500.0, 3500.0, len(eth_v7_1h_down) - 2)
+    assert eng._evaluate_multiplier_v3(eth_v7_1h_down, "cryETHUSD", "crypto", strategy_version="v7") is None
+    assert eng.last_reject.get("cryETHUSD") == "mult_v7_1h_trend"
 
     for excluded_sym, cls in [
         ("cryBTCUSD", "crypto"), ("R_50", "synthetic"), ("R_10", "synthetic"),
@@ -223,8 +229,10 @@ def test_v3_strategy_gates():
     # CALL requires body>=0.40; PUT requires adx<22 & body>=0.50!
     tb_raw = _make_ohlc(220, freq="1min", drift=0.0005, base=3000.0)
     tb_ind = compute_indicators(tb_raw, eng.cfg)
+    tb_ind.loc[tb_ind.index[-121:-4], "high"] = 3020.0
+    tb_ind.loc[tb_ind.index[-121:-4], "low"] = 2995.0
     tb_ind.loc[tb_ind.index[-1], ["close", "adx", "atr_pctile", "atr", "ema_fast", "ema_slow", "ema_trend", "rsi", "ext_trend_z", "body_ratio"]] = [
-        3012.0, 20.5, 0.40, 2.0, 3020.0, 3010.0, 3000.0, 56.0, 0.60, 0.55
+        3011.2, 20.5, 0.40, 2.0, 3020.0, 3010.0, 3000.0, 56.0, 0.60, 0.55
     ]
     tb_ind.index = pd.DatetimeIndex(list(tb_ind.index[:-1]) + [pd.Timestamp("2026-12-16 14:00", tz="UTC")])  # 19:30 IST allowed
     # Parity check: works even when unrestricted=False (Pre-Live / Live parity!)
@@ -239,10 +247,12 @@ def test_v3_strategy_gates():
 
     # PUT strict gate: adx=20.5, body=0.55, tight prev3 pause (<2.2 ATR) & close near EMA21 PASSES
     tb_put = tb_ind.copy()
+    tb_put.loc[tb_put.index[-121:-4], "high"] = 2996.0
+    tb_put.loc[tb_put.index[-121:-4], "low"] = 2978.0
     tb_put.loc[tb_put.index[-4:-1], "high"] = 2991.0
     tb_put.loc[tb_put.index[-4:-1], "low"] = 2989.0
     tb_put.loc[tb_put.index[-1], ["close", "ema_fast", "ema_slow", "ema_trend", "rsi", "ext_trend_z", "adx", "body_ratio"]] = [
-        2988.0, 2980.0, 2990.0, 3000.0, 44.0, -0.60, 20.5, 0.55
+        2988.8, 2980.0, 2990.0, 3000.0, 44.0, -0.60, 20.5, 0.55
     ]
     sig_vn_p = eng._evaluate_trend_option(tb_put, "R_25", "synthetic", "vanilla", 18.0, False)
     assert sig_vn_p is not None and sig_vn_p.duration == 30 and sig_vn_p.direction == "short"
@@ -252,10 +262,22 @@ def test_v3_strategy_gates():
     tb_put_noisy.loc[tb_put_noisy.index[-3], "low"] = 2980.0
     assert eng._evaluate_trend_option(tb_put_noisy, "R_25", "synthetic", "vanilla", 18.0, True, strategy_version="v7") is None
     assert eng.last_reject.get("R_25") == "vanilla_put_no_pause"
+    # Tightened Option B non-chasing (<=0.85 ATR) and 2h S&R Room (>=1.20 ATR) on V7 ONLY (V6 untouched!)
     tb_chase = tb_ind.copy()
-    tb_chase.loc[tb_chase.index[-1], "close"] = 3020.0
+    tb_chase.loc[tb_chase.index[-1], "close"] = 3012.0  # ext = 1.00 > 0.85
     assert eng._evaluate_trend_option(tb_chase, "R_25", "synthetic", "vanilla", 18.0, True, strategy_version="v7") is None
     assert eng.last_reject.get("R_25") == "vanilla_chasing_ema"
+    assert eng._evaluate_trend_option(tb_chase, "R_25", "synthetic", "vanilla", 18.0, True, strategy_version="v6") is not None
+    tb_sr_ceil = tb_ind.copy()
+    tb_sr_ceil.loc[tb_sr_ceil.index[-121:-4], "high"] = 3012.0  # ceiling room = 0.40 ATR < 1.20
+    assert eng._evaluate_trend_option(tb_sr_ceil, "R_25", "synthetic", "vanilla", 18.0, True, strategy_version="v7") is None
+    assert eng.last_reject.get("R_25") == "vanilla_sr_ceiling"
+    assert eng._evaluate_trend_option(tb_sr_ceil, "R_25", "synthetic", "vanilla", 18.0, True, strategy_version="v6") is not None
+    tb_sr_flr = tb_put.copy()
+    tb_sr_flr.loc[tb_sr_flr.index[-121:-4], "low"] = 2988.0  # floor room = 0.40 ATR < 1.20
+    assert eng._evaluate_trend_option(tb_sr_flr, "R_25", "synthetic", "vanilla", 18.0, True, strategy_version="v7") is None
+    assert eng.last_reject.get("R_25") == "vanilla_sr_floor"
+    assert eng._evaluate_trend_option(tb_sr_flr, "R_25", "synthetic", "vanilla", 18.0, True, strategy_version="v6") is not None
     tb_put_hi_adx = tb_put.copy()
     tb_put_hi_adx.loc[tb_put_hi_adx.index[-1], "adx"] = 22.8
     assert eng._evaluate_trend_option(tb_put_hi_adx, "R_25", "synthetic", "vanilla", 18.0, False) is None
@@ -282,6 +304,15 @@ def test_v3_strategy_gates():
     van_morn.index = pd.DatetimeIndex(list(tb_ind.index[:-1]) + [pd.Timestamp("2026-12-16 03:00", tz="UTC")])  # 08:30 IST
     sig_vn7_30m = eng._evaluate_trend_option(van_morn, "R_25", "synthetic", "vanilla", 18.0, True, strategy_version="v7")
     assert sig_vn7_30m is not None and sig_vn7_30m.duration == 30
+    # 11:45 AM IST cutoff blocks deadzone spillover on V7 (11:40 IST passes; 11:46 IST rejected; V6 untouched!)
+    van_1140 = tb_ind.copy()
+    van_1140.index = pd.DatetimeIndex(list(tb_ind.index[:-1]) + [pd.Timestamp("2026-12-16 06:10", tz="UTC")])  # 11:40 IST
+    assert eng._evaluate_trend_option(van_1140, "R_25", "synthetic", "vanilla", 18.0, True, strategy_version="v7") is not None
+    van_1146 = tb_ind.copy()
+    van_1146.index = pd.DatetimeIndex(list(tb_ind.index[:-1]) + [pd.Timestamp("2026-12-16 06:16", tz="UTC")])  # 11:46 IST
+    assert eng._evaluate_trend_option(van_1146, "R_25", "synthetic", "vanilla", 18.0, True, strategy_version="v7") is None
+    assert eng.last_reject.get("R_25") == "vanilla_r25_window"
+    assert eng._evaluate_trend_option(van_1146, "R_25", "synthetic", "vanilla", 18.0, True, strategy_version="v6") is not None
 
     # V7 30m Donchian20 extension: 1HZ100V ONLY during evening 18-24 IST (blocked on V6 & morning!); 1HZ10V & 1HZ90V retired!
     dc20_van = tb_ind.copy()
@@ -527,6 +558,7 @@ def test_v3_async_e2e_and_dashboard():
 
         assert bot._history_count_for("frxEURUSD", 300) == 900
         assert bot._history_count_for("R_75", 60) == 1250
+        assert bot._history_count_for("cryETHUSD", 900) == 400
         orig_eval = bot.strategy.evaluate
         def forced_v3_eval(sym, ac, frame, params, contract_type="rise_fall", unrestricted=False, strategy_version="v6"):
             ts = frame.index[-1]

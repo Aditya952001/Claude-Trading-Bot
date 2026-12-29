@@ -600,7 +600,7 @@ class StrategyEngine:
             if sv == "v7" and sym_u in _V7_VANILLA_DONCHIAN_SPECS:
                 return self._evaluate_v7_donchian_vanilla(last, ts, symbol, asset_class, sym_u, hr_ist, adx, atrp, et)
             if sv == "v7":
-                # V7 30m R_25 across 00-06, 06-12 & 18-24 IST (blocks 12-18 deadzone)
+                # V7 Option B 30m R_25 across 00-06, 06-11:45 & 18-24 IST (blocks 11:45-18 deadzone spillover)
                 if 18 <= hr_ist < 24:
                     if not (16.0 <= adx < 24.0):
                         return self._rej(symbol, "vanilla_adx_band")
@@ -608,6 +608,8 @@ class StrategyEngine:
                     if not (16.0 <= adx < 28.0):
                         return self._rej(symbol, "vanilla_adx_band")
                 elif 6 <= hr_ist < 12:
+                    if hr_ist == 11 and _ist_dt(ts).minute >= 45:
+                        return self._rej(symbol, "vanilla_r25_window")
                     if not (16.0 <= adx < 24.0):
                         return self._rej(symbol, "vanilla_adx_band")
                 else:
@@ -641,8 +643,18 @@ class StrategyEngine:
             if sv == "v7":
                 atr_v = float(last["atr"])
                 cl_v = float(last["close"])
-                if abs(cl_v - es) / atr_v > 1.80:
+                if abs(cl_v - es) / atr_v > 0.85:
                     return self._rej(symbol, "vanilla_chasing_ema")
+                if len(df) >= 10:
+                    win2h = df.iloc[max(0, len(df) - 121):max(1, len(df) - 4)]
+                    if v_dir == "long":
+                        room = (float(win2h["high"].max()) - cl_v) / atr_v
+                        if room < 1.20:
+                            return self._rej(symbol, "vanilla_sr_ceiling")
+                    else:
+                        room = (cl_v - float(win2h["low"].min())) / atr_v
+                        if room < 1.20:
+                            return self._rej(symbol, "vanilla_sr_floor")
                 if v_dir == "short" and len(df) >= 4:
                     prev3 = df.iloc[-4:-1]
                     rng3 = (float(prev3["high"].max()) - float(prev3["low"].min())) / atr_v
@@ -752,6 +764,19 @@ class StrategyEngine:
 
         if not direction:
             return self._rej(symbol, f"mult_{sv}_{setup}_wait")
+        if sv == "v7" and sym_u == "CRYETHUSD":
+            s_close = df.loc[df.index <= ts, "close"].sort_index()
+            h1 = s_close.resample("1h", label="left", closed="left").last().dropna()
+            avail_1h = h1.index + pd.Timedelta(seconds=3600)
+            done_1h = h1[avail_1h <= ts + pd.Timedelta(seconds=900)]
+            if len(done_1h) >= 24:
+                e9_1h = float(done_1h.ewm(span=9, adjust=False).mean().iloc[-1])
+                e21_1h = float(done_1h.ewm(span=21, adjust=False).mean().iloc[-1])
+                c_1h = float(done_1h.iloc[-1])
+                if direction == "long" and not (c_1h > e9_1h > e21_1h):
+                    return self._rej(symbol, "mult_v7_1h_trend")
+                if direction == "short" and not (c_1h < e9_1h < e21_1h):
+                    return self._rej(symbol, "mult_v7_1h_trend")
         score = 4.6 if direction == "long" else -4.6
         conf = min(0.95, 0.70 + max(0.0, adx - 20.0) / 50.0)
         return self._make_option_signal(

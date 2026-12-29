@@ -33,7 +33,7 @@ def get_session_reset_epoch() -> float:
     return max(SESSION_RESET_EPOCH, env_ep)
 
 
-PROFIT_PROFILE_V2_VERSION: str = "profit_profile_v7_core_20261228"
+PROFIT_PROFILE_V2_VERSION: str = "profit_profile_v7_optb_20261230"
 PROFIT_PROFILE_V3_VERSION: str = PROFIT_PROFILE_V2_VERSION
 
 ALL_TRACKS: Tuple[str, ...] = ("v6", "v7")
@@ -121,10 +121,10 @@ class SymbolConfig:
     supports_accumulator: bool = True
 
 
-# NOTE: Parallel V6 (Old Best) + V7 (Profit Core) Portfolio Universe (11 Assets):
+# NOTE: Parallel V6 (Old Best) + V7 (Option B Chart-Structure Core) Portfolio Universe (11 Assets):
 #   - V6: VANILLA (30m R_25 06-12|18-24 IST) + MULTIPLIER (BTC, ETH, XAU, 5 FX, R_75)
-#   - V7: VANILLA Profit Core 30m (R_25 2-Stack + Calm-PUT + 1HZ100V 30m 18-24 IST)
-#       + MULTIPLIER Profit Core (ETH 24/7 pullback, no early sideways cut)
+#   - V7: VANILLA Option B 30m (R_25 Fresh<=0.85+2hS&R+11:45 + 1HZ100V 30m 18-24 IST)
+#       + MULTIPLIER Option B (ETH 24/7 pullback + 1h top-down trend, no sideways cut)
 DEFAULT_SYMBOLS: Tuple[SymbolConfig, ...] = (
     # Real Macro Multipliers
     SymbolConfig("cryBTCUSD", AssetClass.CRYPTO, multiplier=200, granularity=300,

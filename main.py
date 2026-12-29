@@ -702,7 +702,7 @@ class TradingBot:
                                 mult_min = 5 if sc.granularity <= 300 else 15
                             else:
                                 mult_min = 15 if sym_u == "FRXEURUSD" else (5 if (sym_u in ("R_50", "R_75") and sc.granularity == 60) else max(1, sc.granularity // 60))
-                            m_info = f"{mult_min}m • x{eff_mult} ({spec[0]})"
+                            m_info = f"{mult_min}m • x{eff_mult} ({spec[0]} + 1h Trend)" if (t == "v7" and sym_u == "CRYETHUSD") else f"{mult_min}m • x{eff_mult} ({spec[0]})"
                         self._arena_capabilities.setdefault(f"{t}:multiplier", {})[sc.symbol] = _cap_rec(
                             sc.symbol, sc.asset_class.value, t_ok, m_reason, m_info
                         )
@@ -810,7 +810,7 @@ class TradingBot:
                 if has_vanilla:
                     if mode is TradeMode.ARENA:
                         _v7_van_lbl = {
-                            "R_25": f"30m CALL/Calm-PUT + 2-Stack ({v_bar_label})",
+                            "R_25": f"30m CALL/Calm-PUT Fresh+S&R 2x ({v_bar_label})",
                             "1HZ100V": f"30m Donch20 (18-24 IST • {v_bar_label})",
                         }
                         for t in active_tracks:
@@ -1306,10 +1306,13 @@ class TradingBot:
         """Fetch deeper history when a single WebSocket feed serves a resampled higher timeframe.
         - frxEURUSD 300s (900 bars -> 300 x 15m bars for V6 AND native 5m for V7)
         - R_50 / R_75 60s (1250 bars -> 250 x 5m bars)
+        - cryETHUSD 900s (400 bars -> 100 x 1h completed bars for V7 1h top-down trend)
         """
         sym_u = sym.upper()
         if sym_u == "FRXEURUSD" and gran == 300:
             return 900
+        if sym_u == "CRYETHUSD" and gran == 900:
+            return 400
         if sym_u in ("R_50", "R_75") and gran == 60:
             return 1250
         return self.cfg.strategy.history_candles
