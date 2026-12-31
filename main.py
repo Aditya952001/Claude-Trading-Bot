@@ -857,6 +857,8 @@ class TradingBot:
                             "R_25": f"30m Structure+HL/LH+MTF Win-2x ({v_bar_label})",
                         }
                         for t in active_tracks:
+                            if t == "v8":
+                                continue
                             van_allow = _VANILLA_V7_ALLOWED if t == "v7" else _VANILLA_V6_ALLOWED
                             t_v_ok = sym_u in van_allow
                             if t_v_ok:
@@ -3276,7 +3278,12 @@ class TradingBot:
             return
         now = float(now_ts if now_ts is not None else time.time())
         v8_book = self._book_for("multiplier", "v8")
-        v8_book.roll_day()
+        if v8_book.day != v8_book._today():
+            try:
+                cur_bal = await self.client.get_balance()
+            except Exception:
+                cur_bal = float(v8_book.day_start_equity or 0.0)
+            v8_book.roll_day_if_needed(cur_bal)
 
         # Fetch each required (symbol, granularity) once per cycle
         df_cache: Dict[tuple[str, int], object] = {}

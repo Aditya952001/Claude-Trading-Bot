@@ -230,6 +230,21 @@ def test_v8_bot_isolation_and_concurrent_legs():
             assert bot.store.get_kv("v8_last_bar:xau_ldn") == "1700003600"
             assert bot._v8_open_tracker_for_leg("xau_ldn").contract_id == 1001
             assert bot._v8_open_tracker_for_leg("xau_ema").contract_id == 1002
+
+            # Full _run_v8_cycle() E2E test (catches RiskManager API drift like roll_day_if_needed!)
+            bot.client.get_balance = AsyncMock(return_value=7388.91)  # type: ignore[method-assign]
+            end_dt = datetime(2026, 12, 31, 10, 0, tzinfo=timezone.utc)
+            def _fake_candles(sym, gran, count):
+                freq = "1h" if gran == 3600 else "4h"
+                idx_c = pd.date_range(end=end_dt, periods=250, freq=freq, tz="UTC")
+                v = np.full(250, 3500.0)
+                return _mk_candles([int(ts.timestamp()) for ts in idx_c], v, v + 5, v - 5, v)
+            bot.client.get_candles = AsyncMock(side_effect=_fake_candles)  # type: ignore[method-assign]
+            bot.risk_books["v8:multiplier"].day = "2026-12-30"  # force midnight roll!
+            asyncio.run(bot._run_v8_cycle(end_dt.timestamp() + 3601))
+            assert bot.risk_books["v8:multiplier"].day == bot.risk_books["v8:multiplier"]._today()
+            assert bot._v8_leg_status.get("xau_ldn")
+            assert bot._v8_leg_status.get("btc_ema")
         finally:
             os.environ.pop("ACTIVE_TRACKS", None)
             os.environ.pop("V8_STAKE_USD", None)
