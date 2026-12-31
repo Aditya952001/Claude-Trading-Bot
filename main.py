@@ -768,7 +768,7 @@ class TradingBot:
                 else:
                     _set_cap("turbos", sc.symbol, sc.asset_class.value, False, "v3_excluded" if not sc.supports_turbos else "unsupported")
 
-                # 4. Vanilla (V6: R_25 30m | V7 Profit Core 30m: R_25 2-Stack + 1HZ100V Evening Donch20)
+                # 4. Vanilla (V6: R_25 30m | V7 Structure: R_25 30m HL/LH+MTF+Win-Stack)
                 vn_contracts = [c for c in avail if c.get("contract_category") == "vanilla"]
                 has_vanilla = False
                 v_bar_label = "+0.00"
@@ -810,8 +810,7 @@ class TradingBot:
                 if has_vanilla:
                     if mode is TradeMode.ARENA:
                         _v7_van_lbl = {
-                            "R_25": f"30m CALL/Calm-PUT Fresh+S&R 2x ({v_bar_label})",
-                            "1HZ100V": f"30m Donch20 (18-24 IST • {v_bar_label})",
+                            "R_25": f"30m Structure+HL/LH+MTF Win-2x ({v_bar_label})",
                         }
                         for t in active_tracks:
                             van_allow = _VANILLA_V7_ALLOWED if t == "v7" else _VANILLA_V6_ALLOWED
@@ -1083,7 +1082,7 @@ class TradingBot:
                     sv = "v7"
                 elif ctype == "multiplier" and sym_u == "FRXEURUSD" and (round(p_time / 300.0) % 3) != 0:
                     sv = "v7"
-                elif ctype == "vanilla" and (sym_u in ("1HZ100V", "1HZ10V", "1HZ90V") or (sym_u == "R_25" and dur_m < 20)):
+                elif ctype == "vanilla" and (sym_u in ("1HZ100V", "1HZ10V", "1HZ90V") or (sym_u == "R_25" and (dur_m < 20 or not ((6 <= p_ist_hr < 12) or (18 <= p_ist_hr < 24))))):
                     sv = "v7"
                 elif self._active_tracks() == ("v7",):
                     sv = "v7"
@@ -1306,11 +1305,14 @@ class TradingBot:
         """Fetch deeper history when a single WebSocket feed serves a resampled higher timeframe.
         - frxEURUSD 300s (900 bars -> 300 x 15m bars for V6 AND native 5m for V7)
         - R_50 / R_75 60s (1250 bars -> 250 x 5m bars)
+        - R_25 60s (600 bars -> 40 x 15m completed bars for V7 15m/5m MTF + HL/LH pivots)
         - cryETHUSD 900s (400 bars -> 100 x 1h completed bars for V7 1h top-down trend)
         """
         sym_u = sym.upper()
         if sym_u == "FRXEURUSD" and gran == 300:
             return 900
+        if sym_u == "R_25" and gran == 60:
+            return 600
         if sym_u == "CRYETHUSD" and gran == 900:
             return 400
         if sym_u in ("R_50", "R_75") and gran == 60:
@@ -1718,8 +1720,17 @@ class TradingBot:
                 )
                 if b_sig is None:
                     continue
-                if is_v7_r25_stack and same_open and any(t.direction != b_sig.direction for t in same_open):
-                    continue
+                if is_v7_r25_stack and same_open:
+                    if any(t.direction != b_sig.direction for t in same_open):
+                        continue
+                    cur_px = price if math.isfinite(price) else b_sig.price
+                    t0 = same_open[0]
+                    fav_move = (cur_px > t0.entry_price) if b_sig.direction == "long" else (cur_px < t0.entry_price)
+                    bid_ok = (t0.bid_price <= 0.0) or (t0.bid_price > t0.stake)
+                    if not (fav_move and bid_ok):
+                        log.debug("[%s] Skipping V7 R_25 2nd stack: 1st trade #%s not in profit (cur=%.4f, ent=%.4f, bid=%.2f)",
+                                  symbol, t0.contract_id, cur_px, t0.entry_price, t0.bid_price)
+                        continue
 
                 if balance is None:
                     balance = await self.client.get_balance()

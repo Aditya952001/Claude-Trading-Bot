@@ -421,13 +421,10 @@ _V7_MULT_SPECS: Dict[str, Tuple[str, float, str]] = {
 }
 _TURBOS_V3_ALLOWED = frozenset({"R_25", "R_50", "1HZ100V"})
 _VANILLA_V6_ALLOWED = frozenset({"R_25"})
-_VANILLA_V7_ALLOWED = frozenset({"R_25", "1HZ100V"})
+_VANILLA_V7_ALLOWED = frozenset({"R_25"})
 _VANILLA_V3_ALLOWED = _VANILLA_V6_ALLOWED
-# V7 Walk-Forward Verified 30m Vanilla Profit Core extension:
-#   symbol -> (dur_min, adx_lo, adx_hi, min_atr_pctile, allowed_ist_hours_or_None)
-_V7_VANILLA_DONCHIAN_SPECS: Dict[str, Tuple[int, float, float, float, Optional[frozenset]]] = {
-    "1HZ100V": (30, 16.0, 24.0, 0.35, frozenset(range(18, 24))),
-}
+# V7 1HZ100V Donchian20 retired after Dec 30-31 live (-$3.92, 1W/4L) & 12.6d real-IV check (+$1.96/57t):
+_V7_VANILLA_DONCHIAN_SPECS: Dict[str, Tuple[int, float, float, float, Optional[frozenset]]] = {}
 _HL_V3_ALLOWED = frozenset({"R_50"})
 _TNT_V3_ALLOWED = frozenset({"R_25", "1HZ10V"})
 # V6 Walk-Forward Verified ONETOUCH-Only Setups (NOTOUCH removed due to negative live expectancy):
@@ -600,12 +597,9 @@ class StrategyEngine:
             if sv == "v7" and sym_u in _V7_VANILLA_DONCHIAN_SPECS:
                 return self._evaluate_v7_donchian_vanilla(last, ts, symbol, asset_class, sym_u, hr_ist, adx, atrp, et)
             if sv == "v7":
-                # V7 Option B 30m R_25 across 00-06, 06-11:45 & 18-24 IST (blocks 11:45-18 deadzone spillover)
+                # V7 Structure 30m R_25 ONLY during 06:00-11:45 & 18:00-24:00 IST (00-06 night & 11:45-18 deadzone removed)
                 if 18 <= hr_ist < 24:
                     if not (16.0 <= adx < 24.0):
-                        return self._rej(symbol, "vanilla_adx_band")
-                elif 0 <= hr_ist < 6:
-                    if not (16.0 <= adx < 28.0):
                         return self._rej(symbol, "vanilla_adx_band")
                 elif 6 <= hr_ist < 12:
                     if hr_ist == 11 and _ist_dt(ts).minute >= 45:
@@ -643,8 +637,32 @@ class StrategyEngine:
             if sv == "v7":
                 atr_v = float(last["atr"])
                 cl_v = float(last["close"])
-                if abs(cl_v - es) / atr_v > 0.85:
+                op_v = float(last["open"])
+                hi_v = float(last["high"])
+                lo_v = float(last["low"])
+                rng_v = hi_v - lo_v
+                if rng_v <= 0:
+                    return self._rej(symbol, "vanilla_weak_candle")
+                clv_v = ((cl_v - lo_v) - (hi_v - cl_v)) / rng_v
+                # 1. Directional candle + strong close (top/bottom 40%) + holding right side of fast EMA9
+                if v_dir == "long":
+                    if cl_v <= op_v or cl_v <= ef or clv_v < 0.20:
+                        return self._rej(symbol, "vanilla_candle_dir")
+                else:
+                    if adx >= 21.0:
+                        return self._rej(symbol, "vanilla_put_strict")
+                    if cl_v >= op_v or cl_v >= ef or clv_v > -0.20:
+                        return self._rej(symbol, "vanilla_candle_dir")
+                # 2. 3-minute momentum must match trade direction (never catch a falling knife)
+                if len(df) >= 4:
+                    c_prev3 = float(df["close"].iloc[-4])
+                    if (v_dir == "long" and cl_v <= c_prev3) or (v_dir == "short" and cl_v >= c_prev3):
+                        return self._rej(symbol, "vanilla_falling_knife")
+                # 3. Distance cap (allows healthy green breakouts up to 1.20; tighter 1.00 for PUT)
+                ext_limit = 1.20 if v_dir == "long" else 1.00
+                if abs(cl_v - es) / atr_v > ext_limit:
                     return self._rej(symbol, "vanilla_chasing_ema")
+                # 4. 2-hour Swing Ceiling / Floor open room check (>= 1.20 ATR)
                 if len(df) >= 10:
                     win2h = df.iloc[max(0, len(df) - 121):max(1, len(df) - 4)]
                     if v_dir == "long":
@@ -660,6 +678,40 @@ class StrategyEngine:
                     rng3 = (float(prev3["high"].max()) - float(prev3["low"].min())) / atr_v
                     if rng3 >= 2.2:
                         return self._rej(symbol, "vanilla_put_no_pause")
+                # 5. Non-repainting Dow Theory market structure (N=3 confirmed pivots: HL for CALL, LH for PUT)
+                if len(df) >= 20:
+                    h_arr = df["high"].to_numpy(dtype=float)
+                    l_arr = df["low"].to_numpy(dtype=float)
+                    n_piv = 3
+                    prev_sh = last_sh = np.nan
+                    prev_sl = last_sl = np.nan
+                    for p_i in range(n_piv, len(h_arr) - n_piv):
+                        if h_arr[p_i] >= float(np.max(h_arr[p_i - n_piv:p_i + n_piv + 1])) and h_arr[p_i] > h_arr[p_i - 1] and h_arr[p_i] >= h_arr[p_i + 1]:
+                            prev_sh, last_sh = last_sh, h_arr[p_i]
+                        if l_arr[p_i] <= float(np.min(l_arr[p_i - n_piv:p_i + n_piv + 1])) and l_arr[p_i] < l_arr[p_i - 1] and l_arr[p_i] <= l_arr[p_i + 1]:
+                            prev_sl, last_sl = last_sl, l_arr[p_i]
+                    if v_dir == "long" and np.isfinite(last_sl) and np.isfinite(prev_sl) and last_sl < prev_sl:
+                        return self._rej(symbol, "vanilla_ms_structure")
+                    if v_dir == "short" and np.isfinite(last_sh) and np.isfinite(prev_sh) and last_sh > prev_sh:
+                        return self._rej(symbol, "vanilla_ms_structure")
+                # 6. Top-down higher-timeframe chart confluence (completed bars only, zero lookahead)
+                s_cl = df.loc[df.index <= ts, "close"].sort_index()
+                if v_dir == "long":
+                    m5 = s_cl.resample("5min", label="left", closed="left").last().dropna()
+                    done_5m = m5[(m5.index + pd.Timedelta(seconds=300)) <= (ts + pd.Timedelta(seconds=60))]
+                    if len(done_5m) >= 12:
+                        e9_5m = float(done_5m.ewm(span=9, adjust=False).mean().iloc[-1])
+                        if float(done_5m.iloc[-1]) <= e9_5m:
+                            return self._rej(symbol, "vanilla_mtf_trend")
+                else:
+                    m15 = s_cl.resample("15min", label="left", closed="left").last().dropna()
+                    done_15m = m15[(m15.index + pd.Timedelta(seconds=900)) <= (ts + pd.Timedelta(seconds=60))]
+                    if len(done_15m) >= 24:
+                        e9_15m = float(done_15m.ewm(span=9, adjust=False).mean().iloc[-1])
+                        e21_15m = float(done_15m.ewm(span=21, adjust=False).mean().iloc[-1])
+                        c_15m = float(done_15m.iloc[-1])
+                        if not (c_15m < e9_15m < e21_15m):
+                            return self._rej(symbol, "vanilla_mtf_trend")
             conf = min(0.95, 0.65 + (adx - 16.0) / 60.0)
             v_lbl = "CALL" if v_dir == "long" else "PUT"
             return self._make_option_signal(

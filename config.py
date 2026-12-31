@@ -33,7 +33,7 @@ def get_session_reset_epoch() -> float:
     return max(SESSION_RESET_EPOCH, env_ep)
 
 
-PROFIT_PROFILE_V2_VERSION: str = "profit_profile_v7_optb_20261230"
+PROFIT_PROFILE_V2_VERSION: str = "profit_profile_v7_structure_20261231"
 PROFIT_PROFILE_V3_VERSION: str = PROFIT_PROFILE_V2_VERSION
 
 ALL_TRACKS: Tuple[str, ...] = ("v6", "v7")
@@ -121,10 +121,10 @@ class SymbolConfig:
     supports_accumulator: bool = True
 
 
-# NOTE: Parallel V6 (Old Best) + V7 (Option B Chart-Structure Core) Portfolio Universe (11 Assets):
+# NOTE: Parallel V6 (Old Best) + V7 (Price-Action Structure Core) Portfolio Universe (10 Assets):
 #   - V6: VANILLA (30m R_25 06-12|18-24 IST) + MULTIPLIER (BTC, ETH, XAU, 5 FX, R_75)
-#   - V7: VANILLA Option B 30m (R_25 Fresh<=0.85+2hS&R+11:45 + 1HZ100V 30m 18-24 IST)
-#       + MULTIPLIER Option B (ETH 24/7 pullback + 1h top-down trend, no sideways cut)
+#   - V7: VANILLA 30m R_25 ONLY (06-11:45|18-24 IST, Green/Red+CLV+EMA9+Slope3+HL/LH+5m/15m+WinStack+15mLossWait)
+#       + MULTIPLIER (ETH 24/7 pullback + 1h top-down trend, no sideways cut)
 DEFAULT_SYMBOLS: Tuple[SymbolConfig, ...] = (
     # Real Macro Multipliers
     SymbolConfig("cryBTCUSD", AssetClass.CRYPTO, multiplier=200, granularity=300,
@@ -153,12 +153,9 @@ DEFAULT_SYMBOLS: Tuple[SymbolConfig, ...] = (
                  supports_multiplier=True, supports_rise_fall=False, supports_turbos=False,
                  supports_vanilla=False, supports_higher_lower=False, supports_touch_notouch=False, supports_accumulator=False),
     # Synthetic Specialists:
-    #   Vanilla (V6: R_25 30m; V7 Profit Core: R_25 30m 2-Stack + 1HZ100V 30m 18-24 IST)
-    #   Multiplier (V6: R_75; V7 uses ETH Crypto 24/7 only)
+    #   Vanilla (V6: R_25 30m; V7 Structure: R_25 30m HL/LH+MTF+Win-Stack; 1HZ100V retired)
+    #   Multiplier (V6: R_75; V7 uses ETH Crypto 24/7 + 1h Trend only)
     SymbolConfig("R_25", AssetClass.SYNTHETIC, multiplier=200, granularity=60,
-                 supports_multiplier=False, supports_rise_fall=False, supports_turbos=False,
-                 supports_vanilla=True, supports_higher_lower=False, supports_touch_notouch=False, supports_accumulator=False),
-    SymbolConfig("1HZ100V", AssetClass.SYNTHETIC, multiplier=100, granularity=60,
                  supports_multiplier=False, supports_rise_fall=False, supports_turbos=False,
                  supports_vanilla=True, supports_higher_lower=False, supports_touch_notouch=False, supports_accumulator=False),
     SymbolConfig("R_75", AssetClass.SYNTHETIC, multiplier=50, granularity=60,

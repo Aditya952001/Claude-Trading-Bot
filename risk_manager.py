@@ -154,6 +154,7 @@ class RiskManager:
         self.locked_profit_baseline: float = 0.0
         self.circuit_breaker_used: bool = False
         self.last_close_ts: Dict[str, float] = {}
+        self.last_loss_ts: Dict[str, float] = {}
         self._mem_bench: Dict[str, Dict[str, dict]] = {}
         self._load()
 
@@ -171,7 +172,7 @@ class RiskManager:
         if raw:
             s = json.loads(raw)
             for k in ("day", "day_start_equity", "realized_pnl_today", "peak_realized_pnl_today",
-                      "trades_today", "consecutive_losses", "halted_until", "last_close_ts",
+                      "trades_today", "consecutive_losses", "halted_until", "last_close_ts", "last_loss_ts",
                       "profit_lock_halted_until", "locked_profit_baseline", "circuit_breaker_used"):
                 if k in s:
                     setattr(self, k, s[k])
@@ -189,6 +190,7 @@ class RiskManager:
             "locked_profit_baseline": self.locked_profit_baseline,
             "circuit_breaker_used": self.circuit_breaker_used,
             "last_close_ts": self.last_close_ts,
+            "last_loss_ts": self.last_loss_ts,
         }))
 
     # ------------------------------------------------------------------ #
@@ -242,6 +244,8 @@ class RiskManager:
             self.peak_realized_pnl_today = self.realized_pnl_today
         if pos:
             self.last_close_ts[pos.symbol] = self.clock()
+            if pnl < 0:
+                self.last_loss_ts[pos.symbol] = self.clock()
         if pnl < 0:
             self.consecutive_losses += 1
             if self.book != "rise_fall" and self.consecutive_losses >= self.cfg.max_consecutive_losses:
@@ -641,6 +645,11 @@ class RiskManager:
                         veto.append(f"V7 {intent.symbol} stack spacing ({wait_s}s left of 5m gap)")
             else:
                 veto.append(f"{ctype} position already open on symbol")
+        if allow_v7_stack:
+            last_loss = float(self.last_loss_ts.get(intent.symbol, 0.0) or 0.0)
+            if last_loss > 0 and (now - last_loss) < 900.0:
+                wait_s = int(max(1, 900.0 - (now - last_loss)))
+                veto.append(f"V7 {intent.symbol} 15m loss cool-off ({wait_s}s left)")
         cooldown = 0 if (self.unbounded_demo or ctype != "multiplier") else (self.cfg.symbol_cooldown_bars * intent.granularity)
         if cooldown > 0 and now - self.last_close_ts.get(intent.symbol, 0) < cooldown:
             veto.append("symbol cooldown after last close")
