@@ -287,6 +287,8 @@ class TradingBot:
         self._in_flight_orders: set[tuple[str, str]] = set()
         self._pair_last_open: Dict[tuple[str, str], float] = {}
         self._pair_meta: Dict[tuple[str, str], dict] = {}
+        self._live_scan_status: Dict[str, dict] = {}
+        self._live_scan_saved_ts: float = 0.0
         cap_keys = (
             [f"{t}:{b}" for t in self._tracks for b in ALL_BOOK_TYPES]
             if cfg.trade_mode is TradeMode.ARENA else list(ALL_BOOK_TYPES)
@@ -962,8 +964,13 @@ class TradingBot:
                          cid, t.get("symbol"), pnl)
                 self.store.log_close_trade(contract_id=cid, exit_price=exit_price, pnl=pnl, exit_time=exit_ts)
                 self._active_trackers.pop(cid, None)
+                sym_settle = str(t.get("symbol") or "")
                 for _bk in self.risk_books.values():
-                    _bk.open_positions.pop(cid, None)
+                    pos_pop = _bk.open_positions.pop(cid, None)
+                    if pnl < 0 and sym_settle and (pos_pop is not None or str(t.get("strategy_version") or "").lower() == _bk._strategy_version()):
+                        if exit_ts > float(_bk.last_loss_ts.get(sym_settle, 0.0) or 0.0):
+                            _bk.last_loss_ts[sym_settle] = exit_ts
+                            _bk._save()
                 continue
 
             if live_broker_ids is None and ((ctype == "rise_fall" and (now_ts - en_t > 1200.0)) or (ctype == "multiplier" and (now_ts - en_t > 72000.0))):
@@ -1300,6 +1307,57 @@ class TradingBot:
             await self._track_contract(cid)
             log.info("Re-attached to open contract %s (%s, %s)",
                      cid, tracker.symbol, tracker.contract_type)
+
+    _SCAN_REASON_TEXT: Dict[str, str] = {
+        "vanilla_r25_window": "Paused: outside 06:00–11:45 & 18:00–24:00 IST",
+        "vanilla_adx_band": "Waiting: trend strength too weak or too hot",
+        "vanilla_ema": "Waiting: fast/slow trend lines not lined up",
+        "vanilla_overextended": "Waiting: price stretched too far (RSI/ext)",
+        "vanilla_weak_candle": "Waiting: candle body too small",
+        "vanilla_put_strict": "Waiting: DOWN setup needs calmer trend",
+        "vanilla_candle_dir": "Blocked: wrong candle color / wrong side of fast line",
+        "vanilla_falling_knife": "Blocked: 3-min price moving against trade",
+        "vanilla_chasing_ema": "Blocked: too far from trend line",
+        "vanilla_sr_ceiling": "Blocked: too close to 2h ceiling",
+        "vanilla_sr_floor": "Blocked: too close to 2h floor",
+        "vanilla_put_no_pause": "Waiting: needs calm pause before DOWN",
+        "vanilla_ms_structure": "Blocked: swing structure broken (LL/LH)",
+        "vanilla_mtf_trend": "Blocked: 5m/15m chart trend disagrees",
+        "mult_v7_1h_trend": "Blocked: 1-hour ETH trend disagrees",
+        "mult_v7_pullback_wait": "Watching: waiting for 15m pullback bounce",
+        "mult_v6_pullback_wait": "Watching: waiting for pullback bounce",
+        "mult_v6_ema9x21_wait": "Watching: waiting for trend crossover",
+        "mult_v6_donchian20_wait": "Watching: waiting for 20-bar breakout",
+        "mult_adx_or_nan": "Waiting: trend strength too weak",
+        "mult_session": "Paused: outside trading hours",
+        "mult_warmup": "Warming up candle history",
+        "stack_spacing_5m": "Open trade active: 5m gap before 2nd stack",
+        "stack_opp_dir": "Open trade active: opposite signal skipped",
+        "stack_not_winning": "Open trade active: no 2nd stack while not winning",
+        "loss_cooloff": "Cool-off: waiting 15m after last loss",
+        "risk_veto": "Waiting: risk guard paused entry",
+        "signal_ok": "Signal passed! Placing trade",
+    }
+
+    def _record_scan_status(self, book_key: str, symbol: str, code: str, raw_note: str = "") -> None:
+        if not self.store or not hasattr(self.store, "set_kv"):
+            return
+        k = f"{book_key}:{symbol}"
+        now_ts = time.time()
+        msg = raw_note or self._SCAN_REASON_TEXT.get(code, f"Watching ({code})")
+        prev = self._live_scan_status.get(k)
+        changed = (prev is None) or (prev.get("code") != code) or (prev.get("msg") != msg)
+        self._live_scan_status[k] = {
+            "code": code,
+            "msg": msg,
+            "ts": round(now_ts, 1),
+        }
+        if changed or (now_ts - self._live_scan_saved_ts) >= 120.0:
+            try:
+                self.store.set_kv("live_scan_status", json.dumps(self._live_scan_status))
+                self._live_scan_saved_ts = now_ts
+            except Exception:
+                pass
 
     def _history_count_for(self, sym: str, gran: int) -> int:
         """Fetch deeper history when a single WebSocket feed serves a resampled higher timeframe.
@@ -1706,6 +1764,7 @@ class TradingBot:
                         continue
                     latest_entry_ts = max(float(t.entry_time or 0.0) for t in same_open)
                     if (time.time() - latest_entry_ts) < 300.0:
+                        self._record_scan_status(book_key, symbol, "stack_spacing_5m")
                         continue
                 if (book_key, symbol) in self._in_flight_orders:
                     continue
@@ -1719,15 +1778,20 @@ class TradingBot:
                     strategy_version=sv,
                 )
                 if b_sig is None:
+                    self._record_scan_status(book_key, symbol, self.strategy.last_reject.get(symbol, "waiting"))
                     continue
                 if is_v7_r25_stack and same_open:
                     if any(t.direction != b_sig.direction for t in same_open):
+                        self._record_scan_status(book_key, symbol, "stack_opp_dir")
                         continue
                     cur_px = price if math.isfinite(price) else b_sig.price
                     t0 = same_open[0]
-                    fav_move = (cur_px > t0.entry_price) if b_sig.direction == "long" else (cur_px < t0.entry_price)
+                    fav_move = (t0.entry_price > 0.0) and (
+                        (cur_px > t0.entry_price) if b_sig.direction == "long" else (cur_px < t0.entry_price)
+                    )
                     bid_ok = (t0.bid_price <= 0.0) or (t0.bid_price > t0.stake)
                     if not (fav_move and bid_ok):
+                        self._record_scan_status(book_key, symbol, "stack_not_winning")
                         log.debug("[%s] Skipping V7 R_25 2nd stack: 1st trade #%s not in profit (cur=%.4f, ent=%.4f, bid=%.2f)",
                                   symbol, t0.contract_id, cur_px, t0.entry_price, t0.bid_price)
                         continue
@@ -1781,8 +1845,13 @@ class TradingBot:
                     reason_joined = "; ".join(decision.reasons)
                     if "Adaptive Bench [SHADOW]" in reason_joined and (book_key, symbol) not in self._shadow_open:
                         self._open_shadow_virtual(book_key, b_sig, cur_price, dur, dur_unit, base_ct=book_type)
+                    self._record_scan_status(
+                        book_key, symbol,
+                        "loss_cooloff" if "cool-off" in reason_joined else "risk_veto",
+                    )
                     log.info("VETO [%s] %s %s: %s", book_key.upper(), symbol, b_sig.direction, reason_joined)
                     continue
+                self._record_scan_status(book_key, symbol, "signal_ok", f"{b_sig.direction.upper()} signal ready")
                 pending_pairs.append((sv, decision.order, b_sig, cur_price))
 
         if not pending_pairs:

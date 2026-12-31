@@ -745,13 +745,16 @@ def get_dashboard_data(
         arena_caps = {}
         paused_set = set()
         adaptive_bench = {}
+        live_scan_status = {}
         for kv_row in cur.execute(
-            "SELECT key, value FROM kv WHERE key IN ('arena_capabilities', 'paused_pairs') OR key LIKE 'adaptive_bench:%'"
+            "SELECT key, value FROM kv WHERE key IN ('arena_capabilities', 'paused_pairs', 'live_scan_status') OR key LIKE 'adaptive_bench:%'"
         ).fetchall():
             if kv_row["key"] == "arena_capabilities" and kv_row["value"]:
                 arena_caps = json.loads(kv_row["value"])
             elif kv_row["key"] == "paused_pairs" and kv_row["value"]:
                 paused_set = set(json.loads(kv_row["value"]))
+            elif kv_row["key"] == "live_scan_status" and kv_row["value"]:
+                live_scan_status = json.loads(kv_row["value"])
             elif kv_row["key"].startswith("adaptive_bench:") and kv_row["value"]:
                 adaptive_bench[kv_row["key"].split(":", 1)[1]] = json.loads(kv_row["value"])
         data["paused_pairs"] = sorted(paused_set)
@@ -832,10 +835,17 @@ def get_dashboard_data(
                     gate_state = "benched"
                 else:
                     gate_state = "active"
+                scan_rec = live_scan_status.get(pair_id) or {}
+                scan_note = ""
+                if scan_rec.get("msg"):
+                    s_ts = float(scan_rec.get("ts") or 0.0)
+                    t_lbl = datetime.fromtimestamp(s_ts, tz=now_ist.tzinfo).strftime("%H:%M") if s_ts > 0 else ""
+                    scan_note = f"{scan_rec['msg']} ({t_lbl} IST)" if t_lbl else str(scan_rec["msg"])
                 rows_list.append({
                     "symbol": sym,
                     "asset_class": rec.get("asset_class", "-"),
                     "info": rec.get("info", ""),
+                    "scan_note": scan_note,
                     "trades": t_cnt,
                     "wins": w_cnt,
                     "losses": st["losses"],
@@ -1395,11 +1405,13 @@ except ImportError:
                         tbtn_lbl = "Enable" if ar["paused"] else "Pause"
                         avg_w_s = f"+${ar['avg_win']:.2f}" if ar["avg_win"] > 0 else "$0.00"
                         avg_l_s = f"-${abs(ar['avg_loss']):.2f}" if ar["avg_loss"] < 0 else "$0.00"
+                        scan_raw = str(ar.get("scan_note") or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+                        scan_html = f"<div style='font-size:10px;color:#64748b;margin-top:2px;'>Live: {scan_raw}</div>" if scan_raw else ""
                         asset_trs += f"""
                         <tr>
                             <td><b>{ar['symbol']}</b></td>
                             <td>{ar['asset_class']}</td>
-                            <td style="font-size:11px;color:#94a3b8;">{ar['info'] or '-'}</td>
+                            <td style="font-size:11px;color:#94a3b8;">{ar['info'] or '-'}{scan_html}</td>
                             <td>{ar['trades']}</td>
                             <td>{ar['wins']}W / {ar['losses']}L</td>
                             <td><span class="wr-bar"><span class="wr-fill" style="width:{min(100, max(3, ar['wr']))}%;background:{awr_col};"></span></span>{ar['wr']:.1f}%</td>

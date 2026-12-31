@@ -635,10 +635,16 @@ def test_v3_async_e2e_and_dashboard():
             rm_v7v = bot.risk_books["v7:vanilla"]
             opp_dec = rm_v7v.evaluate(TradeIntent("R_25", "synthetic", "short", 1000.0, 3.0, 0.80, "trend", 0, 1.0, 60, "vanilla", 30, "m"), 5000.0)
             assert not opp_dec.approved and "same direction" in "; ".join(opp_dec.reasons), opp_dec.reasons
-            # Underwater 1st trade MUST NOT stack (no averaging down!)
+            # Unpriced (entry_price==0.0) AND underwater 1st trade MUST NOT stack (no averaging down!)
+            bot._active_trackers[v7_r25_cid].entry_price = 0.0
+            await bot._process_symbol("R_25")
+            assert len(bought) == 5, f"Must NOT stack when 1st trade entry_price is unpriced (0.0), got {bought}"
             bot._active_trackers[v7_r25_cid].entry_price = bot.feeds["R_25"].last_price + 5.0
             await bot._process_symbol("R_25")
             assert len(bought) == 5, f"Must NOT stack while 1st trade is underwater, got {bought}"
+            # Verify plain-English live scan status recorded cleanly for dashboard
+            scan_raw = bot.store.get_kv("live_scan_status")
+            assert scan_raw and "stack_not_winning" in scan_raw and "not winning" in scan_raw, scan_raw
             # Winning 1st trade stacks cleanly!
             bot._active_trackers[v7_r25_cid].entry_price = bot.feeds["R_25"].last_price - 5.0
             bot._active_trackers[v7_r25_cid].bid_price = 1.45
