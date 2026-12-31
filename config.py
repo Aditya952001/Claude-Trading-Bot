@@ -36,8 +36,8 @@ def get_session_reset_epoch() -> float:
 PROFIT_PROFILE_V2_VERSION: str = "profit_profile_v7_structure_20261231"
 PROFIT_PROFILE_V3_VERSION: str = PROFIT_PROFILE_V2_VERSION
 
-ALL_TRACKS: Tuple[str, ...] = ("v6", "v7")
-ACTIVE_TRACKS_DEFAULT: Tuple[str, ...] = ("v6", "v7")
+ALL_TRACKS: Tuple[str, ...] = ("v6", "v7", "v8")
+ACTIVE_TRACKS_DEFAULT: Tuple[str, ...] = ("v6", "v7", "v8")
 
 # V3 removes all losing instruments and books outright rather than carrying 50 paused pairs;
 # users can still manually pause any active V3 pair via the dashboard UI toggle.
@@ -338,6 +338,9 @@ class Config:
     global_daily_loss_usd: float = 15.00
     per_book_daily_loss_usd: float = 12.00
     per_pair_daily_loss_usd: float = 1.00
+    # --- V8 Real-Market Multiplier 6-Engine Track (isolated from V6/V7) ---
+    v8_stake_usd: float = 1.00
+    v8_daily_loss_usd: float = 5.00
     # --- Multi-Strategy Framework (10-Day Continuous Audit Optimized) ---
     multi_strategy_enabled: bool = False
     multi_strategy_sunday_pause: bool = False
@@ -439,6 +442,9 @@ class Config:
         arena_unrestricted = os.getenv("ARENA_UNRESTRICTED", "false").lower() in ("true", "1", "yes")
         global_daily_loss_usd = float(os.getenv("GLOBAL_DAILY_LOSS_USD", "15.00"))
         per_book_daily_loss_usd = float(os.getenv("PER_BOOK_DAILY_LOSS_USD", "12.00"))
+        v8_stake_usd = max(1.0, float(os.getenv("V8_STAKE_USD", "1.00")))
+        raw_v8_loss = os.getenv("V8_DAILY_LOSS_USD", "").strip()
+        v8_daily_loss_usd = float(raw_v8_loss) if raw_v8_loss else round(5.0 * v8_stake_usd, 2)
 
         cfg = cls(deriv=deriv, risk=risk, learning=LearningConfig(), telegram=telegram,
                   trade_mode=trade_mode, rise_fall_duration=rf_duration,
@@ -449,6 +455,8 @@ class Config:
                   active_tracks=active_tracks,
                   global_daily_loss_usd=global_daily_loss_usd,
                   per_book_daily_loss_usd=per_book_daily_loss_usd,
+                  v8_stake_usd=v8_stake_usd,
+                  v8_daily_loss_usd=v8_daily_loss_usd,
                   gemini_veto_enabled=os.getenv("GEMINI_VETO_ENABLED", "false").lower()
                   in ("true", "1", "yes"),
                   active_hours_filter_enabled=os.getenv("ACTIVE_HOURS_FILTER_ENABLED", "false").lower()

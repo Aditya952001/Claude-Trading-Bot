@@ -88,12 +88,12 @@ def test_v3_config_and_universe():
     assert syms["frxAUDUSD"].granularity == 900 and syms["frxAUDUSD"].multiplier == 300 and syms["frxAUDUSD"].supports_multiplier
     assert syms["R_25"].supports_vanilla and not syms["R_25"].supports_touch_notouch and not syms["R_25"].supports_turbos
     assert syms["R_75"].supports_multiplier and syms["R_75"].multiplier == 50 and not syms["R_75"].supports_accumulator
-    assert ALL_TRACKS == ("v6", "v7") and ACTIVE_TRACKS_DEFAULT == ("v6", "v7")
+    assert ALL_TRACKS == ("v6", "v7", "v8") and ACTIVE_TRACKS_DEFAULT == ("v6", "v7", "v8")
     assert V6_ACTIVE_BOOKS == ("vanilla", "multiplier")
     assert V3_ACTIVE_BOOKS == V6_ACTIVE_BOOKS and len(ALL_BOOK_TYPES) == 7
     cfg_default = Config(deriv=DerivConfig(app_id="1089", api_token="dummy", environment=Environment.DEMO))
     assert cfg_default.active_books == V6_ACTIVE_BOOKS
-    assert cfg_default.active_tracks == ("v6", "v7")
+    assert cfg_default.active_tracks == ("v6", "v7", "v8")
     assert cfg_default.arena_unrestricted is False
     assert cfg_default.global_daily_loss_usd == 15.00
     assert cfg_default.per_book_daily_loss_usd == 12.00
@@ -527,6 +527,10 @@ def test_v3_risk_sizing_and_exits():
         assert bot._global_daily_loss_hit() is False, "V6 hitting -$15 must NOT halt V7!"
         bot.risk_books["v7:multiplier"].realized_pnl_today = -15.10
         assert bot._global_daily_loss_hit("v7") is True
+        if "v8:multiplier" in bot.risk_books:
+            assert bot._global_daily_loss_hit() is False, "V6+V7 hitting -$15 must NOT halt V8!"
+            bot.risk_books["v8:multiplier"].realized_pnl_today = -5.10
+            assert bot._global_daily_loss_hit("v8") is True
         assert bot._global_daily_loss_hit() is True
         assert bot._risk_snapshot()["daily_limit_hit"] is True
     print("✓ Test 3 passed: Parallel risk isolation, proportional 3m Vanilla decay shield & V6/V7 independent -$15 caps verified!")

@@ -43,6 +43,9 @@ from strategy_engine import (_V6_MULT_SPECS, _V7_MULT_SPECS,
 from deriv_timemachine import DerivTimeMachine
 from deriv_exit_planner import DerivExitPlanner, BracketExitPlan
 from telegram_notifier import TelegramNotifier
+from v8_real_markets import (V8_LEG_BY_ID, V8_LEGS, V8_SYMBOLS,
+                             build_closed_df, evaluate_v8_entry,
+                             evaluate_v8_exit, resample_closed_4h_from_1h)
 
 log = logging.getLogger("bot")
 
@@ -76,6 +79,8 @@ class ActiveTradeTracker:
     is_valid_to_sell: bool = False
     strategy_version: str = "v6"
     book_key: str = ""
+    leg_id: str = ""
+    entry_bar_ts: int = 0
 
 
 def _safe_exit_ts(poc: dict, entry_time: float = 0.0) -> float:
@@ -180,25 +185,41 @@ class TradingBot:
             max_open_positions=vanilla_v7_slots,
             max_daily_loss_usd=0.0 if unbounded else float(getattr(cfg, "per_book_daily_loss_usd", 12.00) or 12.00),
         )
+        v8_stake = max(1.0, float(getattr(cfg, "v8_stake_usd", 1.00) or 1.00))
+        v8_daily_cap = float(getattr(cfg, "v8_daily_loss_usd", round(5.0 * v8_stake, 2)) or round(5.0 * v8_stake, 2))
+        v8_risk_cfg = replace(
+            cfg.risk,
+            max_open_positions=6,
+            fixed_stake=v8_stake,
+            max_daily_loss_usd=v8_daily_cap,
+            max_consecutive_losses=99,
+            loss_cooldown_minutes=0,
+            adaptive_bench_enabled=False,
+        )
 
         self._tracks: tuple[str, ...] = (
             tuple(getattr(cfg, "active_tracks", ALL_TRACKS) or ALL_TRACKS)
             if cfg.trade_mode is TradeMode.ARENA else ("v6",)
         )
         if cfg.trade_mode is TradeMode.ARENA:
-            self.risk_books = {
-                f"{t}:{b}": RiskManager(
-                    mult_risk_cfg if b == "multiplier" else (
-                        rf_risk_cfg if b == "rise_fall" else (
-                            vanilla_v7_risk_cfg if (t == "v7" and b == "vanilla") else book_risk_cfg
-                        )
-                    ),
-                    store=self.store, rf_asset_classes=cfg.rf_allowed_assets, book=f"{t}:{b}",
-                    unbounded_demo=unbounded,
-                )
-                for t in self._tracks
-                for b in getattr(cfg, "active_books", ALL_BOOK_TYPES)
-            }
+            self.risk_books = {}
+            for t in self._tracks:
+                if t == "v8":
+                    self.risk_books["v8:multiplier"] = RiskManager(
+                        v8_risk_cfg, store=self.store, rf_asset_classes=(),
+                        book="v8:multiplier", unbounded_demo=False,
+                    )
+                    continue
+                for b in getattr(cfg, "active_books", ALL_BOOK_TYPES):
+                    self.risk_books[f"{t}:{b}"] = RiskManager(
+                        mult_risk_cfg if b == "multiplier" else (
+                            rf_risk_cfg if b == "rise_fall" else (
+                                vanilla_v7_risk_cfg if (t == "v7" and b == "vanilla") else book_risk_cfg
+                            )
+                        ),
+                        store=self.store, rf_asset_classes=cfg.rf_allowed_assets, book=f"{t}:{b}",
+                        unbounded_demo=unbounded,
+                    )
         elif cfg.trade_mode is TradeMode.HYBRID and cfg.hybrid_isolated_risk:
             self.risk_books = {
                 "multiplier": RiskManager(mult_risk_cfg, store=self.store,
@@ -289,8 +310,12 @@ class TradingBot:
         self._pair_meta: Dict[tuple[str, str], dict] = {}
         self._live_scan_status: Dict[str, dict] = {}
         self._live_scan_saved_ts: float = 0.0
+        self._v8_last_bar_ts: Dict[str, int] = {}
+        self._v8_last_poll_slot: int = -1
+        self._v8_in_flight: set[str] = set()
+        self._v8_leg_status: Dict[str, str] = {}
         cap_keys = (
-            [f"{t}:{b}" for t in self._tracks for b in ALL_BOOK_TYPES]
+            [f"{t}:{b}" for t in self._tracks for b in (("multiplier",) if t == "v8" else ALL_BOOK_TYPES)]
             if cfg.trade_mode is TradeMode.ARENA else list(ALL_BOOK_TYPES)
         )
         self._arena_capabilities: Dict[str, Dict[str, dict]] = {b: {} for b in cap_keys}
@@ -342,7 +367,7 @@ class TradingBot:
             k = f"{str(strategy_version).lower()}:{contract_type}"
             if k in self.risk_books:
                 return self.risk_books[k]
-        for cand in (contract_type, f"v6:{contract_type}", f"v7:{contract_type}"):
+        for cand in (contract_type, f"v6:{contract_type}", f"v7:{contract_type}", f"v8:{contract_type}"):
             if cand in self.risk_books:
                 return self.risk_books[cand]
         return self.risk_books.get("multiplier") or self.risk
@@ -452,6 +477,9 @@ class TradingBot:
         """
         if getattr(self, "_unbounded_demo", False):
             return False
+        if track == "v8":
+            v8_lim = float(getattr(self.cfg, "v8_daily_loss_usd", 5.0) or 5.0)
+            return v8_lim > 0 and self._track_realized_pnl("v8") <= -v8_lim
         lim = float(getattr(self.cfg, "global_daily_loss_usd", 0.0) or 0.0)
         if lim <= 0:
             return False
@@ -688,6 +716,20 @@ class TradingBot:
                 has_mult = False
                 if mode is TradeMode.ARENA:
                     for t in active_tracks:
+                        if t == "v8":
+                            v8_legs = [lg for lg in V8_LEGS if lg.symbol.upper() == sym_u]
+                            v8_ok = bool(has_mult_raw and v8_legs)
+                            has_mult = has_mult or v8_ok
+                            if v8_ok:
+                                v8_info = " + ".join(f"{lg.timeframe} {lg.strategy} x{lg.multiplier}" for lg in v8_legs)
+                                v8_rsn = ""
+                            else:
+                                v8_info = ""
+                                v8_rsn = "v8_excluded" if not v8_legs else ("unsupported" if "multiplier" in active_books else "disabled")
+                            self._arena_capabilities.setdefault("v8:multiplier", {})[sc.symbol] = _cap_rec(
+                                sc.symbol, sc.asset_class.value, v8_ok, v8_rsn, v8_info
+                            )
+                            continue
                         spec_tbl = _V7_MULT_SPECS if t == "v7" else _V6_MULT_SPECS
                         spec = spec_tbl.get(sym_u)
                         t_ok = bool(has_mult_raw and spec)
@@ -1006,6 +1048,20 @@ class TradingBot:
                         ctype, cid, t["symbol"])
             sc_rec = self.symbols.get(t["symbol"]) or default_sym_map.get(t["symbol"])
             gran_rec = max(60, int(sc_rec.granularity if sc_rec else 300))
+            rec_leg_id = ""
+            rec_entry_bar_ts = 0
+            if sv == "v8" and hasattr(self.store, "get_kv"):
+                rec_leg_id = str(self.store.get_kv(f"cid_leg:{cid}") or "")
+                raw_meta = self.store.get_kv(f"cid_meta:{cid}")
+                if raw_meta:
+                    try:
+                        m_obj = json.loads(raw_meta)
+                        rec_leg_id = str(m_obj.get("leg_id") or rec_leg_id)
+                        rec_entry_bar_ts = int(m_obj.get("entry_bar_ts") or 0)
+                    except Exception:
+                        pass
+                if rec_leg_id in V8_LEG_BY_ID:
+                    gran_rec = V8_LEG_BY_ID[rec_leg_id].granularity
             init_bars = max(0, int((now_ts - float(en_t or now_ts)) // gran_rec)) if ctype == "multiplier" else 0
             self._active_trackers[cid] = ActiveTradeTracker(
                 contract_id=cid,
@@ -1018,6 +1074,8 @@ class TradingBot:
                 bars_held=init_bars,
                 strategy_version=sv,
                 book_key=book_k,
+                leg_id=rec_leg_id,
+                entry_bar_ts=rec_entry_bar_ts,
             )
 
         # 2. Broker portfolio reconciliation (critical for cloud container restarts)
@@ -1073,8 +1131,20 @@ class TradingBot:
                 pass
 
             kv_sv = self.store.get_kv(f"cid_track:{cid}") if hasattr(self.store, "get_kv") else None
-            if kv_sv in ("v6", "v7"):
+            adopt_leg_id = ""
+            adopt_entry_bar_ts = 0
+            if kv_sv in ("v6", "v7", "v8"):
                 sv = str(kv_sv)
+                if sv == "v8" and hasattr(self.store, "get_kv"):
+                    adopt_leg_id = str(self.store.get_kv(f"cid_leg:{cid}") or "")
+                    raw_m = self.store.get_kv(f"cid_meta:{cid}")
+                    if raw_m:
+                        try:
+                            m_obj = json.loads(raw_m)
+                            adopt_leg_id = str(m_obj.get("leg_id") or adopt_leg_id)
+                            adopt_entry_bar_ts = int(m_obj.get("entry_bar_ts") or 0)
+                        except Exception:
+                            pass
             else:
                 sym_u = sym.upper()
                 dur_m = round((exp_time - p_time) / 60.0) if (exp_time > p_time > 0) else 30
@@ -1121,6 +1191,8 @@ class TradingBot:
                 expiry_time=exp_time,
                 strategy_version=sv,
                 book_key=book_k,
+                leg_id=adopt_leg_id,
+                entry_bar_ts=adopt_entry_bar_ts,
             )
             try:
                 self.store.log_open_trade(
@@ -1508,6 +1580,8 @@ class TradingBot:
             log.info("=" * 65)
             self._tasks = [asyncio.create_task(self._signal_worker(), name="signals"),
                            asyncio.create_task(self._maintenance_loop(), name="maintenance")]
+            if self.cfg.trade_mode is TradeMode.ARENA and "v8" in self._active_tracks():
+                self._tasks.append(asyncio.create_task(self._v8_loop(), name="v8_real_markets"))
             await self._stop.wait()
         finally:
             await self._shutdown()
@@ -1559,7 +1633,8 @@ class TradingBot:
                     tracker.consecutive_loss_bars = 0
 
                 # Fixed expiry Rise/Fall contracts settle automatically with Deriv at expiry; skip manual early cuts
-                if tracker.contract_type != "multiplier":
+                # V8 Real-Market Multiplier legs manage their own closed-bar 1h/4h exits inside _v8_loop
+                if tracker.contract_type != "multiplier" or tracker.strategy_version == "v8":
                     continue
 
                 # --- Dynamic Loss Cuts (Pillar 1 & Pillar 3) ---
@@ -1724,6 +1799,8 @@ class TradingBot:
         pending_pairs = []
 
         for sv in active_tracks:
+            if sv == "v8":
+                continue
             if self._global_daily_loss_hit(sv):
                 cur_min = int(time.time() // 60)
                 if cur_min != self._last_global_veto_min.get(sv, -1):
@@ -2271,6 +2348,8 @@ class TradingBot:
 
         if tracker.contract_type != "multiplier":
             return self._evaluate_non_multiplier_exit(tracker, current_profit, now_ts)
+        if tracker.strategy_version == "v8":
+            return False, "", ""
 
         stake = max(0.50, float(tracker.stake or 1.0))
         v3_arm = float(getattr(rc, "mult_trail_arm_frac", 0.0) or 0.0)
@@ -3081,6 +3160,261 @@ class TradingBot:
                 await self.client.sell_contract(cid)
             except DerivAPIError as exc:
                 log.error("Could not close %s: %s", cid, exc)
+
+    # ------------------------------------------------------------------ #
+    # V8 Real-Market Multiplier 6-Engine Loop (100% isolated from V6/V7)
+    # ------------------------------------------------------------------ #
+    async def _v8_fetch_closed_df(self, symbol: str, granularity: int, count: int, now_ts: float):
+        """Fetch strictly closed 1h/4h bars for V8 (with 1h->4h resampling fallback)."""
+        try:
+            raw = await self.client.get_candles(symbol, granularity, count)
+            df = build_closed_df(raw, granularity, now_ts)
+            if len(df) >= 212 or granularity != 14400:
+                return df
+        except DerivAPIError as exc:
+            if exc.code == "MarketIsClosed" or "closed" in exc.message.lower():
+                self._mark_market_closed(symbol)
+                raise
+            if granularity != 14400:
+                raise
+        raw_1h = await self.client.get_candles(symbol, 3600, 1000)
+        df_1h = build_closed_df(raw_1h, 3600, now_ts)
+        return resample_closed_4h_from_1h(df_1h, now_ts)
+
+    def _v8_open_tracker_for_leg(self, leg_id: str) -> Optional[ActiveTradeTracker]:
+        for t in self._active_trackers.values():
+            if t.strategy_version == "v8" and t.leg_id == leg_id and not t.selling:
+                return t
+        return None
+
+    async def _v8_open_leg(self, sig, balance: float) -> bool:
+        """Open a single V8 real-market Multiplier leg with server-side 85% SL and no TP cap."""
+        leg = sig.leg
+        stake = max(1.0, float(getattr(self.cfg, "v8_stake_usd", 1.0) or 1.0))
+        sl_amt = round(max(0.10, stake * leg.sl_frac), 2)
+        v8_book = self._book_for("multiplier", "v8")
+        if self.dry_run:
+            log.info("[DRY RUN] V8 OPEN %s (%s) %s stake=$%.2f x%d SL=$%.2f (%s)",
+                     leg.leg_id, leg.symbol, sig.direction.upper(), stake, leg.multiplier, sl_amt, sig.reason)
+            return True
+        if Path("STOP_AFTER_TRADE").exists():
+            return False
+        self._v8_in_flight.add(leg.leg_id)
+        try:
+            buy = await self.client.buy_multiplier(
+                symbol=leg.symbol, direction=sig.direction, stake=stake,
+                multiplier=leg.multiplier, stop_loss=sl_amt, take_profit=None,
+            )
+            cid = int(buy["contract_id"])
+            now_ts = time.time()
+            self._v8_last_bar_ts[leg.leg_id] = int(sig.bar_ts)
+            if self.store and hasattr(self.store, "set_kv"):
+                self.store.set_kv(f"v8_last_bar:{leg.leg_id}", str(int(sig.bar_ts)))
+                self.store.set_kv(f"cid_track:{cid}", "v8")
+                self.store.set_kv(f"cid_leg:{cid}", leg.leg_id)
+                self.store.set_kv(f"cid_meta:{cid}", json.dumps({
+                    "leg_id": leg.leg_id,
+                    "entry_bar_ts": int(sig.bar_ts),
+                    "max_bars": int(leg.max_bars),
+                    "gran": int(leg.granularity),
+                    "mult": int(leg.multiplier),
+                    "direction": sig.direction,
+                }))
+            v8_book.register_open(
+                cid, leg.symbol, sl_amt, stake,
+                contract_type="multiplier", direction=sig.direction, opened_at=now_ts,
+            )
+            self._active_trackers[cid] = ActiveTradeTracker(
+                contract_id=cid, symbol=leg.symbol, direction=sig.direction,
+                stake=stake, entry_price=sig.price, entry_time=now_ts,
+                contract_type="multiplier",
+                entry_indicators=dict(sig.indicators),
+                pre_trade_veto="V8 Real-Market Multiplier Engine",
+                risk_amount=sl_amt,
+                strategy_version="v8",
+                book_key="v8:multiplier",
+                leg_id=leg.leg_id,
+                entry_bar_ts=int(sig.bar_ts),
+            )
+            self.store.log_open_trade(
+                contract_id=cid, symbol=leg.symbol, asset_class=leg.asset_class,
+                direction=sig.direction, entry_time=now_ts, entry_price=sig.price,
+                stake=stake, multiplier=leg.multiplier, risk_amount=sl_amt,
+                sl_amount=sl_amt, tp_amount=0.0,
+                regime=leg.strategy.lower(), confidence=0.80, score=4.0,
+                indicators=dict(sig.indicators), components={"leg_id": leg.leg_id},
+                contract_type="multiplier", strategy_version="v8",
+            )
+            log.info("🚀 OPEN [V8:%s] %s %s stake=$%.2f x%d SL=$%.2f #%d (%s)",
+                     leg.leg_id, leg.symbol, sig.direction.upper(), stake, leg.multiplier, sl_amt, cid, sig.reason)
+            if getattr(self.cfg.telegram, "notify_trade_open", True):
+                asyncio.create_task(self.telegram.notify_trade_open({
+                    "contract_id": cid, "symbol": leg.symbol, "direction": sig.direction,
+                    "contract_type": "multiplier", "strategy_version": "v8", "stake": stake,
+                    "entry_price": sig.price, "duration": 0, "duration_unit": "m",
+                    "duration_reason": f"V8 {leg.label} • {sig.reason}",
+                    "score": 4.0, "indicators": dict(sig.indicators),
+                }))
+            await self._track_contract(cid)
+            return True
+        except DerivAPIError as exc:
+            if exc.code == "MarketIsClosed" or "closed" in exc.message.lower():
+                self._mark_market_closed(leg.symbol)
+                log.info("V8 skipped (market closed) [%s %s]: %s", leg.leg_id, leg.symbol, exc.message)
+            else:
+                log.error("V8 order rejected by Deriv [%s %s]: %s", leg.leg_id, leg.symbol, exc)
+            return False
+        except Exception as exc:
+            log.error("V8 unexpected error opening %s (%s): %s", leg.leg_id, leg.symbol, exc)
+            return False
+        finally:
+            self._v8_in_flight.discard(leg.leg_id)
+
+    async def _run_v8_cycle(self, now_ts: Optional[float] = None) -> None:
+        """Evaluate closed-bar exits first, then entries, across all 6 V8 legs."""
+        if self.cfg.trade_mode is not TradeMode.ARENA or "v8" not in self._active_tracks():
+            return
+        now = float(now_ts if now_ts is not None else time.time())
+        v8_book = self._book_for("multiplier", "v8")
+        v8_book.roll_day()
+
+        # Fetch each required (symbol, granularity) once per cycle
+        df_cache: Dict[tuple[str, int], object] = {}
+        needed = sorted({(leg.symbol, leg.granularity) for leg in V8_LEGS})
+        for sym, gran in needed:
+            has_open = any(
+                t.strategy_version == "v8" and t.symbol == sym and not t.selling
+                for t in self._active_trackers.values()
+            )
+            if self._is_symbol_market_closed(sym) and not has_open:
+                continue
+            try:
+                df_cache[(sym, gran)] = await self._v8_fetch_closed_df(sym, gran, 320, now)
+            except DerivAPIError as exc:
+                if exc.code == "MarketIsClosed" or "closed" in exc.message.lower():
+                    log.debug("V8 candle skip (closed): %s %ss", sym, gran)
+                else:
+                    log.warning("V8 candle fetch failed (%s %ss): %s", sym, gran, exc)
+            except Exception as exc:
+                log.warning("V8 candle fetch error (%s %ss): %s", sym, gran, exc)
+
+        # Phase A: Manage exits strictly on completed 1h / 4h bars
+        for cid, tracker in list(self._active_trackers.items()):
+            if tracker.strategy_version != "v8" or tracker.selling:
+                continue
+            leg = V8_LEG_BY_ID.get(tracker.leg_id)
+            if not leg:
+                continue
+            df_closed = df_cache.get((leg.symbol, leg.granularity))
+            if df_closed is None or df_closed.empty:
+                continue
+            eff_entry_bar = int(tracker.entry_bar_ts or 0)
+            if eff_entry_bar <= 0:
+                eff_entry_bar = int(float(tracker.entry_time or now) // leg.granularity) * leg.granularity
+            should_exit, reason = evaluate_v8_exit(leg, tracker.direction, eff_entry_bar, df_closed, now)
+            if should_exit:
+                tracker.selling = True
+                tracker.exit_reason = reason
+                log.info("V8 EXIT [%s #%s]: %s (PnL %+.2f USD)", leg.leg_id, cid, reason, tracker.current_profit)
+                try:
+                    await self.client.sell_contract(cid)
+                except Exception as exc:
+                    if "MarketIsClosed" in str(exc) or "market is presently closed" in str(exc).lower():
+                        self._mark_market_closed(leg.symbol)
+                    log.warning("V8 sell_contract #%s failed: %s", cid, exc)
+                    tracker.selling = False
+
+        # Phase B: Evaluate entries across all 6 legs
+        kill_hit = Path(self.cfg.risk.kill_switch_file).exists()
+        v8_halted = self._global_daily_loss_hit("v8")
+        balance = None
+        sym_notes: Dict[str, list[str]] = {}
+        for leg in V8_LEGS:
+            sym = leg.symbol
+            if self._is_symbol_market_closed(sym):
+                st_txt = f"{leg.leg_id}: Market closed"
+                self._v8_leg_status[leg.leg_id] = st_txt
+                sym_notes.setdefault(sym, []).append(st_txt)
+                continue
+            df_closed = df_cache.get((sym, leg.granularity))
+            if df_closed is None or df_closed.empty:
+                st_txt = f"{leg.leg_id}: Waiting candles"
+                self._v8_leg_status[leg.leg_id] = st_txt
+                sym_notes.setdefault(sym, []).append(st_txt)
+                continue
+
+            open_tr = self._v8_open_tracker_for_leg(leg.leg_id)
+            if open_tr is not None:
+                st_txt = f"{leg.leg_id}: OPEN #{open_tr.contract_id} {open_tr.direction.upper()} ({open_tr.current_profit:+.2f})"
+                self._v8_leg_status[leg.leg_id] = st_txt
+                sym_notes.setdefault(sym, []).append(st_txt)
+                continue
+
+            sig, status = evaluate_v8_entry(leg, df_closed)
+            st_txt = f"{leg.leg_id}: {status}"
+            self._v8_leg_status[leg.leg_id] = st_txt
+            sym_notes.setdefault(sym, []).append(st_txt)
+            if sig is None:
+                continue
+            if kill_hit:
+                log.info("V8 [%s] skipped: kill switch active", leg.leg_id)
+                continue
+            if v8_halted:
+                cur_min = int(now // 60)
+                if cur_min != self._last_global_veto_min.get("v8", -1):
+                    self._last_global_veto_min["v8"] = cur_min
+                    log.warning("🛑 TRACK CIRCUIT BREAKER [V8]: PnL %+.2f USD <= -$%.2f -> Halting V8 today (V6/V7 unaffected)",
+                                self._track_realized_pnl("v8"), float(getattr(self.cfg, "v8_daily_loss_usd", 5.0) or 5.0))
+                continue
+            if leg.leg_id in self._v8_in_flight or len(v8_book.open_positions) >= 6:
+                continue
+
+            last_bar = self._v8_last_bar_ts.get(leg.leg_id, 0)
+            if last_bar <= 0 and self.store and hasattr(self.store, "get_kv"):
+                raw_lb = self.store.get_kv(f"v8_last_bar:{leg.leg_id}")
+                if raw_lb:
+                    try:
+                        last_bar = int(raw_lb)
+                        self._v8_last_bar_ts[leg.leg_id] = last_bar
+                    except ValueError:
+                        pass
+            if int(sig.bar_ts) <= last_bar:
+                continue
+
+            if balance is None:
+                balance = await self.client.get_balance()
+                if self.store and hasattr(self.store, "set_kv"):
+                    self.store.set_kv("account_balance", f"{balance:,.2f} USD")
+            if balance < float(self.cfg.risk.min_balance):
+                log.warning("V8 [%s] skipped: balance $%.2f < min $%.2f", leg.leg_id, balance, self.cfg.risk.min_balance)
+                continue
+            await self._v8_open_leg(sig, balance)
+            v8_halted = self._global_daily_loss_hit("v8")
+
+        for sym, notes in sym_notes.items():
+            self._record_scan_status("v8:multiplier", sym, "v8_scan", " | ".join(notes))
+
+    async def _v8_loop(self) -> None:
+        """Background hourly scheduler for the isolated V8 Real-Market Multiplier track."""
+        log.info("🟩 V8 Real-Market Multiplier track ACTIVE: %d legs | stake=$%.2f | daily_cap=-$%.2f",
+                 len(V8_LEGS), float(getattr(self.cfg, "v8_stake_usd", 1.0) or 1.0),
+                 float(getattr(self.cfg, "v8_daily_loss_usd", 5.0) or 5.0))
+        await asyncio.sleep(8.0)
+        while not self._stop.is_set():
+            now_ts = time.time()
+            hour_slot = int(now_ts // 3600)
+            sec_into_hour = now_ts % 3600
+            # Run immediately on boot, then ~15s after every closed UTC hour (keeps closed candles fresh)
+            if self._v8_last_poll_slot < 0 or (hour_slot != self._v8_last_poll_slot and sec_into_hour >= 15.0):
+                self._v8_last_poll_slot = hour_slot
+                try:
+                    await self._run_v8_cycle(now_ts)
+                except Exception:
+                    log.exception("V8 cycle error")
+            try:
+                await asyncio.wait_for(self._stop.wait(), timeout=30.0)
+            except asyncio.TimeoutError:
+                pass
 
     async def _shutdown(self) -> None:
         log.info("Shutting down. Open contracts keep their server-side SL/TP: %s",

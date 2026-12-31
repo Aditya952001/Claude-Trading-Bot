@@ -391,12 +391,18 @@ class DerivClient:
         return buy_msg["buy"]
 
     async def buy_multiplier(self, *, symbol: str, direction: str, stake: float,
-                             multiplier: int, stop_loss: float, take_profit: float) -> dict:
+                             multiplier: int, stop_loss: float,
+                             take_profit: Optional[float] = None) -> dict:
         """
-        Open a multiplier contract with server-side SL/TP (currency amounts).
+        Open a multiplier contract with server-side SL (and optional TP) in currency amounts.
         direction: 'long' -> MULTUP, 'short' -> MULTDOWN.
         """
         ctype = "MULTUP" if direction == "long" else "MULTDOWN"
+        limit_order = {
+            "stop_loss": round(max(stop_loss, 0.10), 2),
+        }
+        if take_profit is not None and take_profit > 0:
+            limit_order["take_profit"] = round(max(take_profit, 0.10), 2)
         prop_payload = {
             "proposal": 1,
             "amount": round(stake, 2),
@@ -405,10 +411,7 @@ class DerivClient:
             "currency": self.cfg.currency,
             "multiplier": multiplier,
             "underlying_symbol": symbol,
-            "limit_order": {
-                "stop_loss": round(max(stop_loss, 0.10), 2),
-                "take_profit": round(max(take_profit, 0.10), 2),
-            },
+            "limit_order": limit_order,
         }
         return await self._proposal_and_buy(prop_payload)
 

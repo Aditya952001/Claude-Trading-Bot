@@ -26,7 +26,7 @@ except ImportError:
 # Global state
 bot_process = None
 active_mode = os.environ.get("TRADE_MODE", "arena").strip().lower()
-active_tracks = os.environ.get("ACTIVE_TRACKS", "v6,v7").strip().lower()
+active_tracks = os.environ.get("ACTIVE_TRACKS", "v6,v7,v8").strip().lower()
 _bot_lock = threading.Lock()
 
 def start_bot_process(mode=None, tracks=None):
@@ -36,8 +36,8 @@ def start_bot_process(mode=None, tracks=None):
             active_mode = mode.strip().lower()
             os.environ["TRADE_MODE"] = active_mode
         if tracks is not None:
-            norm = ",".join(t for t in ("v6", "v7") if t in {x.strip().lower() for x in tracks.split(",") if x.strip()})
-            active_tracks = norm or "v6,v7"
+            norm = ",".join(t for t in ("v6", "v7", "v8") if t in {x.strip().lower() for x in tracks.split(",") if x.strip()})
+            active_tracks = norm or "v6,v7,v8"
         os.environ["ACTIVE_TRACKS"] = active_tracks
 
         # Cleanly terminate existing tracked process if running
@@ -135,6 +135,7 @@ _TRACK_BOOK_CATALOG = {
     "v6:multiplier": ("🟦 V6 Multiplier", "9 Assets • FX/Crypto 15m & R_75 5m ($1)"),
     "v7:vanilla": ("🟪 V7 Vanillas", "1 Asset (30m) • R_25 Structure+HL/LH+MTF (06-11:45|18-24)"),
     "v7:multiplier": ("🟪 V7 Multiplier", "1 Asset (ETH 15m + 1h Trend 24/7) • Swing Trail ($1)"),
+    "v8:multiplier": ("🟩 V8 Real-Mkt", "6 Legs • Gold/EUR x200 & ETH/BTC/Gold/BTC x100 ($1, 1h/4h)"),
 }
 
 
@@ -151,14 +152,15 @@ def get_active_book_meta():
 
 def get_active_track_book_meta(tracks_str=None):
     """Return UI metadata for parallel (track, book) tabs, e.g. ('v6:vanilla', ...)."""
-    raw_tracks = (tracks_str if tracks_str is not None else os.environ.get("ACTIVE_TRACKS", "v6,v7")).strip()
+    raw_tracks = (tracks_str if tracks_str is not None else os.environ.get("ACTIVE_TRACKS", "v6,v7,v8")).strip()
     t_list = [t.strip().lower() for t in raw_tracks.split(",") if t.strip().lower() in ALL_TRACKS]
     if not t_list:
         t_list = list(ALL_TRACKS)
     base_books = [k for k, _, _ in get_active_book_meta()]
     out = []
     for t in t_list:
-        for b in base_books:
+        books_for_t = ["multiplier"] if t == "v8" else base_books
+        for b in books_for_t:
             tb_k = f"{t}:{b}"
             out.append((tb_k, *_TRACK_BOOK_CATALOG.get(tb_k, (f"{t.upper()} {b.title()}", ""))))
     return out
@@ -236,7 +238,7 @@ def get_dashboard_data(
 
     norm_scope = "all" if str(scope or "").strip().lower() == "all" else "active"
     raw_tr = str(track or "all").strip().lower()
-    norm_track = raw_tr if raw_tr in ("v6", "v7") else "all"
+    norm_track = raw_tr if raw_tr in ("v6", "v7", "v8") else "all"
 
     # Resolve single-day (?day=) or flexible range (?start=...&end=...)
     p_day = _parse_iso_day(selected_day, today_key)
@@ -433,8 +435,8 @@ def get_dashboard_data(
         active_placeholders = ",".join(["?"] * len(active_book_keys))
         scope_where = f"AND LOWER(COALESCE(contract_type, 'multiplier')) IN ({active_placeholders})" if (norm_scope == "active" and active_book_keys) else ""
         scope_params = tuple(active_book_keys) if (norm_scope == "active" and active_book_keys) else ()
-        track_where = "AND LOWER(COALESCE(strategy_version, 'v6')) = ?" if norm_track in ("v6", "v7") else ""
-        track_params = (norm_track,) if norm_track in ("v6", "v7") else ()
+        track_where = "AND LOWER(COALESCE(strategy_version, 'v6')) = ?" if norm_track in ("v6", "v7", "v8") else ""
+        track_params = (norm_track,) if norm_track in ("v6", "v7", "v8") else ()
         filter_where = f"{scope_where} {track_where}"
         filter_params = scope_params + track_params
 
@@ -1111,7 +1113,7 @@ except ImportError:
                 or query.get("view", [""])[0].strip().lower() == "history"
                 or bool(query.get("day", [""])[0].strip() or query.get("start", [""])[0].strip() or query.get("end", [""])[0].strip())
             )
-            active_track_meta = get_active_track_book_meta("v6,v7" if is_history_page else active_tracks)
+            active_track_meta = get_active_track_book_meta("v6,v7,v8" if is_history_page else active_tracks)
             valid_tabs = {k for k, _, _ in active_track_meta}
             raw_tab = query.get("tab", ["v7:multiplier"])[0].lower()
             if raw_tab in ("multiplier", "vanilla"):
@@ -1124,9 +1126,9 @@ except ImportError:
             requested_end = query.get("end", [""])[0].strip()
             requested_scope = query.get("scope", ["active"])[0].strip().lower()
             requested_track = query.get("track", ["all"])[0].strip().lower()
-            if requested_track not in ("all", "v6", "v7"):
+            if requested_track not in ("all", "v6", "v7", "v8"):
                 requested_track = "all"
-            if is_history_page and requested_track in ("v6", "v7"):
+            if is_history_page and requested_track in ("v6", "v7", "v8"):
                 active_track_meta = get_active_track_book_meta(requested_track)
                 valid_tabs = {k for k, _, _ in active_track_meta}
                 if selected_tab not in valid_tabs:
@@ -1191,6 +1193,7 @@ except ImportError:
             # Active Open Positions Block
             open_v6 = sum(1 for o in d['open_trades'] if str(o.get("strategy_version") or "v6").lower() == "v6")
             open_v7 = sum(1 for o in d['open_trades'] if str(o.get("strategy_version") or "v6").lower() == "v7")
+            open_v8 = sum(1 for o in d['open_trades'] if str(o.get("strategy_version") or "v6").lower() == "v8")
             open_html = ""
             if d['open_trades']:
                 open_rows = ""
@@ -1198,7 +1201,7 @@ except ImportError:
                     sym = o.get("symbol", "UNKNOWN")
                     ctype = str(o.get("contract_type", "multiplier")).upper()
                     sv_tr = str(o.get("strategy_version") or "v6").lower()
-                    sv_badge = "<span class='badge badge-v7'>🟪 V7</span>" if sv_tr == "v7" else "<span class='badge badge-v6'>🟦 V6</span>"
+                    sv_badge = "<span class='badge badge-v8'>🟩 V8</span>" if sv_tr == "v8" else ("<span class='badge badge-v7'>🟪 V7</span>" if sv_tr == "v7" else "<span class='badge badge-v6'>🟦 V6</span>")
                     dir_str = str(o.get("direction", "long")).upper()
                     dir_badge = f"<span class='badge badge-long'>🟢 {dir_str}</span>" if "LONG" in dir_str or "CALL" in dir_str else f"<span class='badge badge-short'>🔴 {dir_str}</span>"
                     stake = float(o.get("stake") or 1.0)
@@ -1228,7 +1231,7 @@ except ImportError:
                             <span class='live-dot pulse'></span>
                             <h3>🔴 LIVE RUNNING TRADES ({len(d['open_trades'])})</h3>
                         </div>
-                        <span class='sub-label'>Real-time tick tracking across 🟦 V6 ({open_v6}) &amp; 🟪 V7 ({open_v7})</span>
+                        <span class='sub-label'>Real-time tick tracking across 🟦 V6 ({open_v6}) • 🟪 V7 ({open_v7}) • 🟩 V8 ({open_v8})</span>
                     </div>
                     <div class='table-responsive'>
                         <table class='data-table'>
@@ -1259,7 +1262,7 @@ except ImportError:
                         <span class='idle-icon'>⚡</span>
                         <div>
                             <b>No active open contracts right now.</b>
-                            <span class='sub-label'>Parallel 🟦 V6 + 🟪 V7 engines actively scanning {d.get('eligible_asset_count') or 15} markets on closed candles...</span>
+                            <span class='sub-label'>Parallel 🟦 V6 + 🟪 V7 + 🟩 V8 engines actively scanning {d.get('eligible_asset_count') or 15} markets on closed candles...</span>
                         </div>
                     </div>
                 </div>
@@ -1267,7 +1270,7 @@ except ImportError:
 
             # Recent Trades Rows
             recent_rows = ""
-            v6_row_cnt = v7_row_cnt = 0
+            v6_row_cnt = v7_row_cnt = v8_row_cnt = 0
             if d['recent_trades']:
                 total_today = len(d['recent_trades'])
                 for idx, r in enumerate(d['recent_trades']):
@@ -1277,7 +1280,10 @@ except ImportError:
                     t_str = r.get("time_str", "")
                     sym = r.get("symbol", "")
                     sv_tr = str(r.get("strategy_version") or "v6").lower()
-                    if sv_tr == "v7":
+                    if sv_tr == "v8":
+                        v8_row_cnt += 1
+                        sv_badge = "<span class='badge badge-v8'>🟩 V8</span>"
+                    elif sv_tr == "v7":
                         v7_row_cnt += 1
                         sv_badge = "<span class='badge badge-v7'>🟪 V7</span>"
                     else:
@@ -1321,21 +1327,24 @@ except ImportError:
                     """
             else:
                 empty_day_label = f"on {d['today_date']}" if d.get("is_past_day") else "yet today"
-                recent_rows = f"<tr><td colspan='10' style='text-align:center;padding:24px;color:#94a3b8;'>⚡ No trades recorded {empty_day_label}. Parallel 🟦 V6 + 🟪 V7 engines monitoring {d.get('eligible_asset_count') or 15} markets on closed candles...</td></tr>"
+                recent_rows = f"<tr><td colspan='10' style='text-align:center;padding:24px;color:#94a3b8;'>⚡ No trades recorded {empty_day_label}. Parallel 🟦 V6 + 🟪 V7 + 🟩 V8 engines monitoring {d.get('eligible_asset_count') or 15} markets on closed candles...</td></tr>"
 
             # Mode & Track Button Highlights
             t_set = {x.strip().lower() for x in active_tracks.split(",") if x.strip()}
-            parallel_active = "active-mode" if active_mode in ("arena", "hybrid") and "v6" in t_set and "v7" in t_set else ""
+            all3_active = "active-mode" if active_mode in ("arena", "hybrid") and {"v6", "v7", "v8"}.issubset(t_set) else ""
+            parallel_active = "active-mode" if active_mode in ("arena", "hybrid") and t_set == {"v6", "v7"} else ""
             v6_only_active = "active-mode" if active_mode in ("arena", "hybrid") and t_set == {"v6"} else ""
             v7_only_active = "active-mode" if active_mode in ("arena", "hybrid") and t_set == {"v7"} else ""
+            v8_only_active = "active-mode" if active_mode in ("arena", "hybrid") and t_set == {"v8"} else ""
             mult_active = "active-mode" if active_mode == "multiplier" else ""
 
-            # Build Parallel Engine KPI Cards (🟦 V6 Old Best vs 🟪 V7 New Champion)
+            # Build Parallel Engine KPI Cards (🟦 V6 Old Best vs 🟪 V7 Structure vs 🟩 V8 Real-Markets)
             tracks_map = d.get("tracks", {})
             track_kpi_cards = ""
             for tr_k, tr_title, tr_sub, default_tab in (
                 ("v6", "🟦 V6 OLD BEST", "Baseline • 30m Van + 9 Mult ($1)", "v6:multiplier"),
                 ("v7", "🟪 V7 NEW CHAMPION", "1 Van (R_25 Structure) + ETH 1h-Trend ($1)", "v7:multiplier"),
+                ("v8", "🟩 V8 REAL-MKT", "6 Legs • 1h/4h Gold/EUR/ETH/BTC ($1 • -$5/d)", "v8:multiplier"),
             ):
                 tm = tracks_map.get(tr_k, {"trades": 0, "wins": 0, "losses": 0, "wr": 0.0, "pnl": 0.0, "vanilla_pnl": 0.0, "mult_pnl": 0.0})
                 tp = tm["pnl"]
@@ -1364,6 +1373,7 @@ except ImportError:
             filter_pills_html = f"""
             <button class="filter-pill" onclick="applyFilter('track:v6', this)">🟦 V6 Only ({v6_row_cnt})</button>
             <button class="filter-pill" onclick="applyFilter('track:v7', this)">🟪 V7 Only ({v7_row_cnt})</button>
+            <button class="filter-pill" onclick="applyFilter('track:v8', this)">🟩 V8 Only ({v8_row_cnt})</button>
             """
 
             for tb_key, b_label, b_desc in active_track_meta:
@@ -1496,6 +1506,7 @@ except ImportError:
             url_tr_all = _build_url(start=d["view_start_day"], end=d["view_end_day"], scope_val=norm_scope, track_val="all")
             url_tr_v6 = _build_url(start=d["view_start_day"], end=d["view_end_day"], scope_val=norm_scope, track_val="v6")
             url_tr_v7 = _build_url(start=d["view_start_day"], end=d["view_end_day"], scope_val=norm_scope, track_val="v7")
+            url_tr_v8 = _build_url(start=d["view_start_day"], end=d["view_end_day"], scope_val=norm_scope, track_val="v8")
 
             # Build Option A Visual Daily PnL Bars + IST Session Grid + Top/Lagging Assets
             hist_list = d.get("daily_history", [])
@@ -1916,6 +1927,7 @@ except ImportError:
                     .wr-fill {{ display: block; height: 100%; border-radius: 3px; }}
                     .badge-v6 {{ background: rgba(59, 130, 246, 0.16); color: #60a5fa; border: 1px solid rgba(59, 130, 246, 0.35); font-weight: 700; }}
                     .badge-v7 {{ background: rgba(139, 92, 246, 0.20); color: #c4b5fd; border: 1px solid rgba(139, 92, 246, 0.45); font-weight: 700; }}
+                    .badge-v8 {{ background: rgba(16, 185, 129, 0.18); color: #6ee7b7; border: 1px solid rgba(16, 185, 129, 0.45); font-weight: 700; }}
 
                     /* Past Day Performance Strip & Banner */
                     .past-day-banner {{
@@ -2011,9 +2023,11 @@ except ImportError:
                     <!-- Parallel Live Mode Switcher -->
                     <div class="mode-bar">
                         <span class="mode-title">Live Engines:</span>
-                        <a class="btn-mode btn-hyb {parallel_active}" href="/?mode=arena&tracks=v6,v7">★ PARALLEL V6 + V7 {'(ACTIVE)' if parallel_active else ''}</a>
+                        <a class="btn-mode btn-hyb {all3_active}" href="/?mode=arena&tracks=v6,v7,v8">★ PARALLEL V6 + V7 + V8 {'(ACTIVE)' if all3_active else ''}</a>
+                        <a class="btn-mode btn-mult {parallel_active}" href="/?mode=arena&tracks=v6,v7">V6 + V7 {'(ACTIVE)' if parallel_active else ''}</a>
                         <a class="btn-mode btn-mult {v6_only_active}" href="/?mode=arena&tracks=v6">🟦 V6 ONLY {'(ACTIVE)' if v6_only_active else ''}</a>
                         <a class="btn-mode btn-mult {v7_only_active}" href="/?mode=arena&tracks=v7">🟪 V7 ONLY {'(ACTIVE)' if v7_only_active else ''}</a>
+                        <a class="btn-mode btn-mult {v8_only_active}" href="/?mode=arena&tracks=v8">🟩 V8 ONLY {'(ACTIVE)' if v8_only_active else ''}</a>
                         <a class="btn-mode btn-mult {mult_active}" href="/?mode=multiplier&tracks=v6">⚡ MULTIPLIER ONLY {'(ACTIVE)' if mult_active else ''}</a>
                     </div>
                     """ if not is_history_page else f"""
@@ -2028,9 +2042,10 @@ except ImportError:
                                 <a class="seg-btn {'active' if norm_track == 'all' else ''}" href="{url_tr_all}">All Engines</a>
                                 <a class="seg-btn {'active' if norm_track == 'v6' else ''}" href="{url_tr_v6}">🟦 V6 Only</a>
                                 <a class="seg-btn {'active' if norm_track == 'v7' else ''}" href="{url_tr_v7}">🟪 V7 Only</a>
+                                <a class="seg-btn {'active' if norm_track == 'v8' else ''}" href="{url_tr_v8}">🟩 V8 Only</a>
                             </div>
                             <div class="seg" title="Switch between Active books only vs full historical account totals">
-                                <a class="seg-btn {'active' if norm_scope == 'active' else ''}" href="{url_scope_active}">💎 Active V6+V7</a>
+                                <a class="seg-btn {'active' if norm_scope == 'active' else ''}" href="{url_scope_active}">💎 Active V6+V7+V8</a>
                                 <a class="seg-btn {'active' if norm_scope == 'all' else ''}" href="{url_scope_all}">All Account (Incl. Retired)</a>
                             </div>
                         </div>
@@ -2087,7 +2102,7 @@ except ImportError:
                             <div class="card-label">Live Open Positions</div>
                             <div class="card-val {'val-green' if len(d['open_trades']) > 0 else 'val-neutral'}">{len(d['open_trades'])}</div>
                             <div class="card-sub">
-                                <span class="stat-badge bg-blue">V6: {open_v6} • V7: {open_v7}</span>
+                                <span class="stat-badge bg-blue">V6: {open_v6} • V7: {open_v7} • V8: {open_v8}</span>
                                 <span>{d.get('eligible_asset_count') or 15} eligible assets</span>
                             </div>
                         </div>
@@ -2168,7 +2183,7 @@ except ImportError:
                             <div style="background: rgba(15, 23, 42, 0.6); padding: 12px; border-radius: 8px; border: 1px solid #1e293b;">
                                 <div style="color: #94a3b8; font-size: 11px; text-transform: uppercase;">Parallel Risk Isolation</div>
                                 <div style="font-weight: 700; color: #34d399; font-family: 'JetBrains Mono'; margin-top: 2px;">Swing Trail + Global -$15 Cap</div>
-                                <div style="color: #94a3b8; font-size: 11px; margin-top: 4px;">-$15/d Engine • -$12/Book (Test) • V7 8h FX</div>
+                                <div style="color: #94a3b8; font-size: 11px; margin-top: 4px;">-$15/d V6/V7 • -$5/d V8 • 6 Real-Mkt 1h/4h Legs</div>
                             </div>
                         </div>
                     </div>
